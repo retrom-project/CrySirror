@@ -41,19 +41,37 @@ const MAX_SAVE_FILES: usize = 10_000;
 const MAX_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 4_096;
 
+#[cfg(target_arch = "wasm32")]
+struct SmallReadCache {
+    offset: u64,
+    data: Vec<u8>,
+}
+
 /// On-demand range-backed asset reader for browser files.
 /// Reports `is_immutable() -> true` so CrySirror streams directly from the pack
-/// without copying entire archives into WASM linear memory.
+/// without copying entire archives into WASM linear memory. Small sequential
+/// reads share a 64 KiB read-ahead window to amortize WASM->JS crossings.
 #[cfg(target_arch = "wasm32")]
 pub struct WebAssetReader {
     file_id: u32,
     size: u64,
+    cache: Mutex<SmallReadCache>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl WebAssetReader {
+    const SMALL_READ_THRESHOLD: usize = 16 * 1024;
+    const CACHE_WINDOW_BYTES: usize = 64 * 1024;
+
     pub fn new(file_id: u32, size: u64) -> Self {
-        Self { file_id, size }
+        Self {
+            file_id,
+            size,
+            cache: Mutex::new(SmallReadCache {
+                offset: 0,
+                data: Vec::new(),
+            }),
+        }
     }
 }
 
@@ -74,6 +92,25 @@ impl AssetReader for WebAssetReader {
         let avail = (self.size - offset).min(output.len() as u64) as usize;
         if avail == 0 {
             return Ok(0);
+        }
+        if avail <= Self::SMALL_READ_THRESHOLD {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let end = offset + avail as u64;
+            if offset >= cache.offset && end <= cache.offset + cache.data.len() as u64 {
+                let start = (offset - cache.offset) as usize;
+                output[..avail].copy_from_slice(&cache.data[start..start + avail]);
+                return Ok(avail);
+            }
+            let fetch_len = (self.size - offset).min(Self::CACHE_WINDOW_BYTES as u64) as usize;
+            cache.data.resize(fetch_len, 0);
+            let read = js_read_at(self.file_id, offset as f64, &mut cache.data[..fetch_len])
+                .map_err(|e| Error::Io(format!("qlieReadAt failed: {e:?}")))?;
+            let got = (read as usize).min(fetch_len);
+            cache.data.truncate(got);
+            cache.offset = offset;
+            let copy = avail.min(got);
+            output[..copy].copy_from_slice(&cache.data[..copy]);
+            return Ok(copy);
         }
         let read = js_read_at(self.file_id, offset as f64, &mut output[..avail])
             .map_err(|e| Error::Io(format!("qlieReadAt failed: {e:?}")))?;

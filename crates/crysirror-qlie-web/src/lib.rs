@@ -36,7 +36,7 @@ mod web_engine {
     use web_sys::OffscreenCanvas;
 
     fn js_error(error: impl std::fmt::Display) -> JsValue {
-        js_sys::Error::new(&error.to_string()).into()
+        js_sys::Error::new(&format!("{error:#}")).into()
     }
 
     fn install_panic_hook() {
@@ -532,9 +532,10 @@ mod web_engine {
                 position: Some([pointer_x, pointer_y]),
                 inside: Some(true),
             };
+            let effective_down = down | self.pressed_accum;
             let _ = self.runtime.host.publish_input_sources(InputSourcesFrame {
                 keyboard_pointer: InputFrame {
-                    buttons_down: down,
+                    buttons_down: effective_down,
                     buttons_pressed: self.pressed_accum,
                     pointer_x,
                     pointer_y,
@@ -565,7 +566,7 @@ mod web_engine {
 
             if self.poll_audio()? {
                 let input = InputFrame {
-                    buttons_down: down,
+                    buttons_down: effective_down,
                     buttons_pressed: self.pressed_accum,
                     pointer_x,
                     pointer_y,

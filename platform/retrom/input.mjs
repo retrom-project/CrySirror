@@ -144,6 +144,97 @@ export function mapKeyCodeToBit(code) {
   return CODE_TO_BIT.get(code) ?? null;
 }
 
+const MOUSE_LO_MASK = ((1 << BUTTON_BITS.MOUSE_LEFT) | (1 << BUTTON_BITS.MOUSE_RIGHT)) >>> 0;
+const MOUSE_HI_MASK = (1 << (BUTTON_BITS.MOUSE_MIDDLE - 32)) >>> 0;
+
+/**
+ * Worker-side input latch that prevents sub-tick press+release gestures (fast
+ * clicks, rapid keypresses, or clicks arriving during stutter frames) from
+ * being coalesced away before `engine.frame()` observes the down edge.
+ */
+export class InputLatch {
+  constructor() {
+    this.downLo = 0;
+    this.downHi = 0;
+    this.pressedLo = 0;
+    this.pressedHi = 0;
+    this.x = 0;
+    this.y = 0;
+    this.pointerMoved = false;
+    this.latchedPressPos = null;
+    this.pendingReleasePos = null;
+  }
+
+  apply(message) {
+    const pLo = message.pressedLo >>> 0;
+    const pHi = message.pressedHi >>> 0;
+    const dLo = message.downLo >>> 0;
+    const dHi = message.downHi >>> 0;
+    const x = message.x | 0;
+    const y = message.y | 0;
+    const mousePressed = (pLo & MOUSE_LO_MASK) !== 0 || (pHi & MOUSE_HI_MASK) !== 0;
+    if (mousePressed && this.latchedPressPos === null) {
+      this.latchedPressPos = [x, y];
+    }
+    this.downLo = dLo;
+    this.downHi = dHi;
+    this.pressedLo = (this.pressedLo | pLo) >>> 0;
+    this.pressedHi = (this.pressedHi | pHi) >>> 0;
+    this.x = x;
+    this.y = y;
+    if (message.pointerMoved) this.pointerMoved = true;
+  }
+
+  consumeTick() {
+    const pressedLo = this.pressedLo;
+    const pressedHi = this.pressedHi;
+    const pointerMoved = this.pointerMoved;
+    this.pressedLo = 0;
+    this.pressedHi = 0;
+    this.pointerMoved = false;
+
+    const effectiveDownLo = (this.downLo | pressedLo) >>> 0;
+    const effectiveDownHi = (this.downHi | pressedHi) >>> 0;
+    const releasedEarlyLo = (pressedLo & ~this.downLo) >>> 0;
+    const releasedEarlyHi = (pressedHi & ~this.downHi) >>> 0;
+
+    let x = this.x;
+    let y = this.y;
+    if (this.latchedPressPos !== null) {
+      [x, y] = this.latchedPressPos;
+      this.latchedPressPos = null;
+      const mouseReleasedEarly =
+        (releasedEarlyLo & MOUSE_LO_MASK) !== 0 || (releasedEarlyHi & MOUSE_HI_MASK) !== 0;
+      if (mouseReleasedEarly) {
+        this.pendingReleasePos = [x, y];
+      }
+    } else if (this.pendingReleasePos !== null) {
+      [x, y] = this.pendingReleasePos;
+      this.pendingReleasePos = null;
+    }
+
+    return {
+      downLo: effectiveDownLo,
+      downHi: effectiveDownHi,
+      pressedLo,
+      pressedHi,
+      x,
+      y,
+      pointerMoved,
+    };
+  }
+
+  reset() {
+    this.downLo = 0;
+    this.downHi = 0;
+    this.pressedLo = 0;
+    this.pressedHi = 0;
+    this.pointerMoved = false;
+    this.latchedPressPos = null;
+    this.pendingReleasePos = null;
+  }
+}
+
 export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onTextCommit, onTextPreedit, onEditorKey, onUserGesture }) {
   const win = canvas.ownerDocument?.defaultView ?? globalThis;
   let downLo = 0;

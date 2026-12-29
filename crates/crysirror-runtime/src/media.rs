@@ -519,6 +519,7 @@ impl Drop for Workers {
 #[cfg(not(target_arch = "wasm32"))]
 impl Workers {
     fn begin_tick(&mut self) {}
+    fn seek_hint(&mut self, _due_ms: u64) {}
     fn has_streaming_audio(&self) -> bool {
         false
     }
@@ -1404,7 +1405,12 @@ impl Workers {
                     duration_ms: Some(info.duration_ms),
                     frame_ms: Some(info.frame_ms),
                 })?;
-                return Ok(WasmVideoDecoder::ImoAvi { movie, next: 0 });
+                let next = if seek_ms > 0 {
+                    info.frame_at_ms(seek_ms).unwrap_or(0)
+                } else {
+                    0
+                };
+                return Ok(WasmVideoDecoder::ImoAvi { movie, next });
             }
             #[cfg(feature = "video-theora")]
             if theora::is_input(&mut reader)? {
@@ -1496,6 +1502,21 @@ impl Workers {
     fn begin_tick(&mut self) {
         self.decoded_this_tick = 0;
         self.decode_budget_spent = std::time::Duration::ZERO;
+    }
+
+    /// Skip ahead directly for intra-frame seekable streams (IMOAVI) so a
+    /// slow frame never forces decoding discarded intermediate JPEGs.
+    fn seek_hint(&mut self, due_ms: u64) {
+        #[cfg(feature = "video-imoavi")]
+        if let Some(WasmVideoDecoder::ImoAvi { movie, next }) = &mut self.video_decoder {
+            if let Ok(target) = movie.info().frame_at_ms(due_ms) {
+                if target > *next {
+                    *next = target;
+                }
+            }
+        }
+        #[cfg(not(feature = "video-imoavi"))]
+        let _ = due_ms;
     }
 
     fn has_streaming_audio(&self) -> bool {
@@ -2387,6 +2408,9 @@ impl MediaManager {
                 slot.status.position_ms = due_ms;
             }
             let mut presented = None;
+            if workers.indexed.is_none() && slot.pending.is_none() && !slot.eof {
+                workers.seek_hint(due_ms);
+            }
             loop {
                 if slot.pending.is_none() && !slot.eof {
                     match workers.try_recv_video() {

@@ -8,7 +8,7 @@ import {
   openDirectSyncGroups,
   syncPriority,
 } from "./bridge.mjs";
-import { BUTTON_BITS, bitToPair, mapKeyCodeToBit } from "./input.mjs";
+import { BUTTON_BITS, InputLatch, bitToPair, mapKeyCodeToBit } from "./input.mjs";
 import { readDirectChunked } from "./direct-read.mjs";
 
 test("qlie-host-v1 ABI registration and global freeze", () => {
@@ -97,4 +97,67 @@ test("Visual Novel videoMode never sets CSS pixelated rendering", () => {
   assert.equal(fakeCanvas.style.imageRendering, "auto");
   applyCanvasVideoMode(fakeCanvas, "smooth");
   assert.equal(fakeCanvas.style.imageRendering, "auto");
+});
+
+test("InputLatch preserves sub-tick click press+release and click coordinates across stutter frames", () => {
+  const [leftLo] = bitToPair(BUTTON_BITS.MOUSE_LEFT);
+  const latch = new InputLatch();
+
+  // Fast click + immediate cursor move away before the worker tick executes.
+  latch.apply({ downLo: leftLo, downHi: 0, pressedLo: leftLo, pressedHi: 0, x: 320, y: 240, pointerMoved: false });
+  latch.apply({ downLo: 0, downHi: 0, pressedLo: 0, pressedHi: 0, x: 320, y: 240, pointerMoved: false });
+  latch.apply({ downLo: 0, downHi: 0, pressedLo: 0, pressedHi: 0, x: 900, y: 600, pointerMoved: true });
+
+  // Tick 1 delivers latched down+pressed at click coordinates.
+  const t1 = latch.consumeTick();
+  assert.equal(t1.downLo, leftLo);
+  assert.equal(t1.pressedLo, leftLo);
+  assert.equal(t1.x, 320);
+  assert.equal(t1.y, 240);
+
+  // Tick 2 delivers release at click coordinates so UI sees release inside target widget.
+  const t2 = latch.consumeTick();
+  assert.equal(t2.downLo, 0);
+  assert.equal(t2.pressedLo, 0);
+  assert.equal(t2.x, 320);
+  assert.equal(t2.y, 240);
+
+  // Tick 3 resumes live cursor coordinates.
+  const t3 = latch.consumeTick();
+  assert.equal(t3.downLo, 0);
+  assert.equal(t3.x, 900);
+  assert.equal(t3.y, 600);
+});
+
+test("InputLatch keeps live coordinates during held drag and latches sub-tick key/wheel pulses", () => {
+  const [leftLo] = bitToPair(BUTTON_BITS.MOUSE_LEFT);
+  const [enterLo] = bitToPair(BUTTON_BITS.ENTER);
+  const [, wheelHi] = bitToPair(BUTTON_BITS.WHEEL_UP);
+  const latch = new InputLatch();
+
+  // Held mouse drag: tick 1 down at start, tick 2 moves live.
+  latch.apply({ downLo: leftLo, downHi: 0, pressedLo: leftLo, pressedHi: 0, x: 100, y: 50, pointerMoved: false });
+  const d1 = latch.consumeTick();
+  assert.equal(d1.downLo, leftLo);
+  assert.equal(d1.x, 100);
+
+  latch.apply({ downLo: leftLo, downHi: 0, pressedLo: 0, pressedHi: 0, x: 180, y: 50, pointerMoved: true });
+  const d2 = latch.consumeTick();
+  assert.equal(d2.downLo, leftLo);
+  assert.equal(d2.pressedLo, 0);
+  assert.equal(d2.x, 180);
+
+  // Release + sub-tick Enter + wheel pulse.
+  latch.apply({ downLo: 0, downHi: 0, pressedLo: 0, pressedHi: 0, x: 180, y: 50, pointerMoved: false });
+  latch.apply({ downLo: enterLo, downHi: 0, pressedLo: enterLo, pressedHi: 0, x: 180, y: 50, pointerMoved: false });
+  latch.apply({ downLo: 0, downHi: 0, pressedLo: 0, pressedHi: wheelHi, x: 180, y: 50, pointerMoved: false });
+  const d3 = latch.consumeTick();
+  assert.equal(d3.downLo, enterLo);
+  assert.equal(d3.pressedLo, enterLo);
+  assert.equal(d3.downHi, wheelHi);
+  assert.equal(d3.pressedHi, wheelHi);
+
+  const d4 = latch.consumeTick();
+  assert.equal(d4.downLo, 0);
+  assert.equal(d4.downHi, 0);
 });

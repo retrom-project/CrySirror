@@ -6,8 +6,12 @@
 import init, { QlieWebEngine } from "../../build/retrom/pkg/crysirror_qlie_web.js";
 import { SaveStore } from "./save-store.mjs";
 import { readDirectChunked, readViaSharedBuffer } from "./direct-read.mjs";
+import { InputLatch } from "./input.mjs";
 
 const FRAME_MS = 1000 / 60;
+const hasWorkerRaf =
+  typeof globalThis.requestAnimationFrame === "function" &&
+  typeof globalThis.cancelAnimationFrame === "function";
 
 let engine = null;
 let canvas = null;
@@ -20,20 +24,13 @@ let paused = false;
 let frames = 0;
 let hasUserInput = false;
 let tickTimer = 0;
+let tickRaf = 0;
 let lastTickMs = 0;
 let lastImeActive = false;
 let syncReaders = [];
 const syncByFile = new Map();
 
-let inputState = {
-  downLo: 0,
-  downHi: 0,
-  pressedLo: 0,
-  pressedHi: 0,
-  x: 0,
-  y: 0,
-  pointerMoved: false,
-};
+const inputLatch = new InputLatch();
 
 const pendingScreenshots = [];
 
@@ -145,10 +142,32 @@ function flushPendingScreenshots() {
     });
 }
 
+function cancelScheduledTick() {
+  if (tickRaf) {
+    globalThis.cancelAnimationFrame(tickRaf);
+    tickRaf = 0;
+  }
+  if (tickTimer) {
+    clearTimeout(tickTimer);
+    tickTimer = 0;
+  }
+}
+
 function scheduleTick(elapsedMs = 0) {
   if (stopped || paused) return;
-  const delay = Math.max(1, Math.round(FRAME_MS - elapsedMs));
-  tickTimer = setTimeout(tick, delay);
+  cancelScheduledTick();
+  if (hasWorkerRaf) {
+    tickRaf = globalThis.requestAnimationFrame(() => {
+      tickRaf = 0;
+      tick();
+    });
+  } else {
+    const delay = Math.max(1, Math.round(FRAME_MS - elapsedMs));
+    tickTimer = setTimeout(() => {
+      tickTimer = 0;
+      tick();
+    }, delay);
+  }
 }
 
 function formatError(error) {
@@ -162,7 +181,7 @@ function formatError(error) {
 function fail(error) {
   if (stopped) return;
   stopped = true;
-  clearTimeout(tickTimer);
+  cancelScheduledTick();
   closeSyncReaders();
   const message = formatError(error);
   while (pendingScreenshots.length) {
@@ -178,23 +197,18 @@ function tick() {
   const delta = lastTickMs > 0 ? Math.max(1, Math.min(100, Math.round(now - lastTickMs))) : 16;
   lastTickMs = now;
 
-  const pressedLo = inputState.pressedLo;
-  const pressedHi = inputState.pressedHi;
-  const pointerMoved = inputState.pointerMoved;
-  inputState.pressedLo = 0;
-  inputState.pressedHi = 0;
-  inputState.pointerMoved = false;
+  const frameInput = inputLatch.consumeTick();
 
   try {
     const presented = engine.frame(
       delta,
-      inputState.downLo,
-      inputState.downHi,
-      pressedLo,
-      pressedHi,
-      inputState.x,
-      inputState.y,
-      pointerMoved,
+      frameInput.downLo,
+      frameInput.downHi,
+      frameInput.pressedLo,
+      frameInput.pressedHi,
+      frameInput.x,
+      frameInput.y,
+      frameInput.pointerMoved,
       canvas.width,
       canvas.height,
     );
@@ -210,7 +224,7 @@ function tick() {
     }
     if (engine.isExiting()) {
       stopped = true;
-      clearTimeout(tickTimer);
+      cancelScheduledTick();
       store.flushPendingGlobal();
       post({ type: "status", ...store.status(), frames });
       closeSyncReaders();
@@ -308,13 +322,7 @@ globalThis.onmessage = async (event) => {
       case "input":
         if (!stopped && engine) {
           if (message.pressedLo || message.pressedHi) hasUserInput = true;
-          inputState.downLo = message.downLo >>> 0;
-          inputState.downHi = message.downHi >>> 0;
-          inputState.pressedLo = (inputState.pressedLo | (message.pressedLo >>> 0)) >>> 0;
-          inputState.pressedHi = (inputState.pressedHi | (message.pressedHi >>> 0)) >>> 0;
-          inputState.x = message.x | 0;
-          inputState.y = message.y | 0;
-          if (message.pointerMoved) inputState.pointerMoved = true;
+          inputLatch.apply(message);
         }
         break;
       case "commit-text":
@@ -354,12 +362,9 @@ globalThis.onmessage = async (event) => {
         break;
       case "pause":
         paused = true;
-        clearTimeout(tickTimer);
+        cancelScheduledTick();
         if (engine) engine.releaseAllInputs();
-        inputState.downLo = 0;
-        inputState.downHi = 0;
-        inputState.pressedLo = 0;
-        inputState.pressedHi = 0;
+        inputLatch.reset();
         break;
       case "resume":
         if (!stopped && paused) {
@@ -396,7 +401,7 @@ globalThis.onmessage = async (event) => {
         break;
       case "close":
         stopped = true;
-        clearTimeout(tickTimer);
+        cancelScheduledTick();
         closeSyncReaders();
         if (engine) {
           try {
