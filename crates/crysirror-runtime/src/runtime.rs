@@ -239,11 +239,11 @@ impl SharedHost {
                 },
                 pcm16_gain, pacing,
             )
-            .map_err(|error| Error::Io(error.to_string()))?;
+            .map_err(|error| Error::Io(format!("{error:#}")))?;
         for audio in self.media.take_audio() {
             self.channel_audio
                 .submit(audio.client.0, audio.request)
-                .map_err(|error| Error::Io(error.to_string()))?;
+                .map_err(|error| Error::Io(format!("{error:#}")))?;
         }
         let slot = 0x7100_0000 + id;
         self.surfaces.push((client, slot, Some((1, 1, vec![0, 0, 0, 255]))));
@@ -1627,7 +1627,7 @@ impl HostServices for SharedHost {
             return Err(Error::NotFound);
         }
         self.engine.ui.window_requests.set_icon(client.0, size, rgba)
-            .map_err(|error| Error::Io(error.to_string()))
+            .map_err(|error| Error::Io(format!("{error:#}")))
     }
     fn window_focused(&self, client: ClientId) -> crysirror_core::Result<Option<bool>> {
         if !self.clients.contains(&client) {
@@ -5498,7 +5498,7 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
             let requested = name == asset;
             match result {
                 Ok(Some(facts)) => self.cache_facts(name, facts)?,
-                Err(error) if requested => return Err(Error::Io(error.to_string())),
+                Err(error) if requested => return Err(Error::Io(format!("{error:#}"))),
                 _ => {}
             }
             if requested { return Ok(true); }
@@ -5508,7 +5508,7 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         let permit = match self.tasks.reserve() {
             Ok(permit) => permit,
             Err(error) if error.is::<crysirror_tasks::CapacityExceeded>() => return Ok(false),
-            Err(error) => return Err(Error::Io(error.to_string())),
+            Err(error) => return Err(Error::Io(format!("{error:#}"))),
         };
         let job = permit.spawn(move |cancel| {
             cancel.check()?;

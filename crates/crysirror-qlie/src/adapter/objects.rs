@@ -3156,32 +3156,47 @@ impl QlieVm {
                     self.put_parent(h, &id)?;
                 }
                 "m" => {
-                    let motion = if let Some(Value::Text(name)) =
-                        a.first().filter(|v| v.integer().is_err())
-                    {
-                        match self.objects[&id].bundle.as_ref().and_then(|b| {
-                            b.animation
-                                .motions
-                                .iter()
-                                .position(|v| v.name.eq_ignore_ascii_case(name))
-                        }) {
-                            Some(index) => index,
-                            None => return Ok(true),
+                    let motion = match a.first() {
+                        Some(Value::Text(name)) => {
+                            if let Some(index) = self.objects[&id].bundle.as_ref().and_then(|b| {
+                                b.animation
+                                    .motions
+                                    .iter()
+                                    .position(|v| v.name.eq_ignore_ascii_case(name))
+                            }) {
+                                index
+                            } else if let Some(requested) = crate::expression::parse_integer(name) {
+                                if requested < 0 {
+                                    return Ok(true);
+                                }
+                                let index = usize::try_from(requested)?;
+                                if self.objects[&id]
+                                    .bundle
+                                    .as_ref()
+                                    .is_some_and(|b| index >= b.animation.motions.len())
+                                {
+                                    return Ok(true);
+                                }
+                                index
+                            } else {
+                                return Ok(true);
+                            }
                         }
-                    } else {
-                        let requested = n(0)?;
-                        if requested < 0 {
-                            return Ok(true);
+                        _ => {
+                            let requested = n(0)?;
+                            if requested < 0 {
+                                return Ok(true);
+                            }
+                            let index = usize::try_from(requested)?;
+                            if self.objects[&id]
+                                .bundle
+                                .as_ref()
+                                .is_some_and(|b| index >= b.animation.motions.len())
+                            {
+                                return Ok(true);
+                            }
+                            index
                         }
-                        let index = usize::try_from(requested)?;
-                        if self.objects[&id]
-                            .bundle
-                            .as_ref()
-                            .is_some_and(|b| index >= b.animation.motions.len())
-                        {
-                            return Ok(true);
-                        }
-                        index
                     };
                     let o = self.objects.get_mut(&id).unwrap();
                     if o.motion == motion && n(1)? == 0 {
@@ -6574,5 +6589,115 @@ mod optional_argument_tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn named_motion_selector_resolves_names_numeric_strings_and_ignores_unknown() {
+        #[derive(Default)]
+        struct DummyHost;
+        impl crysirror_core::service::FileSystem for DummyHost {
+            fn read(
+                &mut self,
+                _: ClientId,
+                _: &crysirror_core::path::VfsPath,
+            ) -> crysirror_core::Result<Vec<u8>> {
+                Err(crysirror_core::Error::NotFound)
+            }
+            fn write_atomic(
+                &mut self,
+                _: ClientId,
+                _: &crysirror_core::path::VfsPath,
+                _: &[u8],
+            ) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for DummyHost {
+            fn now_ms(&self) -> u64 {
+                42
+            }
+            fn submit(
+                &mut self,
+                _: ClientId,
+                _: &[crysirror_core::state::Command],
+            ) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let src = b"@@top\n\t\\m,\"click\"\n\t\\m,\"auto\"\n\t\\m,\"unknown\"\n\t\\m,\"0\"\n\t\\m,2\n";
+        let program = Arc::new(crate::program::Program::parse("startup.s", src).unwrap());
+        let mut machine = Machine::new(
+            BTreeMap::from([("startup.s".into(), program.clone())]),
+            "startup.s",
+        )
+        .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "startup.s".into(),
+                canvas: [800, 600],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        let anim = Arc::new(animation::Animation {
+            size: [64, 64],
+            depth: 0,
+            motions: vec![
+                animation::Motion {
+                    name: "none".into(),
+                    duration_ms: 0,
+                    layers: vec![],
+                },
+                animation::Motion {
+                    name: "Click".into(),
+                    duration_ms: 1000,
+                    layers: vec![],
+                },
+                animation::Motion {
+                    name: "Auto".into(),
+                    duration_ms: 1000,
+                    layers: vec![],
+                },
+            ],
+            capture_both: false,
+            external: [0.; 32],
+            external_scale: [1.; 32],
+            external_aliases: vec![],
+            memo: String::new(),
+        });
+        vm.objects.insert(
+            "cur".into(),
+            Object {
+                kind: "img".into(),
+                bundle: Some(resources::Bundle {
+                    id: 1,
+                    animation: anim,
+                    images: vec![],
+                    sounds: vec![],
+                }),
+                ..Default::default()
+            },
+        );
+        machine.object_types.insert("cur".into(), "img".into());
+        machine.frame.selection = vec!["cur".into()];
+        machine.scope = "cur".into();
+        let mut host = DummyHost;
+
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 1, "\\m,\"click\" must select motion 1");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[1]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "\\m,\"auto\" must select motion 2");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[2]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "unknown motion name must be a no-op");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[3]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 0, "numeric string \"0\" must select motion 0");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[4]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "integer 2 must select motion 2");
     }
 }

@@ -146,6 +146,8 @@ struct Traversal<'a> {
     priority:f32,
     coverage_write:bool,
     inherited_blend: Option<u8>,
+    collect_collision: bool,
+    tie_order_base: u64,
     root_aliases: &'a [(String, String)],
 }
 impl Traversal<'_> {
@@ -309,7 +311,7 @@ impl Traversal<'_> {
         }
         let id = self.object.children[self.active];
         spec["id"] = json!(id);
-        spec["tie_order"]=json!((u64::from(self.object.layer)<<32)|self.active as u64);
+        spec["tie_order"]=json!(self.tie_order_base|self.active as u64);
         let rect: [f32; 4] = serde_json::from_value(spec["rect"].clone())?;
         ensure!(
             crysirror_scene::layer::rect_valid(rect),
@@ -928,6 +930,9 @@ impl Traversal<'_> {
                 continue;
             }
             if sample.kind == 6 {
+                if !self.collect_collision {
+                    continue;
+                }
                 //5A4740 emits a unit collision quad through the same complete
                 //ancestor transform as drawing, including rotated/nested views.
                 let Some(quad)=self.collision_quad(parent,&sample,[1.,1.],
@@ -945,6 +950,9 @@ impl Traversal<'_> {
                 continue;
             }
             if sample.kind == 8 {
+                if !self.collect_collision {
+                    continue;
+                }
                 //5A4C04 draws only in the editor. In player mode5A48B8
                 //registers image coverage in the native collision table.
                 let Some(member) = usize::try_from(sample.image)
@@ -1701,22 +1709,30 @@ fn update_bars(
         .collect();
     for id in bars {
         let bar = &vm.objects[&id];
+        let part_ids = ["track", "fill", "thumb"].map(|part| {
+            bar.properties
+                .get(&format!("bar/{part}_id"))
+                .and_then(|v| v.first())
+                .map(Value::text)
+        });
+        let hide_bar_parts = |vm: &mut QlieVm| {
+            for cid in part_ids.iter().flatten() {
+                if let Some(child) = vm.objects.get_mut(cid) {
+                    child.visible = false;
+                }
+            }
+        };
         if !bar.visible || !QlieVm::output_mask_allows_with(bar, output_mask) {
             if bar.ui_registered && bar.ui_visible != Some(false) {
                 ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
                 vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
             }
+            hide_bar_parts(vm);
             continue;
         }
         let now = vm.visual_time(bar.thread, bar.started, host_now);
-        let child = |part: &str| {
-            bar.properties
-                .get(&format!("bar/{part}_id"))
-                .and_then(|v| v.first())
-                .map(Value::text)
-        };
-        let thumb_id = child("thumb");
-        let track_id = match child("track") {
+        let [track_id, fill_id, thumb_id] = part_ids.clone();
+        let track_id = match track_id {
             Some(track) => track,
             None => {
                 // Native scrollbars without loaded parts simply do not
@@ -1734,10 +1750,10 @@ fn update_bars(
                     ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
                     vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                 }
+                hide_bar_parts(vm);
                 continue;
             }
         };
-        let fill_id = child("fill");
         // QLIE l2 permits an empty thumb; retain track/fill and slider input.
         let thumb = match thumb_id.as_deref() {
             Some(child_id) => match vm.objects.get(child_id) {
@@ -1747,6 +1763,7 @@ fn update_bars(
                         ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
                         vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                     }
+                    hide_bar_parts(vm);
                     log::warn!("QLIE scrollbar {id} thumb object {child_id} retired; skipping");
                     continue;
                 }
@@ -1760,6 +1777,7 @@ fn update_bars(
                     ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
                     vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                 }
+                hide_bar_parts(vm);
                 log::warn!("QLIE scrollbar {id} track object {track_id} retired; skipping");
                 continue;
             }
@@ -1773,6 +1791,7 @@ fn update_bars(
                 ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
                 vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
             }
+            hide_bar_parts(vm);
             continue;
         }
         let vertical = property_int(bar, "bar/vertical", 0) != 0;
@@ -1887,38 +1906,76 @@ fn update_bars(
         bar.ui_visible = Some(true);
         bar.ui_enabled = Some(enabled);
         bar.ui_bar_value = Some(value_bits);
-        // Native TBar draws every part itself from one retained geometry:
-        // the track, the value fill and the centered thumb all consume this
-        // frame's rect, the object priority and the stored byte profile.
-        // The part objects keep their decoded assets for extent and hit use
-        // only; their own traversal is skipped in `update`.
-        let track_draw = bar_part(vm.objects.get(&track_id).unwrap())
-            .map(|part| ([0., 0., track[0], track[1]], [0., 0., 1., 1.], part.asset));
-        publish_bar_part(vm, commands, layer, &track_id, track_draw, 0, bar_priority)?;
+        // Native TBar derives slider travel and input hit rects from logical
+        // `animation.size` (`track` / `thumb`), while ABMP-backed track and
+        // thumb parts render via their own ABMP keyframes (preserving offsets,
+        // anchors, and images larger or smaller than the logical travel box).
+        // Non-ABMP plain images draw at their native bitmap size without
+        // stretching to `track`. Value fill uses UV cropping against `track`.
+        if vm.objects.get(&track_id).is_some_and(|o| o.bundle.is_some()) {
+            publish_bar_group(
+                vm,
+                commands,
+                layer,
+                &track_id,
+                [0., 0., track[0].max(1.), track[1].max(1.)],
+                0,
+                bar_priority,
+            )?;
+        } else {
+            let track_draw = bar_part(vm.objects.get(&track_id).unwrap()).map(|part| {
+                (
+                    [0., 0., part.size[0] as f32, part.size[1] as f32],
+                    [0., 0., 1., 1.],
+                    part.asset,
+                )
+            });
+            publish_bar_part(vm, commands, layer, &track_id, track_draw, 0, bar_priority)?;
+        }
         let fill_draw = fill_id.as_deref().and_then(|fill| {
             let part = bar_part(vm.objects.get(fill)?)?;
             let (rect, uv) =
-                bar_fill_geometry([rect[2], rect[3]], part.size, current, maximum_value, vertical)?;
+                bar_fill_geometry(track, part.size, current, maximum_value, vertical)?;
             Some((rect, uv, part.asset))
         });
         if let Some(fill) = fill_id.as_deref() {
             publish_bar_part(vm, commands, layer, fill, fill_draw, 5, bar_priority)?;
         }
-        let thumb_draw = thumb_id.as_deref().and_then(|thumb| {
-            let part = bar_part(vm.objects.get(thumb)?)?;
-            Some((
-                [
-                    thumb_position[0],
-                    thumb_position[1],
-                    part.size[0] as f32,
-                    part.size[1] as f32,
-                ],
-                [0., 0., 1., 1.],
-                part.asset,
-            ))
-        });
-        if let Some(thumb) = thumb_id.as_deref() {
-            publish_bar_part(vm, commands, layer, thumb, thumb_draw, 10, bar_priority)?;
+        if let Some(thumb_obj_id) = thumb_id.as_deref() {
+            if vm
+                .objects
+                .get(thumb_obj_id)
+                .is_some_and(|o| o.bundle.is_some())
+            {
+                publish_bar_group(
+                    vm,
+                    commands,
+                    layer,
+                    thumb_obj_id,
+                    [
+                        thumb_position[0],
+                        thumb_position[1],
+                        thumb[0].max(1.),
+                        thumb[1].max(1.),
+                    ],
+                    10,
+                    bar_priority,
+                )?;
+            } else {
+                let thumb_draw = bar_part(vm.objects.get(thumb_obj_id).unwrap()).map(|part| {
+                    (
+                        [
+                            thumb_position[0],
+                            thumb_position[1],
+                            part.size[0] as f32,
+                            part.size[1] as f32,
+                        ],
+                        [0., 0., 1., 1.],
+                        part.asset,
+                    )
+                });
+                publish_bar_part(vm, commands, layer, thumb_obj_id, thumb_draw, 10, bar_priority)?;
+            }
         }
         for (child_id, z) in [
             (Some(track_id.as_str()), 0),
@@ -2001,7 +2058,36 @@ fn publish_bar_part(
     }
     Ok(())
 }
-/// Frame input fingerprint: rebuilt only when the sampled inputs change.
+
+/// Publish a transparent container layer for an ABMP-backed scrollbar part
+/// (`track` or `thumb`) so its own `Traversal::bundle()` draws all keyframes
+/// at native coordinates/offsets under `bar_layer`.
+fn publish_bar_group(
+    vm: &mut QlieVm,
+    commands: &mut Vec<serde_json::Value>,
+    bar_layer: u32,
+    child_id: &str,
+    rect: [f32; 4],
+    z: i32,
+    priority: i32,
+) -> Result<()> {
+    let object = vm
+        .objects
+        .get_mut(child_id)
+        .context("QLIE scrollbar image child")?;
+    let order = priority
+        .checked_add(z)
+        .context("QLIE scrollbar part priority overflow")?;
+    let tie_order = (u64::from(bar_layer) << 32) | u64::from(z.max(0) as u32);
+    let spec = json!({"id":object.layer,"parent":bar_layer,"rect":rect,"order":[order,0],"tie_order":tie_order,"paint":{"kind":"group"}});
+    if object.part_spec.as_ref() != Some(&spec) {
+        commands.push(json!({"op":"put","layer":spec}));
+        object.part_spec = Some(spec);
+    }
+    object.created = true;
+    object.visible = true;
+    Ok(())
+}
 /// FNV-1a over the sampled values in order.
 pub(super) fn frame_input_fingerprint(values: &[i64]) -> u64 {
     values.iter().fold(0xcbf29ce484222325u64, |hash, value| {
@@ -3052,6 +3138,75 @@ mod tests {
     }
 
     #[test]
+    fn abmp_bar_track_publishes_group_carrier_instead_of_stretching_bitmap() {
+        let mut vm = vm();
+        let bar = vm.objects.get_mut(BAR_ID).unwrap();
+        bar.created = true;
+        bar.visible = true;
+        bar.position = [100, 200, 100];
+        bar.properties
+            .insert("bar/track_id".into(), vec![Value::Text("bar/track".into())]);
+        let anim = Arc::new(animation::Animation {
+            size: [308, 18],
+            depth: 0,
+            motions: vec![],
+            capture_both: false,
+            external: [0.; 32],
+            external_scale: [1.; 32],
+            external_aliases: vec![],
+            memo: String::new(),
+        });
+        vm.objects.insert(
+            "bar/track".into(),
+            Object {
+                kind: "img".into(),
+                layer: 51,
+                thread: ThreadKind::Game,
+                properties: BTreeMap::from([
+                    ("bar/owner".into(), vec![Value::Text(BAR_ID.into())]),
+                    ("bar/part".into(), vec![Value::Text("track".into())]),
+                ]),
+                bundle: Some(resources::Bundle {
+                    id: 7,
+                    animation: anim,
+                    images: vec![resources::Member {
+                        name: "track".into(),
+                        bytes: Arc::from([]),
+                        metadata: json!({}),
+                        slot: 0,
+                        nested: None,
+                        model: None,
+                        scene_model: None,
+                    }],
+                    sounds: vec![],
+                }),
+                images: vec![Some(UploadedImage {
+                    path: crysirror_core::path::VfsPath::new(
+                        crysirror_core::path::Mount::Asset,
+                        "__img/track",
+                    )
+                    .unwrap(),
+                    size: [328, 52],
+                    opaque: false,
+                })],
+                ..Default::default()
+            },
+        );
+        let mut host = Host {
+            now: 1000,
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        let mut ui = Vec::new();
+        update_bars(&mut vm, &mut host, &mut commands, &mut ui).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["layer"]["paint"]["kind"], "group");
+        assert_eq!(commands[0]["layer"]["rect"], json!([0., 0., 308., 18.]));
+        assert!(vm.objects["bar/track"].visible);
+        assert_eq!(vm.objects["bar/track"].position[2], 100);
+    }
+
+    #[test]
     fn ui_dirty_checks_suppress_unchanged_steady_state_batches() {
         use std::cell::RefCell;
 
@@ -3853,6 +4008,32 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     order.sort_by_key(|(group, _)| *group);
     let mut layer_frames: BTreeMap<u32, CachedLayerFrame> = BTreeMap::new();
     for (_, object_id) in &order {
+        let bar_part_info: Option<(bool, u64)> = {
+            let o = &vm.objects[object_id];
+            if o.kind == "img" && o.properties.contains_key("bar/owner") {
+                let owner_layer = o
+                    .properties
+                    .get("bar/owner")
+                    .and_then(|v| v.first())
+                    .map(Value::text)
+                    .and_then(|owner_id| vm.objects.get(&owner_id))
+                    .map(|owner| owner.layer)
+                    .unwrap_or(o.layer);
+                let part_name = o
+                    .properties
+                    .get("bar/part")
+                    .and_then(|v| v.first())
+                    .map(Value::text);
+                let (traverse, z_slot) = match part_name.as_deref() {
+                    Some("track") => (o.bundle.is_some(), 0u64),
+                    Some("thumb") => (o.bundle.is_some(), 10u64),
+                    _ => (false, 5u64),
+                };
+                Some((traverse, (u64::from(owner_layer) << 32) | (z_slot << 16)))
+            } else {
+                None
+            }
+        };
         let o = vm.objects.get_mut(object_id).unwrap();
         if o.thread != vm.host_thread {
             continue;
@@ -3910,10 +4091,10 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             }
             continue;
         }
-        // Bar parts are drawn by their owner in update_bars from the bar's
-        // own per-frame geometry; the child keeps only its decoded asset and
-        // hit data, so its traversal must not draw or register collision.
-        if o.kind == "img" && o.properties.contains_key("bar/owner") {
+        // Non-ABMP bar parts and `fill` parts are drawn directly in update_bars;
+        // ABMP-backed `track` and `thumb` parts traverse their keyframes under
+        // their bar-owned group container without registering collision masks.
+        if matches!(bar_part_info, Some((false, _))) {
             continue;
         }
         if o.properties.contains_key("col") {
@@ -4079,7 +4260,8 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
         //Native collision preparation is synchronous. Its worker equivalent
         //must publish a whole replacement shape, not hide the live widget
         //between a pointer-down and release while the new mask is pending.
-        let collision_pass = o.bundle.is_some();
+        let collision_pass = o.bundle.is_some() && bar_part_info.is_none();
+        let tie_order_base = bar_part_info.map_or(u64::from(o.layer) << 32, |(_, base)| base);
         let previous_hit = if collision_pass {
             o.hit_bounds.take().zip(o.hit_mask.take())
         } else {
@@ -4136,6 +4318,8 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 priority,
                 coverage_write:false,
                 inherited_blend: None,
+                collect_collision: bar_part_info.is_none(),
+                tie_order_base,
                 root_aliases: &bundle.animation.external_aliases,
             };
             let result = traversal.bundle(&bundle, time, parent, traversal.object.motion, 0);
@@ -4209,6 +4393,8 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                     priority,
                 coverage_write:false,
                     inherited_blend: None,
+                    collect_collision: bar_part_info.is_none(),
+                    tie_order_base,
                     root_aliases: &[],
                 };
                 traversal.layer(spec)?;
