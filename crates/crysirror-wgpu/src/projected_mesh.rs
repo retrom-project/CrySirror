@@ -8,7 +8,7 @@ impl Renderer {
         assets: &mut Assets,
         canvas: [u32; 2],
         output: Option<(String, [u32; 2], u64)>,
-        records: &mut Vec<FilterGpu>,
+        records: &mut FilterRecords,
         vertices: &mut Vec<clip_sampling::LayerVertex>,
         draws: &mut Vec<Draw>,
         filter_keys: Option<(String, String)>,
@@ -118,7 +118,6 @@ impl Renderer {
             for axis in 0..3 {
                 filter.add[axis] = (filter.add[axis] + part.add[axis]).clamp(-1., 1.);
             }
-            let filter_index = records.len() as f32;
             // Into an owned target, as image quads: the target's own mask
             // viewport and blend origin.
             let into_target = output.is_some();
@@ -128,7 +127,7 @@ impl Renderer {
             filter_sampling(&mut record,sampling);
             stored_blend::configure(&mut record, part.blend.unwrap_or(p.blend),if into_target {[0.;2]} else {self.blend_origin},p.opacity);
             coverage::configure(&mut record,coverage_active);
-            records.push(record);
+            let filter_index = records.push(record);
             let start = vertices.len() as u32;
             for index in &part.indices {
                 vertices.push(clip_sampling::mesh_vertex(

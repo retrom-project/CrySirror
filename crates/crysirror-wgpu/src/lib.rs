@@ -318,6 +318,36 @@ struct FilterGpu {
     h: [f32; 4],
     i: [f32; 4],
 }
+/// Deduplicated per-frame filter table. Slot 0 stays reserved as the neutral
+/// sentinel so every active filtered/stored-blend draw gets an index `>= 1`.
+pub(crate) struct FilterRecords {
+    records: Vec<FilterGpu>,
+    dedup: std::collections::HashMap<[u8; std::mem::size_of::<FilterGpu>()], u32>,
+}
+impl FilterRecords {
+    fn new(sentinel: FilterGpu) -> Self {
+        Self {
+            records: vec![sentinel],
+            dedup: std::collections::HashMap::new(),
+        }
+    }
+    pub(crate) fn push(&mut self, record: FilterGpu) -> f32 {
+        let key: [u8; std::mem::size_of::<FilterGpu>()] = bytemuck::cast(record);
+        if let Some(&idx) = self.dedup.get(&key) {
+            return idx as f32;
+        }
+        let idx = self.records.len() as u32;
+        self.records.push(record);
+        self.dedup.insert(key, idx);
+        idx as f32
+    }
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+    fn as_slice(&self) -> &[FilterGpu] {
+        &self.records
+    }
+}
 fn filter_gpu(f: &crysirror_scene::layer::LayerFilter,_viewport:[f32;4]) -> FilterGpu {
     use crysirror_scene::layer::Distortion;
     let coverage = f.mask.as_ref().and_then(|m|m.coverage);
@@ -461,6 +491,9 @@ pub struct Renderer {
     snapshot_plain_images: std::collections::HashMap<(u32, String), blake3::Hash>,
     snapshot_rasterizations: u64,
     filter_buffer: Option<wgpu::Buffer>,
+    /// WebGL2 (`!filter_uses_storage`) Rgba32Float LUT texture holding up to
+    /// `16 * max_texture_dimension_2d` deduplicated `FilterGpu` records.
+    filter_texture: Option<(wgpu::Texture, wgpu::TextureView, u32)>,
     mask_viewport:[f32;4],
     /// (mask key, curve key) → bind group over this frame's filter buffer.
     filter_binds: std::collections::HashMap<(String, String), wgpu::BindGroup>,
@@ -696,12 +729,32 @@ impl DrawPipelines {
         let quad_wgsl: std::borrow::Cow<'static, str> = if filter_uses_storage {
             crysirror_shaders::wgsl::QUAD_V2.into()
         } else {
+            const FILTER_LUT_DECL: &str = "\
+@group(1) @binding(0) var filters_tex: texture_2d<f32>;
+fn load_filter(index: u32) -> LayerFilter {
+    let dims = textureDimensions(filters_tex, 0);
+    let max_idx = dims.y * 16u - 1u;
+    let clamped = min(index, max_idx);
+    let row = i32(clamped >> 4u);
+    let col = i32((clamped & 15u) * 9u);
+    return LayerFilter(
+        textureLoad(filters_tex, vec2<i32>(col + 0, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 1, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 2, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 3, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 4, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 5, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 6, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 7, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 8, row), 0),
+    );
+}";
             crysirror_shaders::wgsl::QUAD_V2
                 .replace(
                     "@group(1) @binding(0) var<storage, read> filters: array<LayerFilter>;",
-                    "@group(1) @binding(0) var<uniform> filters: array<LayerFilter, 112>;",
+                    FILTER_LUT_DECL,
                 )
-                .replace("filters[in.filter_index]", "filters[min(in.filter_index, 111u)]")
+                .replace("filters[in.filter_index]", "load_filter(in.filter_index)")
                 .into()
         };
         let quad_shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -717,10 +770,18 @@ impl DrawPipelines {
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32];
         const LAYER_ATTR: [wgpu::VertexAttribute; 6] =
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32,4=>Float32x4,5=>Float32x4];
-        let filter_buffer_ty = if filter_uses_storage {
-            wgpu::BufferBindingType::Storage { read_only: true }
+        let filter_binding_ty = if filter_uses_storage {
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            }
         } else {
-            wgpu::BufferBindingType::Uniform
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            }
         };
         let filter_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer filter layout"),
@@ -728,11 +789,7 @@ impl DrawPipelines {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: filter_buffer_ty,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
+                    ty: filter_binding_ty,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -958,6 +1015,7 @@ impl Renderer {
             mask_viewport:[1.,1.,0.,0.],
             coverage_planes: BTreeMap::new(),
             filter_buffer: None,
+            filter_texture: None,
             filter_binds: std::collections::HashMap::new(),
             engine_frame: Vec::new(),
             sampler,
@@ -1897,7 +1955,7 @@ impl Renderer {
                 if let Some(s)=&f.stencil {self.ensure_image(assets,p.owner,&s.asset,ck)?;}
             }
         }
-        let mut records = vec![FilterGpu {
+        let mut records = FilterRecords::new(FilterGpu {
             a: [0.; 4],
             b: [0.; 4],
             c: [0.; 4],
@@ -1907,7 +1965,7 @@ impl Renderer {
             g: [0.; 4],
             h: [1.; 4],
             i: [0.;4],
-        }];
+        });
         let mut vertices = Vec::with_capacity(frame.len() * 6);
         let mut draws = Vec::new();
         let mut pending_targets = BTreeSet::new();
@@ -2133,13 +2191,12 @@ impl Renderer {
             }
             if p.target.as_ref().is_some_and(|t|t.spec.opaque) || consume || p.filter.is_some() || matches!(p.blend,Blend::StoredByte{..})
                 ||p.sampling.profile==crysirror_scene::layer::ImageSampleProfile::StoredByte128 {
-                let index = records.len() as f32;
                 let mut record=filter_gpu(&p.filter.clone().unwrap_or_default(),if p.output.is_some(){[1.,1.,0.,0.]}else{self.mask_viewport});
                 filter_sampling(&mut record,p.sampling);
                 stored_blend::configure(&mut record,p.blend,if p.output.is_some(){[0.;2]}else{self.blend_origin},p.opacity);
                 if p.target.as_ref().is_some_and(|t|t.spec.opaque) { record.i[3]=(record.i[3] as u32 | 1) as f32; }
                 coverage::configure(&mut record,consume);
-                records.push(record);
+                let index = records.push(record);
                 for v in &mut quad {
                     v.filter = index;
                 }
@@ -2200,40 +2257,80 @@ impl Renderer {
         }
         draws.retain(|draw|draw.output.as_ref().is_none_or(|(key,_,_)|!pending_targets.contains(key)));
         self.pending_target_outputs = pending_targets;
-        // Upload this frame's filter records and (re)build mask/curve bind groups.
+        // Upload this frame's deduplicated filter records and (re)build mask/curve bind groups.
         self.filter_binds.clear();
-        if records.len() > 1 {
-            const WEBGL2_MAX_FILTERS: usize = 112;
-            let upload_records = if self.draw_pipelines.filter_uses_storage {
-                &records[..]
+        if records.len() > 1 || draws.iter().any(|d| d.filter.is_some()) {
+            let filter_resource: wgpu::BindingResource<'_> = if self.draw_pipelines.filter_uses_storage {
+                let bytes: &[u8] = bytemuck::cast_slice(records.as_slice());
+                let required_size = (bytes.len() as u64).next_power_of_two();
+                if self
+                    .filter_buffer
+                    .as_ref()
+                    .map_or(true, |b| b.size() < required_size)
+                {
+                    self.filter_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("layer filters"),
+                        size: required_size,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                }
+                let buffer = self.filter_buffer.as_ref().unwrap();
+                self.gpu.queue.write_buffer(buffer, 0, bytes);
+                buffer.as_entire_binding()
             } else {
-                &records[..records.len().min(WEBGL2_MAX_FILTERS)]
+                const FILTERS_PER_ROW: usize = 16;
+                const TEXELS_PER_FILTER: u32 = 9;
+                const LUT_WIDTH: u32 = (FILTERS_PER_ROW as u32) * TEXELS_PER_FILTER; // 144 texels -> 2304 B/row
+                let max_rows = self.gpu.device.limits().max_texture_dimension_2d.max(1);
+                let max_filters = (max_rows as usize).saturating_mul(FILTERS_PER_ROW);
+                let slice = records.as_slice();
+                let count = slice.len().min(max_filters);
+                let used_rows = count.div_ceil(FILTERS_PER_ROW).max(1) as u32;
+                let needs_alloc = self
+                    .filter_texture
+                    .as_ref()
+                    .is_none_or(|(_, _, h)| *h < used_rows);
+                if needs_alloc {
+                    let alloc_rows = used_rows.next_power_of_two().min(max_rows);
+                    let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("layer filters lut"),
+                        size: wgpu::Extent3d {
+                            width: LUT_WIDTH,
+                            height: alloc_rows,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    self.filter_texture = Some((tex, view, alloc_rows));
+                }
+                let (tex, view, _) = self.filter_texture.as_ref().unwrap();
+                let padded_len = (used_rows as usize) * FILTERS_PER_ROW;
+                let mut padded = Vec::with_capacity(padded_len);
+                padded.extend_from_slice(&slice[..count]);
+                padded.resize(padded_len, slice[0]);
+                self.gpu.queue.write_texture(
+                    tex.as_image_copy(),
+                    bytemuck::cast_slice(&padded),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(LUT_WIDTH * 16),
+                        rows_per_image: Some(used_rows),
+                    },
+                    wgpu::Extent3d {
+                        width: LUT_WIDTH,
+                        height: used_rows,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                wgpu::BindingResource::TextureView(view)
             };
-            let bytes: &[u8] = bytemuck::cast_slice(upload_records);
-            let required_size = if self.draw_pipelines.filter_uses_storage {
-                (bytes.len() as u64).next_power_of_two()
-            } else {
-                (WEBGL2_MAX_FILTERS * std::mem::size_of::<FilterGpu>()) as u64
-            };
-            if self
-                .filter_buffer
-                .as_ref()
-                .map_or(true, |b| b.size() < required_size)
-            {
-                let usage = if self.draw_pipelines.filter_uses_storage {
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-                } else {
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
-                };
-                self.filter_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("layer filters"),
-                    size: required_size,
-                    usage,
-                    mapped_at_creation: false,
-                }));
-            }
-            let buffer = self.filter_buffer.as_ref().unwrap();
-            self.gpu.queue.write_buffer(buffer, 0, bytes);
             for d in &draws {
                 let Some((mk, ck)) = &d.filter else { continue };
                 if self.filter_binds.contains_key(&(mk.clone(), ck.clone())) {
@@ -2248,7 +2345,7 @@ impl Renderer {
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: buffer.as_entire_binding(),
+                                resource: filter_resource.clone(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
@@ -2989,4 +3086,37 @@ fn low_memory_internal_raster_preserves_aspect_and_does_not_upscale() {
     assert_eq!(fit_raster_canvas([1600,1200],[1280,720]),[960,720]);
     assert_eq!(fit_raster_canvas([1080,1920],[1280,720]),[405,720]);
     assert_eq!(fit_raster_canvas([640,480],[1280,720]),[640,480]);
+}
+
+#[cfg(test)]
+#[test]
+fn filter_records_deduplicate_identical_entries_while_preserving_slot_zero() {
+    let sentinel = FilterGpu {
+        a: [0.; 4],
+        b: [0.; 4],
+        c: [0.; 4],
+        d: [0.; 4],
+        e: [0.; 4],
+        f: [0.2989, 0.5886, 0.1145, 0.],
+        g: [0.; 4],
+        h: [1.; 4],
+        i: [0.; 4],
+    };
+    let mut table = FilterRecords::new(sentinel);
+    let mut normal_stored = sentinel;
+    normal_stored.i[0] = 1.0;
+    let mut screen_stored = sentinel;
+    screen_stored.i[0] = 2.0;
+
+    // 250 identical particle draws collapse to 1 unique slot, leaving room for Screen.
+    let first = table.push(normal_stored);
+    assert_eq!(first, 1.0);
+    for _ in 0..250 {
+        assert_eq!(table.push(normal_stored), 1.0);
+    }
+    assert_eq!(table.push(screen_stored), 2.0);
+    assert_eq!(table.len(), 3);
+    // Neutral sentinel is not deduplicated against slot 0 so active draws stay >= 1.
+    assert_eq!(table.push(sentinel), 3.0);
+    assert_eq!(table.push(sentinel), 3.0);
 }

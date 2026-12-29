@@ -145,6 +145,7 @@ struct Traversal<'a> {
     paused: bool,
     priority:f32,
     coverage_write:bool,
+    inherited_blend: Option<u8>,
     root_aliases: &'a [(String, String)],
 }
 impl Traversal<'_> {
@@ -232,8 +233,20 @@ impl Traversal<'_> {
         Ok(())
     }
     fn blend_mode(&self,sample:&animation::Sample)->u8 {
-        self.object.properties.get("native_bm").and_then(|v|v.first())
-            .and_then(|v|v.integer().ok()).map_or(sample.native_blend,|v|v as u8)
+        if let Some(v) = self
+            .object
+            .properties
+            .get("native_bm")
+            .and_then(|v| v.first())
+            .and_then(|v| v.integer().ok())
+        {
+            return v as u8;
+        }
+        if sample.native_blend & 0x7f != 0 {
+            sample.native_blend
+        } else {
+            self.inherited_blend.unwrap_or(sample.native_blend)
+        }
     }
     fn sampling(&self,sample:&animation::Sample)->u8 {
         //54640C's mosaic raster selects its integer source texels regardless
@@ -557,11 +570,17 @@ impl Traversal<'_> {
             } else {
                 json!({"kind":"group","tint":[tint[0],tint[1],tint[2],255],"add":sample.add})
             };
-            let node=self.layer(json!({"parent":root,"rect":[instance.position[0]-virtual_size[0]*0.5,instance.position[1]-virtual_size[1]*0.5,logical[0].max(1.),logical[1].max(1.)],"order":[sample.order,0],"opacity":if nested.is_some(){tint[3]}else{255},"paint":paint,"blend":sample.blend,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(sample),2|3)},"filter":{"add":sample.add,"multiply":if nested.is_some(){[f32::from(tint[0])/255.,f32::from(tint[1])/255.,f32::from(tint[2])/255.]}else{[1.,1.,1.]}},"transform":{"z":instance.position[2],"scale_x":scale[0],"scale_y":scale[1]}}))?;
+            let node_blend = animation::blend(self.blend_mode(sample));
+            let node=self.layer(json!({"parent":root,"rect":[instance.position[0]-virtual_size[0]*0.5,instance.position[1]-virtual_size[1]*0.5,logical[0].max(1.),logical[1].max(1.)],"order":[sample.order,0],"opacity":if nested.is_some(){tint[3]}else{255},"paint":paint,"blend":node_blend,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(sample),2|3)},"filter":{"add":sample.add,"multiply":if nested.is_some(){[f32::from(tint[0])/255.,f32::from(tint[1])/255.,f32::from(tint[2])/255.]}else{[1.,1.,1.]}},"transform":{"z":instance.position[2],"scale_x":scale[0],"scale_y":scale[1]}}))?;
             if let Some(child) = nested {
                 let previous = self.direct_sample;
                 let previous_scope = self.instance_scope;
                 let previous_priority=self.priority;
+                let previous_blend = self.inherited_blend;
+                let parent_mode = self.blend_mode(sample);
+                if parent_mode & 0x7f != 0 {
+                    self.inherited_blend = Some(parent_mode);
+                }
                 self.priority+=sample.order;
                 self.instance_scope = previous_scope
                     .checked_mul(1024)
@@ -578,6 +597,7 @@ impl Traversal<'_> {
                 self.direct_sample = previous;
                 self.instance_scope = previous_scope;
                 self.priority=previous_priority;
+                self.inherited_blend = previous_blend;
                 result?;
             }
         }
@@ -1401,14 +1421,34 @@ impl Traversal<'_> {
             let absolute=(sample.kind==3||sample.absolute_dimensions)&&sample.kind!=2;
             //5A4350 computes the anchor from the draw rectangle (not the
             //uncropped image), snaps before adding the member's F32 offset.
+            //Solid fills (kind 1/14) carry their pixel extent in `sample.scale`
+            //on a synthetic `[1, 1]` quad, so anchor snapping must run in pixel
+            //space before converting back to unit-quad pivot coordinates.
             let absolute_bitmap=absolute&&nested.is_none();
-            let anchor_reference=if absolute_bitmap{[100.,100.]}else{size};
+            let solid_fill = matches!(sample.kind, 1 | 14);
+            let anchor_reference = if solid_fill {
+                sample.scale
+            } else if absolute_bitmap {
+                [100., 100.]
+            } else {
+                size
+            };
             let anchor=|axis:usize|->Result<f32>{
                 let value=anchor_reference[axis]*sample.anchor[axis]/100.;
                 Ok(if sample.snap_anchor{queue_integer(value)?as f32}else{value})
             };
             let mut pivot=[anchor(0)?+image_offset[0],anchor(1)?+image_offset[1]];
-            if absolute_bitmap {for axis in 0..2 {pivot[axis]*=size[axis]/100.;}}
+            if solid_fill {
+                for axis in 0..2 {
+                    pivot[axis] = if sample.scale[axis] != 0. {
+                        pivot[axis] / sample.scale[axis]
+                    } else {
+                        0.
+                    };
+                }
+            } else if absolute_bitmap {
+                for axis in 0..2 {pivot[axis]*=size[axis]/100.;}
+            }
             //All image/nested wrappers pass literal0 as reference depth to
             //5A4350. Child canvas depth affects scaling, not the anchor.
             let zanchor=0.;
@@ -1500,12 +1540,19 @@ impl Traversal<'_> {
             //that operation for live and frozen composition alike.
             let previous_coverage=self.coverage_write;
             self.coverage_write|=sample.kind==13;
-            let node=self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-pivot[0],sample.position[1]-pivot[1],node_size[0],node_size[1]],"order":[sample.order,0],"opacity":if snapshot_view||text_surface||nested.is_some() {tint[3]}else{255},"paint":paint,"uv":view_uv,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(&sample),2|3)},"filter":if nested.is_some() {serde_json::Value::Null}else{filter.clone()},"source_crop":if text_surface && !raster_text_surface{json!([0.,0.,size[0],size[1]])}else{serde_json::Value::Null},"transform":{"geometry_order":geometry_order(&sample,text_surface),"z":sample.z-pivot_z,"scale_x":scale[0],"scale_y":scale[1],"scale_z":scale_z,"pivot_x":pivot[0],"pivot_y":pivot[1],"pivot_z":pivot_z,"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"inherit_parent_basis":sample.kind!=23},"blend":sample.blend}))?;
+            let node_blend = animation::blend(self.blend_mode(&sample));
+            let node=self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-pivot[0],sample.position[1]-pivot[1],node_size[0],node_size[1]],"order":[sample.order,0],"opacity":if snapshot_view||text_surface||nested.is_some() {tint[3]}else{255},"paint":paint,"uv":view_uv,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(&sample),2|3)},"filter":if nested.is_some() {serde_json::Value::Null}else{filter.clone()},"source_crop":if text_surface && !raster_text_surface{json!([0.,0.,size[0],size[1]])}else{serde_json::Value::Null},"transform":{"geometry_order":geometry_order(&sample,text_surface),"z":sample.z-pivot_z,"scale_x":scale[0],"scale_y":scale[1],"scale_z":scale_z,"pivot_x":pivot[0],"pivot_y":pivot[1],"pivot_z":pivot_z,"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"inherit_parent_basis":sample.kind!=23},"blend":node_blend}))?;
             if let Some(child) = nested {
                 let previous_priority=self.priority;
+                let previous_blend = self.inherited_blend;
+                let parent_mode = self.blend_mode(&sample);
+                if parent_mode & 0x7f != 0 {
+                    self.inherited_blend = Some(parent_mode);
+                }
                 self.priority+=sample.order;
                 let result=self.bundle(child, sample.seek, node, sample.nested_motion, depth + 1);
                 self.priority=previous_priority;
+                self.inherited_blend = previous_blend;
                 self.coverage_write=previous_coverage;
                 result?;
             }
@@ -1928,9 +1975,11 @@ fn publish_bar_part(
                 .checked_add(z)
                 .context("QLIE scrollbar part priority overflow")?;
             // Layer order is a single flat sequence per client: parts must
-            // carry the object priority like their sibling sprites, with the
-            // fill above the track and the thumb above both.
-            Some(json!({"id":object.layer,"parent":bar_layer,"rect":rect,"order":[order,0],"paint":{"kind":"image","asset":asset},"uv":uv,"sampling":{"profile":"stored_byte128","linear":true}}))
+            // carry the object priority and parent creation tie_order like
+            // their sibling sprites, with the fill above the track and the
+            // thumb above both, blended in native sRGB byte space.
+            let tie_order = (u64::from(bar_layer) << 32) | u64::from(z.max(0) as u32);
+            Some(json!({"id":object.layer,"parent":bar_layer,"rect":rect,"order":[order,0],"tie_order":tie_order,"paint":{"kind":"image","asset":asset},"uv":uv,"blend":animation::blend(0),"sampling":{"profile":"stored_byte128","linear":true}}))
         }
         None => None,
     };
@@ -3984,6 +4033,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 paused,
                 priority,
                 coverage_write:false,
+                inherited_blend: None,
                 root_aliases: &bundle.animation.external_aliases,
             };
             let result = traversal.bundle(&bundle, time, parent, traversal.object.motion, 0);
@@ -4016,7 +4066,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                     None
                 }
             } else {
-                o.images.first().and_then(|i|i.as_ref()).map(|image|json!({"parent":o.layer,"rect":[0,0,image.size[0],image.size[1]],"paint":{"kind":"image","asset":image.path.relative()}}))
+                o.images.first().and_then(|i|i.as_ref()).map(|image|json!({"parent":o.layer,"rect":[0,0,image.size[0],image.size[1]],"paint":{"kind":"image","asset":image.path.relative()},"blend":animation::blend(0),"sampling":{"profile":"stored_byte128","linear":false}}))
             };
             if let Some(spec) = spec {
                 let mut traversal = Traversal {
@@ -4056,6 +4106,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                     paused,
                     priority,
                 coverage_write:false,
+                    inherited_blend: None,
                     root_aliases: &[],
                 };
                 traversal.layer(spec)?;
