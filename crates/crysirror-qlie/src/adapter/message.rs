@@ -139,6 +139,8 @@ pub(super) struct Message {
     margin: [i32; 2],
     cursor: CellCursor,
     glyphs: Vec<PositionedGlyph>,
+    #[serde(default)]
+    min_top_y: i32,
     pub(super) layer: u32,
     pub(super) created: bool,
     pub(super) bound_parent: Option<u32>,
@@ -246,6 +248,19 @@ impl Message {
             (self.area[3] - self.area[1]).max(1) as f32,
         ]
     }
+    /// Pixels of negative-Y overhang (e.g. Line-1 ruby `[rp,0,-18]` exceeding
+    /// `area[1] + margin[1]`) that must remain unclipped above `*MesSurface` y=0.
+    pub(super) fn top_overhang(&self) -> f32 {
+        if self.min_top_y >= 0 {
+            return 0.0;
+        }
+        let surface_top = self.area[1] + self.margin[1] + self.min_top_y;
+        if surface_top < 0 {
+            (-surface_top + 4).min(256) as f32
+        } else {
+            0.0
+        }
+    }
     pub(super) fn new(layer: u32, canvas: [u32; 2]) -> Self {
         Self {
             style: Style::default(),
@@ -254,6 +269,7 @@ impl Message {
             margin: [0, 0],
             cursor: CellCursor::at_start(),
             glyphs: Vec::new(),
+            min_top_y: 0,
             layer,
             created: false,
             bound_parent: None,
@@ -840,6 +856,7 @@ fn markup_with_patch(
                 // ruby inside `[base_y - 18 .. base_y]`, without double-subtracting
                 // `ruby_size[1]`).
                 message.cursor.position[1] = base_start_y + style.ruby_position[1];
+                message.min_top_y = message.min_top_y.min(message.cursor.position[1]);
                 // Shared cell layout retains signed origins, including ruby
                 // and inline pictures above the message's top edge.
                 message.style.size = style.ruby_size;
@@ -1065,6 +1082,7 @@ impl QlieVm {
                 msg.elapsed_ms = 0;
                 msg.text.clear();
                 msg.cursor = CellCursor::at_start();
+                msg.min_top_y = 0;
                 msg.drawn_bounds = None;
                 msg.initial = 0;
                 msg.click = 0;
@@ -1681,5 +1699,15 @@ mod tests {
         );
         assert!(line2_ruby_top >= line1_top + 42);
         assert!(line2_ruby_top + 18 <= line2_top);
+
+        // With TextAreaMarginY=4, Line-1 ruby at y=-18 overhangs 14px (+4px outline pad = 18px)
+        // above `*MesSurface` y=0 so `top_overhang()` keeps Line-1 rubies unclipped.
+        msg.margin = [4, 4];
+        assert_eq!(msg.top_overhang(), 18.0);
+        // A message without negative-Y rubies reports zero top overhang.
+        let mut plain = Message::new(2, [1200, 300]);
+        plain.margin = [4, 4];
+        markup(&host, &mut plain, "普通テキスト", &BTreeMap::new(), "plain-test").unwrap();
+        assert_eq!(plain.top_overhang(), 0.0);
     }
 }

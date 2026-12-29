@@ -1400,8 +1400,10 @@ impl Traversal<'_> {
             let reference=virtual_size.map_or(size,|v|std::array::from_fn(|i|if v[i]>0.{v[i]}else{size[i]}));
             let texture_size=size;
             let mut size = size;
+            let mut primary_crop_y = 0.0f32;
             if !matches!(sample.kind, 1 | 14) && nested.is_none() {
                 let crop = source_rect(sample.primary_rect, reference);
+                primary_crop_y = crop[1];
                 if crop[2] <= 0. || crop[3] <= 0. {
                     if self.coverage_write||sample.kind==13 {
                         //567908 admits the coverage plane before raster cull.
@@ -1549,7 +1551,17 @@ impl Traversal<'_> {
             let previous_coverage=self.coverage_write;
             self.coverage_write|=sample.kind==13;
             let node_blend = animation::blend(self.blend_mode(&sample));
-            let node=self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-pivot[0],sample.position[1]-pivot[1],node_size[0],node_size[1]],"order":[sample.order,0],"opacity":if snapshot_view||text_surface||nested.is_some() {tint[3]}else{255},"paint":paint,"uv":view_uv,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(&sample),2|3)},"filter":if nested.is_some() {serde_json::Value::Null}else{filter.clone()},"source_crop":if text_surface && !raster_text_surface{json!([0.,0.,size[0],size[1]])}else{serde_json::Value::Null},"transform":{"geometry_order":geometry_order(&sample,text_surface),"z":sample.z-pivot_z,"scale_x":scale[0],"scale_y":scale[1],"scale_z":scale_z,"pivot_x":pivot[0],"pivot_y":pivot[1],"pivot_z":pivot_z,"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"inherit_parent_basis":sample.kind!=23},"blend":node_blend}))?;
+            let text_crop_top = if text_surface && !raster_text_surface && primary_crop_y == 0.0 {
+                -self
+                    .object
+                    .message
+                    .as_ref()
+                    .map(message::Message::top_overhang)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let node=self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-pivot[0],sample.position[1]-pivot[1],node_size[0],node_size[1]],"order":[sample.order,0],"opacity":if snapshot_view||text_surface||nested.is_some() {tint[3]}else{255},"paint":paint,"uv":view_uv,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(&sample),2|3)},"filter":if nested.is_some() {serde_json::Value::Null}else{filter.clone()},"source_crop":if text_surface && !raster_text_surface{json!([0.,text_crop_top,size[0],size[1]-text_crop_top])}else{serde_json::Value::Null},"transform":{"geometry_order":geometry_order(&sample,text_surface),"z":sample.z-pivot_z,"scale_x":scale[0],"scale_y":scale[1],"scale_z":scale_z,"pivot_x":pivot[0],"pivot_y":pivot[1],"pivot_z":pivot_z,"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"inherit_parent_basis":sample.kind!=23},"blend":node_blend}))?;
             if let Some(child) = nested {
                 let previous_priority=self.priority;
                 let previous_blend = self.inherited_blend;

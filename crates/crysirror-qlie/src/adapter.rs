@@ -680,7 +680,7 @@ impl QlieVm {
         #[cfg(target_arch = "wasm32")]
         let step_start = web_time::Instant::now();
         #[cfg(target_arch = "wasm32")]
-        const BROWSER_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        const BROWSER_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
         if self.random.is_none() {
             use crysirror_core::service::{SessionSeedSource, SessionSeedState};
             if self.random_seed.is_none() {
