@@ -11,12 +11,24 @@ use crysirror_core::{
 
 const FILE: &str = "crysirror-qlie-translation.json";
 
+/// Explicit legacy 8-bit text encoding override for QLIE scripts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextEncoding {
+    #[default]
+    Auto,
+    Sjis,
+    Gbk,
+    Utf8,
+}
+
 /// Client-local translation options. Original game installations need no file.
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Patch {
-    gbk_wrappers: bool,
-    relaxed_ruby: bool,
+    pub gbk_wrappers: bool,
+    pub relaxed_ruby: bool,
+    pub text_encoding: TextEncoding,
 }
 
 impl Patch {
@@ -44,6 +56,45 @@ impl Patch {
     /// Decode the 8-bit body after the reader has handled Unicode and NULs.
     pub fn decode_legacy(self, bytes: &[u8]) -> Result<String> {
         ensure!(bytes.len() <= 16 * 1024 * 1024, "QLIE text size limit");
+        match self.text_encoding {
+            TextEncoding::Utf8 => {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return Ok(s.to_owned());
+                }
+            }
+            TextEncoding::Sjis => {
+                if let Some(s) =
+                    encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
+                {
+                    return Ok(s.into_owned());
+                }
+                if let Some(g) =
+                    encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
+                {
+                    return Ok(g.into_owned());
+                }
+                anyhow::bail!("QLIE text source is neither UTF-16, UTF-8, CP932, nor GBK");
+            }
+            TextEncoding::Gbk => {
+                if self.gbk_wrappers {
+                    if let Some(mixed) = try_decode_mixed_sjis_gbk(bytes, true) {
+                        return Ok(mixed);
+                    }
+                }
+                if let Some(g) =
+                    encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
+                {
+                    return Ok(g.into_owned());
+                }
+                if let Some(s) =
+                    encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
+                {
+                    return Ok(s.into_owned());
+                }
+                anyhow::bail!("QLIE text source is neither UTF-16, UTF-8, CP932, nor GBK");
+            }
+            TextEncoding::Auto => {}
+        }
         if let Some(mixed) = try_decode_mixed_sjis_gbk(bytes, self.gbk_wrappers) {
             return Ok(mixed);
         }

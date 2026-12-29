@@ -288,7 +288,8 @@ impl ByteBudget {
         bytes: usize,
         stop: &AtomicBool,
     ) -> Result<Option<Reservation>> {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+        use web_time::Instant;
         ensure!(bytes <= self.limit, "media retained decoder memory budget exceeded");
         let mut blocked_since = None;
         let mut guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -610,7 +611,7 @@ impl Workers {
                                 }
                             } else { None };
                             first = false;
-                            let start = std::time::Instant::now();
+                            let start = web_time::Instant::now();
                             let frame = match target {
                                 Some(index) => decoder.decode_at(index)?,
                                 None => decoder.decode_next()?,

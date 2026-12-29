@@ -29,6 +29,7 @@ serde.workspace = true
 
 naga = { version = "=30.0.1", features = ["wgsl-in"] }
 pollster.workspace = true
+web-time = "1"
 
 [dev-dependencies]
 crysirror-puppet-eluna = { path = "../crysirror-puppet-eluna" }
