@@ -262,9 +262,15 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
 }
 
 /// TGA has no reliable magic. Use only when the container identifies it.
+#[cfg(feature = "full-image")]
 pub fn decode_tga(bytes: &[u8]) -> Result<ImageSurface> {
     ensure!(bytes.len() <= MAX_DECODED_BYTES, "encoded TGA exceeds 64 MiB");
     decode_reader(image::io::Reader::with_format(Cursor::new(bytes), image::ImageFormat::Tga))
+}
+
+#[cfg(not(feature = "full-image"))]
+pub fn decode_tga(_bytes: &[u8]) -> Result<ImageSurface> {
+    anyhow::bail!("TGA decoding requires the full-image feature")
 }
 
 fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSurface> {
@@ -462,6 +468,7 @@ mod exr;
 pub use exr::encode_exr;
 
 /// Encode a single GIF frame, quantizing RGBA to a GIF palette.
+#[cfg(feature = "full-image")]
 pub fn encode_gif(surface: &ImageSurface) -> Result<Vec<u8>> {
     surface.validate()?;
     let mut out = Vec::new();
@@ -471,7 +478,13 @@ pub fn encode_gif(surface: &ImageSurface) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(not(feature = "full-image"))]
+pub fn encode_gif(_surface: &ImageSurface) -> Result<Vec<u8>> {
+    anyhow::bail!("GIF encoding requires the full-image feature")
+}
+
 /// Single-page RGBA TIFF.
+#[cfg(feature = "full-image")]
 pub fn encode_tiff(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     surface.validate()?;
@@ -482,13 +495,24 @@ pub fn encode_tiff(surface: &ImageSurface) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+#[cfg(not(feature = "full-image"))]
+pub fn encode_tiff(_surface: &ImageSurface) -> Result<Vec<u8>> {
+    anyhow::bail!("TIFF encoding requires the full-image feature")
+}
+
 /// Uncompressed 32-bit TGA of an RGBA surface.
+#[cfg(feature = "full-image")]
 pub fn encode_tga(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     surface.validate()?;
     let mut out = Vec::new();
     image::codecs::tga::TgaEncoder::new(&mut out).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
     Ok(out)
+}
+
+#[cfg(not(feature = "full-image"))]
+pub fn encode_tga(_surface: &ImageSurface) -> Result<Vec<u8>> {
+    anyhow::bail!("TGA encoding requires the full-image feature")
 }
 
 /// PNG encoding for transient engine-to-engine images (for example model
@@ -551,6 +575,7 @@ pub mod shift_rows;
 pub mod masked_add;
 pub mod rect_resample;
 pub mod bitmap_filter;
+#[cfg(feature = "full-image")]
 pub mod gif_animation;
 pub mod shape_mask;
 pub mod triangular_blur;
@@ -681,12 +706,18 @@ fn lossy_webp_retains_alpha_on_odd_edges() -> Result<()> {
 }
 
 /// Lossless WebP of an RGBA surface.
+#[cfg(feature = "full-image")]
 pub fn encode_webp_lossless(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     surface.validate()?;
     let mut out = Vec::new();
     image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
     Ok(out)
+}
+
+#[cfg(not(feature = "full-image"))]
+pub fn encode_webp_lossless(_surface: &ImageSurface) -> Result<Vec<u8>> {
+    anyhow::bail!("WebP encoding requires the full-image feature")
 }
 
 /// PNG with a zlib-style compression level 0–9 (0 store, 9 best).

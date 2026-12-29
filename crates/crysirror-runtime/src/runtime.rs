@@ -2337,35 +2337,42 @@ impl HostServices for SharedHost {
     }
     fn present_puppet_frame(
         &mut self,
-        client: ClientId,
-        layer: u32,
-        data: &[u8],
+        #[allow(unused_variables)] client: ClientId,
+        #[allow(unused_variables)] layer: u32,
+        #[allow(unused_variables)] data: &[u8],
     ) -> crysirror_core::Result<()> {
-        if !self.clients.contains(&client) {
-            return Err(Error::NotFound);
+        #[cfg(not(feature = "puppet"))]
+        {
+            return Err(Error::Unsupported("puppet runtime disabled"));
         }
-        if data.len() > 64 * 1024 * 1024 {
-            return Err(Error::Limit("puppet frame payload"));
-        }
-        let frame: crysirror_puppet::PuppetFrame =
-            serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
-        frame.validate().map_err(|e| Error::Io(e.to_string()))?;
-        for texture in &frame.textures {
-            VfsPath::new(crysirror_core::path::Mount::Asset, texture)?;
-            if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
-                if !self
-                    .mesh_frame_history
-                    .as_ref()
-                    .is_some_and(|p| p.registered(client, layer))
-                {
-                    return Err(Error::Unsupported("unreserved mesh frame-history resource"));
+        #[cfg(feature = "puppet")]
+        {
+            if !self.clients.contains(&client) {
+                return Err(Error::NotFound);
+            }
+            if data.len() > 64 * 1024 * 1024 {
+                return Err(Error::Limit("puppet frame payload"));
+            }
+            let frame: crysirror_puppet::PuppetFrame =
+                serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
+            frame.validate().map_err(|e| Error::Io(e.to_string()))?;
+            for texture in &frame.textures {
+                VfsPath::new(crysirror_core::path::Mount::Asset, texture)?;
+                if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
+                    if !self
+                        .mesh_frame_history
+                        .as_ref()
+                        .is_some_and(|p| p.registered(client, layer))
+                    {
+                        return Err(Error::Unsupported("unreserved mesh frame-history resource"));
+                    }
                 }
             }
+            self.engine
+                .layers
+                .set_dynamic_puppet(client.0, layer, Arc::new(frame))
+                .map_err(|e| Error::Io(e.to_string()))
         }
-        self.engine
-            .layers
-            .set_dynamic_puppet(client.0, layer, Arc::new(frame))
-            .map_err(|e| Error::Io(e.to_string()))
     }
     fn present_surface(
         &mut self,
@@ -2596,6 +2603,7 @@ pub struct Runtime {
     /// Serial of the transition whose generated mask is in its surface slot.
     transition_mask: Option<u64>,
     /// Loaded puppet rigs by (client, rig asset) (ADR 0029).
+    #[cfg(feature = "puppet")]
     puppet_rigs: std::collections::HashMap<(u32, String), Arc<crysirror_puppet::PuppetRig>>,
     /// Active generated-model leases held by queued/presented render snapshots.
     pub(crate) model_leases: crate::frame::ModelLeases,
@@ -2975,6 +2983,7 @@ impl Runtime {
             videos: Default::default(),
             world_video_notices: Default::default(),
             transition_mask: None,
+            #[cfg(feature = "puppet")]
             puppet_rigs: Default::default(),
             model_leases: Default::default(),
         })
@@ -3494,6 +3503,7 @@ impl Runtime {
         Ok(())
     }
     /// Loads a puppet rig from the client's assets (cached).
+    #[cfg(feature = "puppet")]
     pub fn puppet_rig(
         &mut self,
         client: ClientId,
@@ -3527,52 +3537,59 @@ impl Runtime {
         Ok(())
     }
 
-    fn tick_puppets(&mut self, delta_ms: u64) -> Result<()> {
-        for (client, id, asset) in self.host.engine.layers.puppet_layers() {
-            let rig = self.puppet_rig(ClientId(client), &asset)?;
-            let slot = self
-                .host
-                .engine
-                .layers
-                .puppet_slot(client, id)
-                .context("puppet slot")?
-                .clone();
-            let mut p = match slot.state {
-                Some(s) => crysirror_puppet::Puppet::with_state(rig.clone(), s)?,
-                None => crysirror_puppet::Puppet::new(rig.clone())?,
-            };
-            for c in &slot.pending {
-                use crysirror_scene::layer::PuppetCommand as C;
-                match c {
-                    C::SetParameter {
-                        parameter,
-                        value,
-                        duration_ms,
-                    } => p.set_parameter(parameter, *value, *duration_ms),
-                    C::ReleaseParameter { parameter } => p.release_parameter(parameter),
-                    C::Play {
-                        motion,
-                        looping,
-                        weight,
-                    } => p.play(motion, *looping, *weight),
-                    C::Stop { motion } => p.stop(motion),
-                }
-                .with_context(|| format!("puppet layer {id} ({asset})"))?;
-            }
-            p.advance(delta_ms as f32)?;
-            let mut frame = p.frame();
-            let dir = asset.rsplit_once('/').map_or("", |(d, _)| d);
-            for t in &mut frame.textures {
-                if !dir.is_empty() {
-                    *t = format!("{dir}/{t}");
-                }
-            }
-            self.host
-                .engine
-                .layers
-                .set_puppet(client, id, p.state().clone(), Arc::new(frame))?;
+    fn tick_puppets(&mut self, #[allow(unused_variables)] delta_ms: u64) -> Result<()> {
+        #[cfg(not(feature = "puppet"))]
+        {
+            Ok(())
         }
-        Ok(())
+        #[cfg(feature = "puppet")]
+        {
+            for (client, id, asset) in self.host.engine.layers.puppet_layers() {
+                let rig = self.puppet_rig(ClientId(client), &asset)?;
+                let slot = self
+                    .host
+                    .engine
+                    .layers
+                    .puppet_slot(client, id)
+                    .context("puppet slot")?
+                    .clone();
+                let mut p = match slot.state {
+                    Some(s) => crysirror_puppet::Puppet::with_state(rig.clone(), s)?,
+                    None => crysirror_puppet::Puppet::new(rig.clone())?,
+                };
+                for c in &slot.pending {
+                    use crysirror_scene::layer::PuppetCommand as C;
+                    match c {
+                        C::SetParameter {
+                            parameter,
+                            value,
+                            duration_ms,
+                        } => p.set_parameter(parameter, *value, *duration_ms),
+                        C::ReleaseParameter { parameter } => p.release_parameter(parameter),
+                        C::Play {
+                            motion,
+                            looping,
+                            weight,
+                        } => p.play(motion, *looping, *weight),
+                        C::Stop { motion } => p.stop(motion),
+                    }
+                    .with_context(|| format!("puppet layer {id} ({asset})"))?;
+                }
+                p.advance(delta_ms as f32)?;
+                let mut frame = p.frame();
+                let dir = asset.rsplit_once('/').map_or("", |(d, _)| d);
+                for t in &mut frame.textures {
+                    if !dir.is_empty() {
+                        *t = format!("{dir}/{t}");
+                    }
+                }
+                self.host
+                    .engine
+                    .layers
+                    .set_puppet(client, id, p.state().clone(), Arc::new(frame))?;
+            }
+            Ok(())
+        }
     }
     /// Resolve a project client name to its scoped id.
     pub fn client_id(&self, name: &str) -> Result<ClientId> {

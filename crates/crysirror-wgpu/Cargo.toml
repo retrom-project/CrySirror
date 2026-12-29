@@ -15,6 +15,14 @@ full-renderer = [
     "dep:crysirror-asset",
     "dep:naga",
     "dep:half",
+    "image/hdr",
+    "image/dds",
+    "image/tga",
+    "image/webp",
+    "image/gif",
+    "image/tiff",
+    "image/pnm",
+    "image/ico",
     "crysirror-shaders/full-shaders",
     "crysirror-shaders/glsl-translate",
     "crysirror-image/full-image",
@@ -39,7 +47,7 @@ bytemuck.workspace = true
 blake3.workspace = true
 glam.workspace = true
 crysirror-text = { path = "../crysirror-text", default-features = false }
-image.workspace = true
+image = { version = "0.24.9", default-features = false, features = ["png", "jpeg", "bmp"] }
 crysirror-asset = { path = "../crysirror-asset", default-features = false, optional = true }
 half = { version = "2", features = ["bytemuck"], optional = true }
 serde_json.workspace = true

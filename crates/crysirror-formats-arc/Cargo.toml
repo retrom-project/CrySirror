@@ -19,6 +19,14 @@ all-formats = [
     "dep:sha3",
     "dep:siphasher",
     "dep:chacha20poly1305",
+    "image/hdr",
+    "image/dds",
+    "image/tga",
+    "image/webp",
+    "image/gif",
+    "image/tiff",
+    "image/pnm",
+    "image/ico",
     "crysirror-resource/full-resource",
     "crysirror-image/full-image",
 ]
@@ -28,7 +36,7 @@ crysirror-core.workspace = true
 crysirror-resource = { path = "../crysirror-resource", default-features = false }
 crysirror-image = { path = "../crysirror-image", default-features = false }
 crysirror-audio = { path = "../crysirror-audio", optional = true }
-image.workspace = true
+image = { version = "0.24.9", default-features = false, features = ["png", "jpeg", "bmp"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 log = "0.4"
 anyhow.workspace = true

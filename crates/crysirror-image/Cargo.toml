@@ -12,13 +12,13 @@ qrcodegen = { version = "1.8.0", optional = true }
 image-webp = { version = "=0.2.5", optional = true }
 webp-lossy = { path = "../../vendor/webp-lossy", features = ["vp8l"], optional = true }
 fax = { version = "=0.2.7", optional = true }
-gif = "0.13.3"
+gif = { version = "0.13.3", optional = true }
 jpeg-encoder = "=0.6.1"
 tiff = { version = "0.9.1", optional = true }
 half = { version = "=2.7.1", optional = true }
 anyhow.workspace = true
 serde.workspace = true
-image.workspace = true
+image = { version = "0.24.9", default-features = false, features = ["png", "jpeg", "bmp"] }
 moxcms = { version = "=0.8.1", default-features = false, optional = true }
 hayro = { version = "=0.10.0", default-features = false, optional = true }
 crysirror-core.workspace = true
@@ -44,6 +44,7 @@ full-image = [
     "dep:image-webp",
     "dep:webp-lossy",
     "dep:fax",
+    "dep:gif",
     "dep:tiff",
     "dep:half",
     "dep:moxcms",
@@ -51,6 +52,14 @@ full-image = [
     "dep:roxmltree",
     "dep:tiny-skia",
     "dep:texture2ddecoder",
+    "image/hdr",
+    "image/dds",
+    "image/tga",
+    "image/webp",
+    "image/gif",
+    "image/tiff",
+    "image/pnm",
+    "image/ico",
     "crysirror-resource/full-resource",
 ]
 svrac = ["dep:crysirror-x86"]
