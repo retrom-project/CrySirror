@@ -313,6 +313,7 @@ mod web_engine {
                 overlay_roots,
                 text_encoding,
                 loose_fonts,
+                packed_fonts,
                 ..
             } = detect_and_mount(&table, &config, initial_saves, None)?;
 
@@ -376,6 +377,13 @@ mod web_engine {
                     let _ = runtime.host.text.add_font(&alias, bytes.clone());
                     let _ = runtime.assets.text.add_font(&alias, bytes);
                 }
+            }
+
+            // Register packed fonts declared via `system/font/fontdata.{txt,dat}` (`ExtFont[n]`)
+            // or bundled inside `system/font/*.{ttf,otf,ttc}` in pack archives.
+            for (alias, bytes) in packed_fonts {
+                let _ = runtime.host.text.add_font(&alias, bytes.clone());
+                let _ = runtime.assets.text.add_font(&alias, bytes);
             }
 
             let gpu_surface =
@@ -971,5 +979,31 @@ mod tests {
             }
             other => panic!("unexpected dialog response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn packed_extfont_ttfs_in_fontdata_are_discovered_from_filepack() {
+        let fake_ttf = b"\x00\x01\x00\x00\x00\x0c\x00\x80fake-ttf-body".to_vec();
+        let pack = make_fp10_pack(&[
+            (
+                "system/etc/game.txt",
+                b"ScreenWidth=1280\r\nScreenHeight=720\r\n",
+            ),
+            ("startup.s", b"@@top\r\n"),
+            (
+                "system/font/fontdata.txt",
+                b"ExtFont[0]=rounded-mgenplus-1p-regular.ttf\r\n",
+            ),
+            (
+                "system/font/rounded-mgenplus-1p-regular.ttf",
+                fake_ttf.as_slice(),
+            ),
+        ]);
+        let table = HostFileTable::new(vec![host_file("GameData/Data0.pack", pack)]);
+        let detected =
+            detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+        assert_eq!(detected.packed_fonts.len(), 1);
+        assert_eq!(detected.packed_fonts[0].0, "rounded-mgenplus-1p-regular");
+        assert_eq!(detected.packed_fonts[0].1, fake_ttf);
     }
 }

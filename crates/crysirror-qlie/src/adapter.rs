@@ -1629,8 +1629,10 @@ impl QlieVm {
                 m.result_text(0, character.to_string());
             }
             "trim" => {
+                // Delphi SysUtils.Trim only strips ASCII control/space <= 0x20,
+                // preserving full-width ideographic spaces (U+3000) used for narration indents.
                 let text = m.eval(a.first().context("QLIE trim argument")?)?.text();
-                m.result_text(0, text.trim());
+                m.result_text(0, text.trim_matches(|c: char| c <= '\u{20}'));
             }
             "swap" => {
                 ensure!(a.len() == 2, "QLIE swap ABI");

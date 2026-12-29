@@ -23,7 +23,7 @@ use std::{
 
 const MAX_PACKS: usize = 128;
 const MAX_CATALOG_ASSETS: usize = 65_536;
-const MAX_LOOSE_FONTS: usize = 8;
+const MAX_LOOSE_FONTS: usize = 16;
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
 const TRANSLATION_PATCH_FILE: &str = "crysirror-qlie-translation.json";
 
@@ -54,6 +54,7 @@ pub struct DetectedQlie {
     pub overlay_roots: Vec<String>,
     pub text_encoding: String,
     pub loose_fonts: Vec<(String, HostFile)>,
+    pub packed_fonts: Vec<(String, Vec<u8>)>,
     pub executable: Option<String>,
 }
 
@@ -577,6 +578,10 @@ pub fn detect_and_mount(
             .map_err(|e| anyhow::anyhow!("initialize QLIE web storage: {e}"))?,
     );
 
+    // Discover packed fonts declared via `ExtFont[n]` in `system/font/fontdata.{txt,dat}`
+    // or packed under `system/font/*.{ttf,otf,ttc}` (e.g. `rounded-mgenplus-*.ttf`).
+    let packed_fonts = discover_packed_fonts(storage.as_ref(), &assets);
+
     // Detect optional read-only pc_system_data_path (`pcsavedata/SystemData.dat`).
     let pc_system_data_path = ["pcsavedata/SystemData.dat", "pcsavedata/systemdata.dat"]
         .into_iter()
@@ -625,6 +630,7 @@ pub fn detect_and_mount(
         overlay_roots,
         text_encoding,
         loose_fonts,
+        packed_fonts,
         executable,
     })
 }
@@ -1060,6 +1066,109 @@ fn discover_loose_fonts(
         let alias = safe_font_alias(stem, out.len(), &seen_aliases);
         seen_aliases.insert(alias.clone());
         out.push((alias, host));
+    }
+    out
+}
+
+fn discover_packed_fonts(
+    storage: &dyn crysirror_core::service::ClientStorage,
+    assets: &BTreeMap<String, String>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut candidate_actuals: Vec<String> = Vec::new();
+    let mut seen_actuals: BTreeSet<String> = BTreeSet::new();
+    let mut push_candidate = |actual: String| {
+        let key = actual.to_ascii_lowercase();
+        if seen_actuals.insert(key) {
+            candidate_actuals.push(actual);
+        }
+    };
+
+    if let Some(fontdata_actual) = assets
+        .get("system/font/fontdata.txt")
+        .or_else(|| assets.get("system/font/fontdata.dat"))
+    {
+        if let Ok(vfs) = VfsPath::new(Mount::Asset, fontdata_actual) {
+            if let Ok(reader) = storage.open_asset(&vfs) {
+                if let Ok(bytes) = crysirror_resource::read_all(reader.as_ref(), 1024 * 1024) {
+                    if let Ok(text) = crysirror_qlie::program::decode_text(&bytes) {
+                        for line in text.lines() {
+                            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                                continue;
+                            };
+                            let key = raw_key.trim().to_ascii_lowercase();
+                            if !key.starts_with("extfont[") || !key.ends_with(']') {
+                                continue;
+                            }
+                            let val = raw_val.trim().trim_matches('"');
+                            if val.is_empty() {
+                                continue;
+                            }
+                            for probe in [val.to_owned(), format!("system/font/{val}")] {
+                                if let Ok(canon) = crysirror_qlie::program::canonical(&probe) {
+                                    if let Some(actual) = assets.get(&canon) {
+                                        push_candidate(actual.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (logical, actual) in assets {
+        if logical.starts_with("system/font/")
+            && (logical.ends_with(".ttf") || logical.ends_with(".otf") || logical.ends_with(".ttc"))
+        {
+            push_candidate(actual.clone());
+        }
+    }
+
+    let mut seen_aliases = BTreeSet::new();
+    let mut out = Vec::new();
+    for actual in candidate_actuals {
+        if out.len() >= MAX_LOOSE_FONTS {
+            break;
+        }
+        let Ok(vfs) = VfsPath::new(Mount::Asset, &actual) else {
+            continue;
+        };
+        let Ok(reader) = storage.open_asset(&vfs) else {
+            continue;
+        };
+        let Ok(size) = reader.len() else {
+            continue;
+        };
+        if size == 0 || size > MAX_FONT_BYTES {
+            continue;
+        }
+        let mut header = [0u8; 4];
+        if reader.read_at(0, &mut header).ok() != Some(4) {
+            continue;
+        }
+        if !matches!(&header, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"ttcf" | b"true") {
+            continue;
+        }
+        let Ok(bytes) = crysirror_resource::read_all(reader.as_ref(), MAX_FONT_BYTES)
+        else {
+            continue;
+        };
+        let file_name = actual.rsplit('/').next().unwrap_or(&actual);
+        let stem = file_name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(file_name);
+        if stem.is_empty()
+            || stem.eq_ignore_ascii_case("default")
+            || stem.to_ascii_lowercase().starts_with("__font")
+        {
+            continue;
+        }
+        let alias = safe_font_alias(stem, out.len(), &seen_aliases);
+        seen_aliases.insert(alias.clone());
+        out.push((alias, bytes));
     }
     out
 }

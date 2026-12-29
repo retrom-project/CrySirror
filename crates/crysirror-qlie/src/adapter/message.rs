@@ -5,7 +5,9 @@ use crysirror_core::image_processing::GlyphCoverageQuality;
 use crysirror_scene::layer::{
     GlyphOutline, GlyphOutlineKernel, GlyphShadow, LayerSpec, PositionedGlyph, PositionedGlyphStyle,
 };
-use crysirror_text::grid::{layout_cells_with_breaks, CellCursor, CellLayoutOptions};
+use crysirror_text::grid::{
+    layout_cells_with_width_and_indent, CellCursor, CellIndentPolicy, CellLayoutOptions,
+};
 //5051A4 ->4FF2B4 builds the original sixteen face/style passes. The
 //eight radius-one neighbours plus four radius-two cardinals are exactly
 //the shared integer Disk2 kernel, rather than a square radius-two border.
@@ -82,6 +84,20 @@ struct Style {
     prev_size: Option<[i32; 2]>,
     #[serde(default)]
     prev_pitch: Option<[i32; 2]>,
+    #[serde(default)]
+    prev_color: Option<[u8; 4]>,
+    #[serde(default)]
+    prev_ruby_color: Option<[u8; 4]>,
+    #[serde(default)]
+    prev_ruby_size: Option<[i32; 2]>,
+    #[serde(default)]
+    prev_ruby_position: Option<[i32; 2]>,
+    #[serde(default)]
+    prev_ruby_pitch: Option<[i32; 2]>,
+    #[serde(default)]
+    prev_font: Option<(String, i32, Option<PositionedGlyphStyle>, bool, Option<bool>)>,
+    #[serde(default)]
+    prev_ruby_font: Option<(Option<String>, Option<PositionedGlyphStyle>)>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -105,6 +121,13 @@ impl Default for Style {
             prev_inline_style: 0,
             prev_size: None,
             prev_pitch: None,
+            prev_color: None,
+            prev_ruby_color: None,
+            prev_ruby_size: None,
+            prev_ruby_position: None,
+            prev_ruby_pitch: None,
+            prev_font: None,
+            prev_ruby_font: None,
         }
     }
 }
@@ -130,7 +153,10 @@ pub(super) struct Message {
     kinsoku_end: String,
     kinsoku_length: i32,
     indent: String,
-    indent_enabled: bool,
+    #[serde(default)]
+    indent_width: i32,
+    #[serde(default)]
+    drawn_bounds: Option<[i32; 4]>,
     #[serde(default)]
     pixel_limit: i32,
     #[serde(default)]
@@ -240,7 +266,8 @@ impl Message {
             kinsoku_end: String::new(),
             kinsoku_length: 0,
             indent: String::new(),
-            indent_enabled: false,
+            indent_width: 0,
+            drawn_bounds: None,
             pixel_limit: 0,
             pixel_limit_count: 0,
             text: String::new(),
@@ -256,43 +283,73 @@ fn integer(a: &[Value], i: usize, default: i32) -> Result<i32> {
         .transpose()
         .map(|v| v.unwrap_or(default))
 }
-fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()> {
-    let size = message.style.size[1];
+fn glyphs(
+    h: &dyn HostServices,
+    library: Option<&dyn crysirror_core::service::FontLibrary>,
+    message: &mut Message,
+    text: &str,
+    apply_indent: bool,
+) -> Result<()> {
+    let cell_w = message.style.size[0].clamp(1, 512);
+    let line_h = message.style.size[1].clamp(1, 512);
+    let avail_w = (message.area[2] - message.area[0] - message.margin[0] * 2).clamp(1, 32767);
+    let avail_h = (message.area[3] - message.area[1] - message.margin[1] * 2).clamp(1, 32767);
+    // Native QLIE reserves `kwl * size[0]` INSIDE the message area width so
+    // normal lines soft-wrap at `avail_w - reserve` while forbidden-line-start
+    // glyphs (`kwb`) can hang into the reserved right margin without ever
+    // crossing the `*MesSurface` right clip edge.
+    let raw_hang = message.kinsoku_length.max(0).saturating_mul(cell_w).min(512);
+    let (soft_w, hanging) = if raw_hang > 0 && avail_w > cell_w {
+        let reserve = raw_hang.min(avail_w - cell_w);
+        (avail_w - reserve, reserve)
+    } else {
+        (avail_w, 0)
+    };
+    let picture_widths = message.pictures.cell_widths(cell_w);
     let options = CellLayoutOptions {
-        bounds: [
-            (message.area[2] - message.area[0] - message.margin[0] * 2).clamp(1, 32767),
-            (message.area[3] - message.area[1] - message.margin[1] * 2).clamp(1, 32767),
-        ],
-        size,
+        bounds: [soft_w, avail_h],
+        size: line_h,
         spacing: message.style.pitch,
         half_width: true,
         half_spacing: false,
-        hanging: message.kinsoku_length.max(0).saturating_mul(size / 2),
+        hanging,
         forbidden_line_start: message.kinsoku_begin.clone(),
-        indent_pairs: if message.indent_enabled {
-            message
-                .indent
-                .chars()
-                .filter_map(|c| match c {
-                    '「' => Some(['「', '」']),
-                    '（' => Some(['（', '）']),
-                    '『' => Some(['『', '』']),
-                    '“' => Some(['“', '”']),
-                    '‘' => Some(['‘', '’']),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            vec![]
-        },
-        cell_widths: message.pictures.cell_widths(message.style.size[0]),
+        indent_pairs: Vec::new(),
+        cell_widths: picture_widths.clone(),
     };
+    let base_indent = if !apply_indent || message.indent_width == 0 {
+        0
+    } else if message.indent_width < 0 {
+        cell_w
+    } else {
+        message.indent_width.min(32767)
+    };
+    let indent_policy = if apply_indent {
+        Some(CellIndentPolicy {
+            base_indent,
+            hanging_openers: &message.indent,
+        })
+    } else {
+        None
+    };
+    // Native QLIE passes negative LOGFONT height (EM pixels) to GDI CreateFont.
+    // Convert EM height to `ab_glyph` line-height scale and typographic ascent
+    // so CJK glyphs fill their declared `[size[0], size[1]]` cell cleanly.
+    let em = line_h as f32;
+    let em_metrics =
+        library.and_then(|lib| lib.outline_em_metrics(&message.style.font, em).ok());
+    let raster_size = em_metrics
+        .as_ref()
+        .map(|m| m.line_height.clamp(1.0, 512.0))
+        .unwrap_or(em);
     let mut remaining = text;
     while !remaining.is_empty() {
         let cursor = message.cursor.clone();
-        let layout = layout_cells_with_breaks(
+        let layout = layout_cells_with_width_and_indent(
             remaining,
             &options,
+            cell_w,
+            indent_policy,
             &mut message.cursor,
             &message.kinsoku_end,
         )
@@ -303,13 +360,14 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         let strikeout = inline_style & 8 != 0;
         for glyph in layout.glyphs {
             if message.pixel_limit > 0
-                && message.pixel_limit_count + message.style.size[0] > message.pixel_limit
+                && message.pixel_limit_count + cell_w > message.pixel_limit
             {
                 return Ok(());
             }
-            let ascent = h
-                .font_metrics(&message.style.font, size as f32, glyph.character)?
-                .ascent;
+            let ascent = match &em_metrics {
+                Some(m) => m.typographic_ascent,
+                None => h.font_metrics(&message.style.font, em, glyph.character)?.ascent,
+            };
             let image = message.pictures.image(
                 glyph.character,
                 glyph.position,
@@ -336,20 +394,43 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
                 font: Some(message.style.font.clone()),
                 character: glyph.character,
                 baseline: [glyph.position[0] as f32, glyph.position[1] as f32 + ascent],
-                size: Some(size as f32),
+                size: Some(raster_size),
                 color: Some(message.style.color),
                 bold: Some(effective_bold),
-                horizontal_scale: Some(message.style.size[0] as f32 / size as f32),
+                horizontal_scale: Some(cell_w as f32 / em),
                 crop: None,
                 font_width: None,
                 cell_width: None,
             });
+            if apply_indent {
+                let gw = picture_widths
+                    .iter()
+                    .find(|(c, _)| *c == glyph.character)
+                    .map(|(_, w)| *w)
+                    .unwrap_or_else(|| {
+                        if glyph.character.is_ascii()
+                            || ('\u{ff61}'..='\u{ff9f}').contains(&glyph.character)
+                        {
+                            (cell_w / 2).max(1)
+                        } else {
+                            cell_w
+                        }
+                    });
+                let gx0 = glyph.position[0];
+                let gy0 = glyph.position[1];
+                let gx1 = gx0.saturating_add(gw);
+                let gy1 = gy0.saturating_add(line_h);
+                message.drawn_bounds = Some(match message.drawn_bounds {
+                    Some([x0, y0, x1, y1]) => [x0.min(gx0), y0.min(gy0), x1.max(gx1), y1.max(gy1)],
+                    None => [gx0, gy0, gx1, gy1],
+                });
+            }
             if message.pixel_limit > 0 {
                 let glyph_width = if crysirror_text::legacy_width::is_single_column(glyph.character)
                 {
-                    message.style.size[0] / 2
+                    cell_w / 2
                 } else {
-                    message.style.size[0]
+                    cell_w
                 };
                 message.pixel_limit_count += glyph_width + message.style.pitch[0];
             }
@@ -357,9 +438,13 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         remaining = &remaining[layout.consumed..];
         if !remaining.is_empty() {
             if message.auto_scroll {
-                let shift = (size + message.style.pitch[1]).max(1);
+                let shift = (line_h + message.style.pitch[1]).max(1);
                 for g in &mut message.glyphs {
                     g.baseline[1] -= shift as f32;
+                }
+                if let Some(bounds) = &mut message.drawn_bounds {
+                    bounds[1] -= shift;
+                    bounds[3] -= shift;
                 }
                 message.cursor.position[1] -= shift;
             } else {
@@ -376,6 +461,7 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
 fn markup_with_patch(
     patch: crysirror_translation::qlie::Patch,
     h: &dyn HostServices,
+    library: Option<&dyn crysirror_core::service::FontLibrary>,
     message: &mut Message,
     text: &str,
     fonts: &BTreeMap<i32, FontSlot>,
@@ -386,7 +472,7 @@ fn markup_with_patch(
         let Some((body, after_tag)) = after_open.split_once(']') else {
             break;
         };
-        glyphs(h, message, prefix)?;
+        glyphs(h, library, message, prefix, true)?;
         let args = crate::program::arguments(body)?;
         let tag = args
             .first()
@@ -405,63 +491,161 @@ fn markup_with_patch(
         };
         match tag.as_str() {
             "f" => {
-                let index = n(1, 0)?;
-                let slot = fonts
-                    .get(&index)
-                    .cloned()
-                    .with_context(|| format!("QLIE font {index} is not configured"))?;
-                message.style.font = slot.alias;
-                message.style.font_slot = index;
-                message.style.bold = slot.style.bold;
-                message.style.bold_override = None;
-                message.style.glyph_style = Some(slot.style);
+                if args.len() < 2 {
+                    if let Some((font, font_slot, glyph_style, bold, bold_override)) =
+                        message.style.prev_font.clone()
+                    {
+                        message.style.font = font;
+                        message.style.font_slot = font_slot;
+                        message.style.glyph_style = glyph_style;
+                        message.style.bold = bold;
+                        message.style.bold_override = bold_override;
+                    } else {
+                        message.style.font = message.defaults.font.clone();
+                        message.style.font_slot = message.defaults.font_slot;
+                        message.style.glyph_style = message.defaults.glyph_style;
+                        message.style.bold = message.defaults.bold;
+                        message.style.bold_override = message.defaults.bold_override;
+                    }
+                } else {
+                    let index = n(1, 0)?;
+                    let slot = fonts
+                        .get(&index)
+                        .cloned()
+                        .with_context(|| format!("QLIE font {index} is not configured"))?;
+                    message.style.prev_font = Some((
+                        message.style.font.clone(),
+                        message.style.font_slot,
+                        message.style.glyph_style,
+                        message.style.bold,
+                        message.style.bold_override,
+                    ));
+                    message.style.font = slot.alias;
+                    message.style.font_slot = index;
+                    message.style.bold = slot.style.bold;
+                    message.style.bold_override = None;
+                    message.style.glyph_style = Some(slot.style);
+                }
             }
             "rf" => {
-                let index = n(1, 0)?;
-                let slot = fonts
-                    .get(&index)
-                    .cloned()
-                    .with_context(|| format!("QLIE ruby font {index} is not configured"))?;
-                message.style.ruby_font = Some(slot.alias);
-                message.style.ruby_style = Some(slot.style);
+                if args.len() < 2 {
+                    if let Some((ruby_font, ruby_style)) = message.style.prev_ruby_font.clone() {
+                        message.style.ruby_font = ruby_font;
+                        message.style.ruby_style = ruby_style;
+                    } else {
+                        message.style.ruby_font = message.defaults.ruby_font.clone();
+                        message.style.ruby_style = message.defaults.ruby_style;
+                    }
+                } else {
+                    let index = n(1, 0)?;
+                    let slot = fonts
+                        .get(&index)
+                        .cloned()
+                        .with_context(|| format!("QLIE ruby font {index} is not configured"))?;
+                    message.style.prev_ruby_font =
+                        Some((message.style.ruby_font.clone(), message.style.ruby_style));
+                    message.style.ruby_font = Some(slot.alias);
+                    message.style.ruby_style = Some(slot.style);
+                }
             }
             "s" => {
-                message.style.prev_size = Some(message.style.size);
-                message.style.size = [n(1, 24)?.clamp(1, 512), n(2, n(1, 24)?)?.clamp(1, 512)];
+                if args.len() < 2 {
+                    message.style.size = message.style.prev_size.unwrap_or(message.defaults.size);
+                } else {
+                    message.style.prev_size = Some(message.style.size);
+                    let w = n(1, 24)?.clamp(1, 512);
+                    let h_sz = n(2, w)?.clamp(1, 512);
+                    message.style.size = [w, h_sz];
+                }
             }
             "c" | "rc" => {
-                let c = n(1, -1)? as u32;
-                let color = [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
-                if tag == "c" {
-                    message.style.color = color;
+                if args.len() < 2 {
+                    if tag == "c" {
+                        message.style.color =
+                            message.style.prev_color.unwrap_or(message.defaults.color);
+                    } else {
+                        message.style.ruby_color = message
+                            .style
+                            .prev_ruby_color
+                            .unwrap_or(message.defaults.ruby_color);
+                    }
                 } else {
-                    message.style.ruby_color = color;
+                    let c = n(1, -1)? as u32;
+                    let color = [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
+                    if tag == "c" {
+                        message.style.prev_color = Some(message.style.color);
+                        message.style.color = color;
+                    } else {
+                        message.style.prev_ruby_color = Some(message.style.ruby_color);
+                        message.style.ruby_color = color;
+                    }
                 }
             }
             "pi" => {
-                message.style.prev_pitch = Some(message.style.pitch);
-                message.style.pitch = [n(1, 0)?, n(2, 0)?];
+                if args.len() < 2 {
+                    message.style.pitch =
+                        message.style.prev_pitch.unwrap_or(message.defaults.pitch);
+                } else {
+                    message.style.prev_pitch = Some(message.style.pitch);
+                    message.style.pitch = [n(1, 0)?, n(2, 0)?];
+                }
             }
             "rs" => {
-                message.style.ruby_size = [n(1, 10)?.clamp(1, 512), n(2, n(1, 10)?)?.clamp(1, 512)]
+                if args.len() < 2 {
+                    message.style.ruby_size = message
+                        .style
+                        .prev_ruby_size
+                        .unwrap_or(message.defaults.ruby_size);
+                } else {
+                    message.style.prev_ruby_size = Some(message.style.ruby_size);
+                    let w = n(1, 10)?.clamp(1, 512);
+                    let h_sz = n(2, w)?.clamp(1, 512);
+                    message.style.ruby_size = [w, h_sz];
+                }
             }
-            "rp" => message.style.ruby_position = [n(1, 0)?, n(2, -8)?],
-            "rpi" => message.style.ruby_pitch = [n(1, 0)?, n(2, 0)?],
+            "rp" => {
+                if args.len() < 2 {
+                    message.style.ruby_position = message
+                        .style
+                        .prev_ruby_position
+                        .unwrap_or(message.defaults.ruby_position);
+                } else {
+                    message.style.prev_ruby_position = Some(message.style.ruby_position);
+                    message.style.ruby_position = [n(1, 0)?, n(2, -8)?];
+                }
+            }
+            "rpi" => {
+                if args.len() < 2 {
+                    message.style.ruby_pitch = message
+                        .style
+                        .prev_ruby_pitch
+                        .unwrap_or(message.defaults.ruby_pitch);
+                } else {
+                    message.style.prev_ruby_pitch = Some(message.style.ruby_pitch);
+                    message.style.ruby_pitch = [n(1, 0)?, n(2, 0)?];
+                }
+            }
             "n" => {
                 if args.len() >= 2 {
                     let dy = n_def(1, 0);
                     if dy >= 1 {
                         message.cursor.position[0] = 0;
                         message.cursor.position[1] += dy;
+                        message.cursor.indent = 0;
+                        message.cursor.line_head = true;
                     } else {
-                        glyphs(h, message, "\n")?;
+                        glyphs(h, library, message, "\n", true)?;
                     }
                 } else {
-                    glyphs(h, message, "\n")?;
+                    glyphs(h, library, message, "\n", true)?;
                 }
             }
             "p" => {
-                message.cursor.position = [n(1, 0)?, n(2, 0)?];
+                let x = n(1, 0)?;
+                let y = n(2, 0)?;
+                message.cursor.position = [x, y];
+                message.cursor.indent = 0;
+                message.cursor.line_head = x == 0;
             }
             // 69E7AC [i,n]: advance the current line X (+3624) by n,
             // clamped at the line start; omitted n is ignored.
@@ -470,6 +654,9 @@ fn markup_with_patch(
                     message.cursor.position[0] = (message.cursor.position[0]
                         + crate::expression::parse_integer(&args[1]).unwrap_or(0))
                     .max(0);
+                    if message.cursor.position[0] > 0 {
+                        message.cursor.line_head = false;
+                    }
                 }
             }
             "st" => {
@@ -491,16 +678,24 @@ fn markup_with_patch(
                     let pct = n_def(1, 100);
                     let dx = ((message.style.size[0] + message.style.pitch[0]) * pct) / 100;
                     message.cursor.position[0] = (message.cursor.position[0] + dx).max(0);
+                    if message.cursor.position[0] > 0 {
+                        message.cursor.line_head = false;
+                    }
                 }
             }
             "pp" => {
                 if args.len() >= 3 {
                     let w = (message.area[2] - message.area[0]).max(0);
                     let h_area = (message.area[3] - message.area[1]).max(0);
-                    message.cursor.position =
-                        [(w * n_def(1, 0)) / 100, (h_area * n_def(2, 0)) / 100];
+                    let x = (w * n_def(1, 0)) / 100;
+                    let y = (h_area * n_def(2, 0)) / 100;
+                    message.cursor.position = [x, y];
+                    message.cursor.indent = 0;
+                    message.cursor.line_head = x == 0;
                 } else {
                     message.cursor.position = [0, 0];
+                    message.cursor.indent = 0;
+                    message.cursor.line_head = true;
                 }
             }
             "np" => {
@@ -510,11 +705,13 @@ fn markup_with_patch(
                     if dy >= 1 {
                         message.cursor.position[0] = 0;
                         message.cursor.position[1] += dy;
+                        message.cursor.indent = 0;
+                        message.cursor.line_head = true;
                     } else {
-                        glyphs(h, message, "\n")?;
+                        glyphs(h, library, message, "\n", true)?;
                     }
                 } else {
-                    glyphs(h, message, "\n")?;
+                    glyphs(h, library, message, "\n", true)?;
                 }
             }
             "nn" | "nnp" => {
@@ -531,10 +728,14 @@ fn markup_with_patch(
                 if dy >= 1 {
                     message.cursor.position[0] = 0;
                     message.cursor.position[1] += dy;
+                    message.cursor.indent = 0;
+                    message.cursor.line_head = true;
                 } else {
-                    glyphs(h, message, "\n")?;
+                    glyphs(h, library, message, "\n", true)?;
                 }
                 message.cursor.position[0] = 0;
+                message.cursor.indent = 0;
+                message.cursor.line_head = true;
             }
             "sp" => {
                 if args.len() >= 3 {
@@ -566,8 +767,9 @@ fn markup_with_patch(
                 let text = args.get(1).context("QLIE aligned text argument")?;
                 let mut preview = message.clone();
                 preview.cursor.position[0] = 0;
+                preview.cursor.line_head = false;
                 preview.glyphs.clear();
-                glyphs(h, &mut preview, text)?;
+                glyphs(h, library, &mut preview, text, false)?;
                 let width = preview.cursor.position[0];
                 let percent = if tag == "pr" { 100 } else { n(2, 50)? };
                 message.cursor.position[0] =
@@ -576,12 +778,13 @@ fn markup_with_patch(
                         / 100
                         - 2)
                     .max(0);
-                glyphs(h, message, text)?;
+                message.cursor.line_head = false;
+                glyphs(h, library, message, text, false)?;
             }
             "cc" => {
                 let character =
                     char::from_u32(n(1, 95)? as u32).context("QLIE inline character code")?;
-                glyphs(h, message, &character.to_string())?;
+                glyphs(h, library, message, &character.to_string(), true)?;
             }
             "w" => {
                 ensure!(args.len() == 2, "QLIE [w] expects one duration");
@@ -606,13 +809,19 @@ fn markup_with_patch(
                 };
                 let start = message.cursor.clone();
                 let style = message.style.clone();
-                glyphs(h, message, base)?;
+                let before_len = message.glyphs.len();
+                glyphs(h, library, message, base, true)?;
                 let after = message.cursor.clone();
-                let base_width = after.position[0] - start.position[0];
+                let base_start_x = message
+                    .glyphs
+                    .get(before_len)
+                    .map(|g| g.baseline[0].round() as i32)
+                    .unwrap_or(start.position[0]);
+                let base_width = after.position[0] - base_start_x;
                 let ruby_width = reading.chars().count() as i32 * style.ruby_size[0];
                 message.cursor = start;
-                message.cursor.position[0] +=
-                    (base_width - ruby_width) / 2 + style.ruby_position[0];
+                message.cursor.position[0] =
+                    base_start_x + (base_width - ruby_width) / 2 + style.ruby_position[0];
                 // 69FDFC: a ruby run starting left of the line origin is
                 // shifted right to start at zero, keeping its width.
                 message.cursor.position[0] = message.cursor.position[0].max(0);
@@ -630,7 +839,7 @@ fn markup_with_patch(
                 }
                 message.style.pitch = style.ruby_pitch;
                 message.style.color = style.ruby_color;
-                glyphs(h, message, reading)?;
+                glyphs(h, library, message, reading, false)?;
                 message.style = style;
                 message.cursor = after;
             }
@@ -638,7 +847,7 @@ fn markup_with_patch(
         }
         rest = after_tag;
     }
-    glyphs(h, message, rest)
+    glyphs(h, library, message, rest, true)
 }
 impl QlieVm {
     pub(super) fn publish_message(&mut self, h: &mut dyn HostServices, id: &str) -> Result<()> {
@@ -791,7 +1000,15 @@ impl QlieVm {
                     "{}:{} pc={} \\{}",
                     m.frame.path, ins.line, m.frame.pc, ins.op
                 );
-                markup_with_patch(self.translation, h, msg, &text, &fonts, &context)?;
+                markup_with_patch(
+                    self.translation,
+                    h,
+                    Some(library.as_ref()),
+                    msg,
+                    &text,
+                    &fonts,
+                    &context,
+                )?;
                 let added = msg.glyphs.len().saturating_sub(before);
                 let auto = self.objects[id]
                     .properties
@@ -834,6 +1051,7 @@ impl QlieVm {
                 msg.elapsed_ms = 0;
                 msg.text.clear();
                 msg.cursor = CellCursor::at_start();
+                msg.drawn_bounds = None;
                 msg.initial = 0;
                 msg.click = 0;
                 msg.pixel_limit = 0;
@@ -859,14 +1077,12 @@ impl QlieVm {
                 );
             }
             "tp" => {
-                self.objects
-                    .get_mut(id)
-                    .unwrap()
-                    .message
-                    .as_mut()
-                    .unwrap()
-                    .cursor
-                    .position = [integer(a, 0, 0)?, integer(a, 1, 0)?];
+                let x = integer(a, 0, 0)?;
+                let y = integer(a, 1, 0)?;
+                let msg = self.objects.get_mut(id).unwrap().message.as_mut().unwrap();
+                msg.cursor.position = [x, y];
+                msg.cursor.indent = 0;
+                msg.cursor.line_head = x == 0;
             }
             "?tp" => {
                 for (i, value) in self.objects[id]
@@ -898,7 +1114,8 @@ impl QlieVm {
                     .message
                     .as_ref()
                     .unwrap()
-                    .area
+                    .drawn_bounds
+                    .unwrap_or([0, 0, 0, 0])
                     .into_iter()
                     .enumerate()
                 {
@@ -960,7 +1177,7 @@ impl QlieVm {
                     .message
                     .as_mut()
                     .unwrap()
-                    .indent_enabled = integer(a, 0, 0)? != 0;
+                    .indent_width = integer(a, 0, 0)?;
             }
             "ap" => {
                 self.objects
@@ -1000,8 +1217,8 @@ impl QlieVm {
                 m.result(0, Value::Int(length));
             }
             "?ns" => {
-                let on = self.objects[id].message.as_ref().unwrap().indent_enabled;
-                m.result(0, Value::Int(i32::from(on)));
+                let width = self.objects[id].message.as_ref().unwrap().indent_width;
+                m.result(0, Value::Int(width));
             }
             // kwd,v (+3752) and tlt,v (69E420, +3749) are kept settings.
             "kwd" | "tlt" => {
@@ -1077,7 +1294,7 @@ mod tests {
         fonts: &BTreeMap<i32, FontSlot>,
         context: &str,
     ) -> Result<()> {
-        markup_with_patch(Default::default(), h, message, text, fonts, context)
+        markup_with_patch(Default::default(), h, None, message, text, fonts, context)
     }
 
     #[derive(Default)]
@@ -1239,6 +1456,7 @@ mod tests {
         markup_with_patch(
             patch,
             &host,
+            None,
             &mut msg,
             "A[rb]B[rb,only_one]C[rb,D,e,ignored]F",
             &fonts,
@@ -1247,5 +1465,139 @@ mod tests {
         .unwrap();
         let chars: String = msg.glyphs.iter().map(|g| g.character).collect();
         assert_eq!(chars, "ABCDeF");
+    }
+
+    #[test]
+    fn no_arg_style_tags_restore_previous_and_preserve_narrow_cell_widths() {
+        let host = MsgHost;
+        let fonts = BTreeMap::new();
+        let mut msg = Message::new(1, [400, 120]);
+        // Simulates magical_dears Save slot: [s,16,16]...[s,11,16]+s1+[s][n][i,60]+s5
+        markup(
+            &host,
+            &mut msg,
+            "[s,16,16]A[s,11,16]あB[s][n][i,60]2026",
+            &fonts,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(msg.style.size, [16, 16], "[s] must restore prior [16,16], not [24,24]");
+        assert_eq!(msg.glyphs[0].size, Some(16.0));
+        // 'あ' at [s,11,16] starts at x=8 (half of 16), 'B' starts at x=8+11=19 (cell_w=11).
+        assert_eq!(msg.glyphs[1].baseline[0], 8.0);
+        assert_eq!(msg.glyphs[2].baseline[0], 19.0);
+        // '2' after [s][n][i,60] renders at size 16, starting at x=60.
+        assert_eq!(msg.glyphs[3].character, '2');
+        assert_eq!(msg.glyphs[3].baseline[0], 60.0);
+        assert_eq!(msg.glyphs[3].size, Some(16.0));
+    }
+
+    #[test]
+    fn ns_indent_kinsoku_margin_and_tda_drawn_bounds_match_native_qlie() {
+        let host = MsgHost;
+        let fonts = BTreeMap::new();
+        let mut msg = Message::new(1, [920, 240]);
+        msg.margin = [2, 2]; // avail_w = 916
+        msg.style.size = [24, 24];
+        msg.style.pitch = [0, 8];
+        msg.kinsoku_begin = "。、っ".into();
+        msg.kinsoku_length = 3; // reserves 3 * 24 = 72 inside 916 -> soft_w = 844
+        msg.indent_width = -1; // base_indent = size[0] = 24
+        msg.indent = "「（".into();
+
+        // Narration with leading U+3000: Line 1 starts at 24 (base_indent),
+        // U+3000 occupies [24..48], first kanji at x=48; wrapped Line 2 starts at x=24.
+        let line = "　".to_owned() + &"あ".repeat(36) + "っ。";
+        markup(&host, &mut msg, &line, &fonts, "test").unwrap();
+        assert_eq!(msg.glyphs[0].baseline[0], 24.0);
+        assert_eq!(msg.glyphs[1].baseline[0], 48.0);
+        // Every glyph stays inside avail_w (916) without exceeding right clip edge!
+        let bounds = msg.drawn_bounds.unwrap();
+        assert!(
+            bounds[2] <= 916,
+            "hanging glyphs must stay inside avail_w=916, got max_x={}",
+            bounds[2]
+        );
+        // Two lines => height = 24 + 8 + 24 = 56 (not static area height 240!).
+        assert_eq!(bounds[3], 56);
+    }
+
+    #[test]
+    fn outline_em_metrics_scale_qlie_glyphs_to_em_height() {
+        struct EmFontLib;
+        impl crysirror_core::service::FontLibrary for EmFontLib {
+            fn begin(
+                &self,
+                _: crysirror_core::service::FontLoadSpec,
+            ) -> CoreResult<crysirror_core::service::FontJob> {
+                Err(Error::Unsupported("test"))
+            }
+            fn status(
+                &self,
+                _: crysirror_core::service::FontJob,
+            ) -> CoreResult<crysirror_core::service::FontLoadState> {
+                Err(Error::Unsupported("test"))
+            }
+            fn resolve(&self, _: &str) -> CoreResult<Option<crysirror_core::service::FontInfo>> {
+                Ok(None)
+            }
+            fn is_loaded(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+            fn release_job(&self, _: crysirror_core::service::FontJob) -> CoreResult<()> {
+                Ok(())
+            }
+            fn release_font(&self, _: crysirror_core::service::FontHandle) -> CoreResult<()> {
+                Ok(())
+            }
+            fn aliases(&self) -> CoreResult<Vec<String>> {
+                Ok(vec!["default".into()])
+            }
+            fn outline_em_metrics(
+                &self,
+                _: &str,
+                em: f32,
+            ) -> CoreResult<crysirror_core::service::OutlineEmMetrics> {
+                Ok(crysirror_core::service::OutlineEmMetrics {
+                    line_height: em * 1.4,
+                    ascent: em * 1.15,
+                    typographic_ascent: em * 0.88,
+                    typographic_descent: em * 0.12,
+                    cell_ascent: em * 1.15,
+                    cell_descent: em * 0.25,
+                })
+            }
+        }
+        struct EmHost;
+        impl FileSystem for EmHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> CoreResult<Vec<u8>> { Err(Error::NotFound) }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> CoreResult<()> { Ok(()) }
+        }
+        impl HostServices for EmHost {
+            fn now_ms(&self) -> u64 { 0 }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> CoreResult<()> { Ok(()) }
+            fn font_library(
+                &mut self,
+                _: ClientId,
+            ) -> CoreResult<Arc<dyn crysirror_core::service::FontLibrary>> {
+                Ok(Arc::new(EmFontLib))
+            }
+        }
+
+        let mut msg = Message::new(1, [400, 100]);
+        msg.style.size = [24, 24];
+        let lib = EmFontLib;
+        markup_with_patch(
+            Default::default(),
+            &EmHost,
+            Some(&lib),
+            &mut msg,
+            "あ",
+            &BTreeMap::new(),
+            "test",
+        )
+        .unwrap();
+        assert!((msg.glyphs[0].size.unwrap() - 33.6).abs() < 0.01);
+        assert!((msg.glyphs[0].baseline[1] - 24.0 * 0.88).abs() < 0.01);
     }
 }

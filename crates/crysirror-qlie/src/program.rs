@@ -258,7 +258,7 @@ fn split_arguments(source: &str, strict: bool) -> Result<Vec<String>> {
                 ensure!(depth >= 0 || !strict, "QLIE expression delimiter");
             }
             ',' if !quote && depth <= 0 => {
-                out.push(source[start..i].trim().into());
+                out.push(source[start..i].trim_matches(|c: char| c <= '\u{20}').into());
                 start = i + 1;
             }
             _ => {}
@@ -268,7 +268,7 @@ fn split_arguments(source: &str, strict: bool) -> Result<Vec<String>> {
         !quote && (depth <= 0 || !strict) && brace_depth == 0,
         "QLIE unterminated argument"
     );
-    out.push(source[start..].trim().into());
+    out.push(source[start..].trim_matches(|c: char| c <= '\u{20}').into());
     Ok(out)
 }
 /// Native data splitter (4E65B4), distinct from expression argument parsing.
@@ -442,7 +442,7 @@ impl Program {
                 }
                 starts.push(source.len());
                 for span in starts.windows(2) {
-                    let raw = source[span[0] + 1..span[1]].trim();
+                    let raw = source[span[0] + 1..span[1]].trim_matches(|c: char| c <= '\u{20}');
                     let command = raw.split(',').next().unwrap_or("").chars().take(64).collect::<String>();
                     let mut a = command_arguments(raw).with_context(|| {
                         format!("QLIE command {command} at {path}:{}", line + 1)
