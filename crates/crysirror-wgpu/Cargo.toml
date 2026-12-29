@@ -5,29 +5,47 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["full-renderer"]
+qlie-2d = ["crysirror-shaders/qlie-shaders"]
+full-renderer = [
+    "dep:crysirror-raytrace",
+    "dep:crysirror-vfx",
+    "dep:crysirror-puppet",
+    "dep:crysirror-asset",
+    "dep:naga",
+    "dep:half",
+    "crysirror-shaders/full-shaders",
+    "crysirror-shaders/glsl-translate",
+    "crysirror-image/full-image",
+    "crysirror-scene/full-scene",
+    "crysirror-runtime/full-runtime",
+    "crysirror-text/full-deps",
+]
+
 [dependencies]
-crysirror-shaders = { path = "../crysirror-shaders" }
-crysirror-raytrace = { path = "../crysirror-raytrace" }
-crysirror-vfx.workspace = true
+crysirror-shaders = { path = "../crysirror-shaders", default-features = false }
+crysirror-raytrace = { path = "../crysirror-raytrace", optional = true }
+crysirror-vfx = { path = "../crysirror-vfx", default-features = false, optional = true }
 crysirror-tasks.workspace = true
 crysirror-core.workspace = true
-crysirror-image.workspace = true
-crysirror-scene.workspace = true
-crysirror-puppet.workspace = true
-crysirror-runtime.workspace = true
+crysirror-image = { path = "../crysirror-image", default-features = false }
+crysirror-scene = { path = "../crysirror-scene", default-features = false }
+crysirror-puppet = { path = "../crysirror-puppet", default-features = false, optional = true }
+crysirror-runtime = { path = "../crysirror-runtime", default-features = false }
 wgpu.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 blake3.workspace = true
 glam.workspace = true
-crysirror-text.workspace = true
+crysirror-text = { path = "../crysirror-text", default-features = false }
 image.workspace = true
-crysirror-asset.workspace = true
-half = { version = "2", features = ["bytemuck"] }
+crysirror-asset = { path = "../crysirror-asset", default-features = false, optional = true }
+half = { version = "2", features = ["bytemuck"], optional = true }
 serde_json.workspace = true
 serde.workspace = true
 
-naga = { version = "=30.0.1", features = ["wgsl-in"] }
+naga = { version = "=30.0.1", features = ["wgsl-in"], optional = true }
 pollster.workspace = true
 web-time = "1"
 
@@ -43,4 +61,4 @@ crysirror-scene.workspace = true
 # Browser GPU objects stay on the owning dedicated worker. This upstream
 # feature implements Send/Sync only for wasm builds without shared atomics.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { workspace = true, features = ["webgpu", "webgl", "fragile-send-sync-non-atomic-wasm"] }

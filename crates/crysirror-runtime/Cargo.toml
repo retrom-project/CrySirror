@@ -6,32 +6,65 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["full-runtime"]
+full-runtime = [
+    "dep:crysirror-physics",
+    "dep:crysirror-asset",
+    "dep:toml_edit",
+    "crysirror-audio/full-audio",
+    "crysirror-image/full-image",
+    "crysirror-scene/full-scene",
+    "crysirror-vfx/full-image",
+    "crysirror-puppet/full-image",
+    "crysirror-resource/full-resource",
+    "crysirror-translation/full-resource",
+    "crysirror-text/full-deps",
+    "crysirror-formats-arc?/all-formats",
+    "crysirror-video/default",
+    "video-theora",
+    "video-imoavi",
+    "video-mpeg",
+    "video-wmv",
+    "video-extra",
+]
+video-theora = ["crysirror-video/theora"]
+video-imoavi = ["crysirror-video/imoavi"]
+video-mpeg = ["crysirror-video/mpeg"]
+video-wmv = ["crysirror-video/wmv"]
+video-extra = [
+    "crysirror-video/avi",
+    "crysirror-video/mp4",
+    "crysirror-video/webm",
+    "crysirror-video/amv",
+    "crysirror-video/flv",
+    "crysirror-video/cmv",
+]
 arc-formats = ["dep:crysirror-formats-arc"]
 blackcyc-formats = ["dep:crysirror-formats-blackcyc"]
 
 [dependencies]
 crysirror-tasks.workspace = true
-crysirror-vfx.workspace = true
-crysirror-audio.workspace = true
+crysirror-vfx = { path = "../crysirror-vfx", default-features = false }
+crysirror-audio = { path = "../crysirror-audio", default-features = false }
 crysirror-core.workspace = true
-crysirror-translation.workspace = true
-crysirror-scene.workspace = true
-crysirror-puppet.workspace = true
-crysirror-physics.workspace = true
-crysirror-asset.workspace = true
+crysirror-translation = { path = "../crysirror-translation", default-features = false }
+crysirror-scene = { path = "../crysirror-scene", default-features = false }
+crysirror-puppet = { path = "../crysirror-puppet", default-features = false }
+crysirror-physics = { path = "../crysirror-physics", optional = true }
+crysirror-asset = { path = "../crysirror-asset", optional = true }
 glam.workspace = true
-crysirror-image.workspace = true
-crysirror-resource.workspace = true
-crysirror-formats-arc = { workspace = true, optional = true }
+crysirror-image = { path = "../crysirror-image", default-features = false }
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
+crysirror-formats-arc = { path = "../crysirror-formats-arc", default-features = false, optional = true }
 crysirror-formats-blackcyc = { workspace = true, optional = true }
-crysirror-text.workspace = true
+crysirror-text = { path = "../crysirror-text", default-features = false }
 encoding_rs = "0.8"
-crysirror-video = { path = "../crysirror-video" }
+crysirror-video = { path = "../crysirror-video", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 log = "0.4"
-toml_edit = { version = "=0.25.17", default-features = false, features = ["parse"] }
+toml_edit = { version = "=0.25.17", default-features = false, features = ["parse"], optional = true }
 blake3.workspace = true
 chrono = "=0.4.45"
 getrandom = "=0.3.4"

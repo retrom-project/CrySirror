@@ -179,6 +179,7 @@ pub fn open_memory(bytes: Arc<[u8]>, extension: Option<&str>) -> Result<Box<dyn 
     if bytes.starts_with(b"MV2X") {
         return crate::mv2::open(Box::new(Cursor::new(bytes)));
     }
+    #[cfg(feature = "full-audio")]
     if bytes.starts_with(b"XPCM") {
         return crate::circus::open_reader(Box::new(Cursor::new(bytes)));
     }
@@ -228,6 +229,7 @@ pub fn open_reader(
         if &prefix[..count] == b"MV2X" {
             return crate::mv2::open(reader);
         }
+        #[cfg(feature = "full-audio")]
         if prefix[..count].starts_with(b"XPCM") {
             return crate::circus::open_reader(reader);
         }

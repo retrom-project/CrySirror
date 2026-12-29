@@ -4,6 +4,7 @@
 #[cfg(feature = "svrac")]
 pub mod svrac;
 pub mod block_compressed;
+#[cfg(feature = "full-image")]
 pub mod canvas2d;
 pub mod css_color;
 pub mod luca_cz;
@@ -14,6 +15,7 @@ pub mod gpu_raster;
 pub mod mesh2d;
 pub mod mip_sampler;
 pub mod pixel_edit;
+#[cfg(feature = "full-image")]
 pub mod qrcode;
 pub mod texture_batch;
 pub mod label_image;
@@ -31,7 +33,9 @@ pub mod palette_decode;
 pub mod pna;
 #[cfg(all(feature="clip",not(target_arch="wasm32")))]
 pub mod clip;
+#[cfg(feature = "full-image")]
 pub mod psd;
+#[cfg(any(feature = "full-image", all(feature = "clip", not(target_arch = "wasm32"))))]
 mod layer_blend;
 pub mod pvr;
 pub mod nine_slice;
@@ -199,9 +203,11 @@ pub mod stored_mask;
 pub mod temporal_pattern;
 pub mod transition;
 pub mod vector;
+#[cfg(feature = "full-image")]
 pub mod vector_record;
 pub mod integer_lines;
 pub mod vector_field;
+#[cfg(feature = "full-image")]
 pub mod vector_scene;
 pub mod warp;
 pub mod wave_displace;
@@ -450,7 +456,9 @@ pub fn encode_png_channels(surface: &ImageSurface, channels: PngChannels) -> Res
     Ok(out)
 }
 
+#[cfg(feature = "full-image")]
 mod exr;
+#[cfg(feature = "full-image")]
 pub use exr::encode_exr;
 
 /// Encode a single GIF frame, quantizing RGBA to a GIF palette.
@@ -519,6 +527,7 @@ pub mod cbg;
 
 pub mod vector_geometry;
 pub mod hatch;
+#[cfg(feature = "full-image")]
 pub mod agg_svg;
 
 /// Engine image backing types. Native adapters share the established image
@@ -553,6 +562,7 @@ pub mod progress_curve;
 pub mod masked_pair;
 
 pub mod bmp_encode;
+#[cfg(feature = "full-image")]
 pub mod raster_save;
 pub mod wcg_encode;
 pub mod cel_convert;
@@ -604,6 +614,7 @@ pub mod particle;
 
 pub mod alpha_stamps;
 pub mod packed_stamps;
+#[cfg(feature = "full-image")]
 pub mod path_mesh;
 pub mod row_strip;
 
@@ -644,17 +655,19 @@ pub mod keyed_over;
 pub mod packed_lanes;
 pub mod byte_mask_patterns;
 
+#[cfg(feature = "full-image")]
 pub use webp_lossy::Config as WebpLossyOptions;
 
 /// Encode a VP8 keyframe and optional alpha plane from straight RGBA8.
 /// The caller owns the encoding task and its source generation.
+#[cfg(feature = "full-image")]
 pub fn encode_webp_lossy(width: u32, height: u32, rgba: &[u8], options: WebpLossyOptions) -> Result<Vec<u8>> {
     ensure!(rgba_len(width, height)? == rgba.len(), "WebP RGBA length mismatch");
     ensure!(rgba.len() <= 64 << 20, "WebP encoding surface limit");
     Ok(webp_lossy::Encoder::new(options).encode_rgba(width, height, rgba)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-image"))]
 #[test]
 fn lossy_webp_retains_alpha_on_odd_edges() -> Result<()> {
     let rgba: Vec<u8> = (0..15u8).flat_map(|i| [44, 77, 99, i * 18]).collect();
@@ -691,4 +704,5 @@ pub fn encode_png_level(surface: &ImageSurface, level: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(feature = "full-image")]
 pub mod webp_encode;

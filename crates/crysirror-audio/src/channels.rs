@@ -441,7 +441,7 @@ impl ChannelAudio {
         &mut self,
         client: u32,
         channel: u32,
-        effect: Option<crysirror_acoustics::reflection_dsp::EarlyReflections>,
+        effect: Option<crate::acoustics::reflection_dsp::EarlyReflections>,
     ) -> Result<()> {
         let handle = *self
             .voices
@@ -462,9 +462,9 @@ impl ChannelAudio {
         &mut self,
         client: u32,
         channel: u32,
-        plan: crysirror_acoustics::reflection_dsp::ReflectionPlan,
+        plan: crate::acoustics::reflection_dsp::ReflectionPlan,
         crossfade_ms: u32,
-    ) -> Result<Option<crysirror_acoustics::reflection_dsp::ReflectionPlan>> {
+    ) -> Result<Option<crate::acoustics::reflection_dsp::ReflectionPlan>> {
         let h = *self
             .voices
             .get(&(client, channel))

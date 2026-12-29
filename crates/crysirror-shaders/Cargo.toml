@@ -5,8 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["full-shaders", "glsl-translate"]
+full-shaders = []
+qlie-shaders = []
+glsl-translate = ["dep:naga"]
+
 [dependencies]
 anyhow.workspace = true
 # GLSL ES filter programs from web engines are translated to WGSL here.
 # naga 30.0.1 compiles glsl-in only together with wgsl-in or spv-in.
-naga = { version = "=30.0.1", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
+naga = { version = "=30.0.1", features = ["glsl-in", "wgsl-in", "wgsl-out"], optional = true }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Generic caller-key crypto primitives for resource profiles. No game key
 //! catalogue, generated executable code, filesystem or implicit title choice.
+#[cfg(feature = "full-resource")]
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use anyhow::{Result, ensure};
 /// RSA public operation with PKCS#1 v1.5 type-1 padding. This is for legacy
 /// resource decoding, not an authentication API. Modulus bytes are big endian;
 /// only initialized, unpadded payload bytes are returned.
+#[cfg(feature = "full-resource")]
 pub fn rsa_public_decrypt(input: &[u8], modulus: &[u8], exponent: u32) -> Result<Vec<u8>> {
     use num_bigint::BigUint;
     ensure!(
@@ -37,15 +39,18 @@ pub fn rsa_public_decrypt(input: &[u8], modulus: &[u8], exponent: u32) -> Result
 }
 /// Native little-endian word Blowfish used by legacy containers. Full blocks
 /// in the requested prefix are decrypted; trailing bytes remain unchanged.
+#[cfg(feature = "full-resource")]
 pub fn blowfish_le_decrypt(input: &[u8], key: &[u8], prefix: usize) -> Result<Vec<u8>> {
     blowfish_le_crypt(input, key, prefix, false)
 }
 /// Native little-endian word Blowfish encryption. This also permits building
 /// known container headers without retaining title-specific ciphertext/keys.
 /// Only complete blocks in the requested prefix are transformed.
+#[cfg(feature = "full-resource")]
 pub fn blowfish_le_encrypt(input: &[u8], key: &[u8], prefix: usize) -> Result<Vec<u8>> {
     blowfish_le_crypt(input, key, prefix, true)
 }
+#[cfg(feature = "full-resource")]
 fn blowfish_le_crypt(input: &[u8], key: &[u8], prefix: usize, encrypt: bool) -> Result<Vec<u8>> {
     ensure!(
         (4..=56).contains(&key.len()),
@@ -71,6 +76,7 @@ fn blowfish_le_crypt(input: &[u8], key: &[u8], prefix: usize, encrypt: bool) -> 
     Ok(out)
 }
 
+#[cfg(feature = "full-resource")]
 pub fn aes_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8], pkcs7: bool) -> Result<Vec<u8>> {
     ensure!(
         input.len().is_multiple_of(16),
@@ -109,6 +115,7 @@ pub fn aes_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8], pkcs7: bool) -> 
     }
     Ok(out)
 }
+#[cfg(feature = "full-resource")]
 pub fn aes256_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8]) -> Result<Vec<u8>> {
     ensure!(key.len() == 32, "AES256 CBC needs a 32-byte key");
     aes_cbc_decrypt(input, iv, key, true)

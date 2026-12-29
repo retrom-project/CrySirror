@@ -1,10 +1,13 @@
 use super::*;
+#[cfg(feature = "all-formats")]
 mod cpz5_cmvs;
 mod crypt;
 mod evb;
+#[cfg(feature = "all-formats")]
 mod pictures;
 mod tables;
 
+#[cfg(feature = "all-formats")]
 pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
         id: "evb/container",
@@ -201,6 +204,33 @@ pub(crate) static FORMATS: &[Legacy] = &[
         id: "purple-software/cpz7",
         probe: Some(|s| magic(s, 0, b"CPZ7")),
         open: |s, c| crypt::cpz(s, c, 7),
+    },
+    Legacy {
+        id: "qlie/abmp7",
+        probe: Some(|s| magic(s, 0, b"ABMP7")),
+        open: tables::abmp7,
+    },
+    Legacy {
+        id: "qlie/abmp10",
+        probe: Some(|s| {
+            Ok(magic(s, 0, b"abmp10\0\0\0\0\0\0\0\0\0\0")?
+                || magic(s, 0, b"abmp11\0\0\0\0\0\0\0\0\0\0")?
+                || magic(s, 0, b"abmp12\0\0\0\0\0\0\0\0\0\0")?)
+        }),
+        open: tables::abmp10,
+    },
+    Legacy {
+        id: "qlie/pack",
+        probe: Some(crypt::probe_pack),
+        open: crypt::pack,
+    },
+];
+#[cfg(not(feature = "all-formats"))]
+pub(crate) static FORMATS: &[Legacy] = &[
+    Legacy {
+        id: "evb/container",
+        probe: Some(evb::probe),
+        open: evb::open,
     },
     Legacy {
         id: "qlie/abmp7",

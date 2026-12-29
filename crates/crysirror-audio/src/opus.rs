@@ -5,10 +5,14 @@
 //! pre-skip and 48 kHz timing; the pure-Rust `opus-decoder` (RFC 8251
 //! conformant, no unsafe) decodes them. Mapping family 0 (mono/stereo) only.
 use std::sync::OnceLock;
+use symphonia::core::codecs::CodecRegistry;
+
+#[cfg(feature = "full-audio")]
+mod imp {
 use symphonia::core::{
     audio::{AudioBuffer, AudioBufferRef, AsAudioBufferRef, Signal, SignalSpec},
     codecs::{
-        CODEC_TYPE_OPUS, CodecDescriptor, CodecParameters, CodecRegistry, Decoder,
+        CODEC_TYPE_OPUS, CodecDescriptor, CodecParameters, Decoder,
         DecoderOptions, FinalizeResult,
     },
     errors::{Error, Result, decode_error, unsupported_error},
@@ -91,13 +95,17 @@ impl Decoder for OpusCodec {
         self.buf.as_audio_buffer_ref()
     }
 }
+}
+#[cfg(feature = "full-audio")]
+pub use imp::OpusCodec;
 
-/// Symphonia's enabled codecs plus Opus.
+/// Symphonia's enabled codecs plus Opus (when `full-audio` is enabled).
 pub fn codecs() -> &'static CodecRegistry {
     static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let mut r = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut r);
+        #[cfg(feature = "full-audio")]
         r.register_all::<OpusCodec>();
         r
     })

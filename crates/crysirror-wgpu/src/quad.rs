@@ -180,6 +180,7 @@ impl Renderer {
     /// Exercise every fixed quad and puppet variant for offline console shader collection
     /// or validation. Normal players only need the variants they actually draw.
     pub fn prewarm_layer_pipelines(&self) {
+        #[cfg(feature = "full-renderer")]
         self.draw_pipelines.puppet.prewarm();
         let quads = &self.draw_pipelines.quads;
         for filtered in [false, true] {

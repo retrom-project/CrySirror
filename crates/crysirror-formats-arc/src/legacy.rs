@@ -8,17 +8,28 @@ use crysirror_resource::{
 };
 use std::{io::Read, sync::Arc};
 
+#[cfg(feature = "all-formats")]
 mod a;
+#[cfg(feature = "all-formats")]
 mod afa3;
+#[cfg(feature = "all-formats")]
 mod b;
+#[cfg(feature = "all-formats")]
 mod c;
+#[cfg(feature = "all-formats")]
 mod d;
+#[cfg(feature = "all-formats")]
 mod e;
+#[cfg(feature = "all-formats")]
 pub use e::decode_cotopha_context;
 mod f;
+#[cfg(feature = "all-formats")]
 mod g;
+#[cfg(feature = "all-formats")]
 mod h;
+#[cfg(feature = "all-formats")]
 mod i;
+#[cfg(feature = "all-formats")]
 mod j;
 
 /// How a parsed entry's stored bytes become its logical bytes.
@@ -94,28 +105,36 @@ impl ArchiveFormat for Legacy {
         source: Arc<dyn AssetReader>,
         context: &DecodeContext,
     ) -> Result<Box<dyn Archive>> {
-        let encrypted_malie = matches!(self.id, "malie/libp" | "malie/libu")
-            && context
-                .parameters
-                .get(self.id)
-                .and_then(|p| p.get("encryption"))
-                .is_some();
-        let source = if self.id == "cat-system/int" {
-            e::int_fwp::prepare(source, context)?
-        } else if matches!(self.id, "malie/libp" | "malie/libu") {
-            e::malie::prepare(self.id, source, context)?
-        } else {
-            source
-        };
-        let rows = (self.open)(source.as_ref(), context)?;
-        let archive = finish(self.id, source, context, rows)?;
-        Ok(if encrypted_malie {
-            e::malie::wrap(archive, context)
-        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe") {
-            b::ypf_names(archive)
-        } else {
-            archive
-        })
+        #[cfg(feature = "all-formats")]
+        {
+            let encrypted_malie = matches!(self.id, "malie/libp" | "malie/libu")
+                && context
+                    .parameters
+                    .get(self.id)
+                    .and_then(|p| p.get("encryption"))
+                    .is_some();
+            let source = if self.id == "cat-system/int" {
+                e::int_fwp::prepare(source, context)?
+            } else if matches!(self.id, "malie/libp" | "malie/libu") {
+                e::malie::prepare(self.id, source, context)?
+            } else {
+                source
+            };
+            let rows = (self.open)(source.as_ref(), context)?;
+            let archive = finish(self.id, source, context, rows)?;
+            return Ok(if encrypted_malie {
+                e::malie::wrap(archive, context)
+            } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe") {
+                b::ypf_names(archive)
+            } else {
+                archive
+            });
+        }
+        #[cfg(not(feature = "all-formats"))]
+        {
+            let rows = (self.open)(source.as_ref(), context)?;
+            finish(self.id, source, context, rows)
+        }
     }
 }
 fn finish(
@@ -181,6 +200,7 @@ fn finish(
         plans,
     }))
 }
+#[cfg(feature = "all-formats")]
 pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
     a::FORMATS
         .iter()
@@ -194,6 +214,10 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
         .chain(i::FORMATS)
         .chain(j::FORMATS)
         .chain(e::malie::ADDITIONAL_FORMATS)
+}
+#[cfg(not(feature = "all-formats"))]
+pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
+    f::FORMATS.iter()
 }
 pub(crate) fn magic(source: &dyn AssetReader, at: u64, expected: &[u8]) -> Result<bool> {
     let end = at + expected.len() as u64;

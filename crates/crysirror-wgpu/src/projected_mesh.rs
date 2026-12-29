@@ -36,6 +36,13 @@ impl Renderer {
         tint[3] *= f32::from(p.opacity) / 255.;
         for part in &frame.parts {
             if let Some(program) = &part.program {
+                #[cfg(not(feature = "full-renderer"))]
+                {
+                    let _ = program;
+                    anyhow::bail!("projected mesh shader programs disabled in this build");
+                }
+                #[cfg(feature = "full-renderer")]
+                {
                 // A part program: its own images and samplers, no layer
                 // filter stage. The layer tint/opacity multiply its output.
                 let mut keys = Vec::with_capacity(program.images.len());
@@ -83,6 +90,7 @@ impl Renderer {
                     program: Some(index),
                 });
                 continue;
+                }
             }
             let key = if let Some(asset) = &part.texture {
                 let key = Self::sampled_image_key_filter(

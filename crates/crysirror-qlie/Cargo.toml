@@ -17,18 +17,30 @@ web-time = "1"
 icu_normalizer = {version=">=2.0, <2.5",default-features=false,features=["compiled_data"]}
 regex = {version="1",optional=true}
 crysirror-core.workspace = true
-crysirror-resource.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
 crysirror-tasks.workspace = true
-crysirror-translation.workspace = true
-crysirror-runtime = {workspace=true,optional=true}
-crysirror-audio = {workspace=true,optional=true}
-crysirror-text = {workspace=true,optional=true}
-crysirror-image = {workspace=true,optional=true}
-crysirror-scene = {workspace=true,optional=true}
-crysirror-formats-arc = {workspace=true,optional=true}
-crysirror-asset = {workspace=true,optional=true}
+crysirror-translation = { path = "../crysirror-translation", default-features = false }
+crysirror-runtime = { path = "../crysirror-runtime", default-features = false, optional = true }
+crysirror-audio = { path = "../crysirror-audio", default-features = false, optional = true }
+crysirror-text = { path = "../crysirror-text", default-features = false, optional = true }
+crysirror-image = { path = "../crysirror-image", default-features = false, optional = true }
+crysirror-scene = { path = "../crysirror-scene", default-features = false, optional = true }
+crysirror-formats-arc = { path = "../crysirror-formats-arc", default-features = false, features = ["qlie"], optional = true }
+crysirror-asset = { path = "../crysirror-asset", default-features = false, optional = true }
 
 [features]
+default = ["full-deps"]
+full-deps = [
+    "crysirror-resource/full-resource",
+    "crysirror-translation/full-resource",
+    "crysirror-runtime?/full-runtime",
+    "crysirror-audio?/full-audio",
+    "crysirror-text?/full-deps",
+    "crysirror-image?/full-image",
+    "crysirror-scene?/full-scene",
+    "crysirror-formats-arc?/all-formats",
+    "crysirror-asset?/full-asset",
+]
 runtime = ["dep:regex","dep:crysirror-audio","dep:crysirror-image","dep:crysirror-text", "dep:crysirror-runtime", "dep:crysirror-scene", "dep:crysirror-formats-arc", "dep:crysirror-asset"]
 
 [dev-dependencies]

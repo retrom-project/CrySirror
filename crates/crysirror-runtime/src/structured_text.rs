@@ -30,17 +30,24 @@ pub const MAX_DOCUMENT_DEPTH: usize = 64;
 /// TOML 1.1 (toml_edit) into the shared document model. Tables keep their key
 /// order; booleans become 0/1 integers and date-times their TOML text, since
 /// the model has no separate kinds for them.
+#[cfg(feature = "full-runtime")]
 pub fn parse_toml(text: &str) -> Result<DocumentValue> {
     ensure!(text.len() <= MAX_DOCUMENT_BYTES, "document byte budget");
     let doc: toml_edit::Document<String> = text.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut nodes = 0;
     toml_table(doc.as_table(), 0, &mut nodes)
 }
+#[cfg(not(feature = "full-runtime"))]
+pub fn parse_toml(_text: &str) -> Result<DocumentValue> {
+    bail!("TOML parser disabled in this build")
+}
+#[cfg(feature = "full-runtime")]
 fn toml_count(depth: usize, nodes: &mut usize) -> Result<()> {
     *nodes += 1;
     ensure!(*nodes <= MAX_DOCUMENT_NODES && depth <= MAX_DOCUMENT_DEPTH, "document shape budget");
     Ok(())
 }
+#[cfg(feature = "full-runtime")]
 fn toml_table(t: &toml_edit::Table, depth: usize, nodes: &mut usize) -> Result<DocumentValue> {
     toml_count(depth, nodes)?;
     let mut out = Vec::new();
@@ -58,6 +65,7 @@ fn toml_table(t: &toml_edit::Table, depth: usize, nodes: &mut usize) -> Result<D
     }
     Ok(DocumentValue::Object(out))
 }
+#[cfg(feature = "full-runtime")]
 fn toml_value(v: &toml_edit::Value, depth: usize, nodes: &mut usize) -> Result<DocumentValue> {
     use toml_edit::Value as V;
     toml_count(depth, nodes)?;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Scene-to-physics bridge. Per-client persistent solvers are derived from
 //! saved World data; visual revisions never recreate an unchanged collider.
+#[cfg(feature = "full-runtime")]
+mod imp {
 use anyhow::{ensure, Context, Result};
 use crysirror_asset::pbr as cpu;
 use crysirror_core::{
@@ -1167,5 +1169,26 @@ mod collision_mesh_tests {
         }
         .validate()
         .is_err());
+    }
+}
+}
+#[cfg(feature = "full-runtime")]
+pub use imp::*;
+
+#[cfg(not(feature = "full-runtime"))]
+#[derive(Default)]
+pub struct Physics;
+
+#[cfg(not(feature = "full-runtime"))]
+impl Physics {
+    pub fn invalidate(&mut self) {}
+    pub fn invalidate_client(&mut self, _client: u32) {}
+    pub fn step(
+        &mut self,
+        _world: &mut crysirror_scene::world::World,
+        _fs: &mut dyn crysirror_core::service::FileSystem,
+        _dt: f32,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 }

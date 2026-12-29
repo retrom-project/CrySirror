@@ -6,19 +6,31 @@ license.workspace = true
 rust-version.workspace = true
 description = "Device-free asset importers (glTF 2.0 / Blender exports) into engine world data"
 
+[features]
+default = ["full-asset"]
+full-asset = [
+    "dep:crysirror-tasks",
+    "dep:crysirror-image",
+    "dep:flate2",
+    "dep:serde_json",
+    "dep:image",
+    "dep:gltf",
+    "crysirror-scene/full-scene",
+]
+
 [dependencies]
-crysirror-tasks.workspace = true
-crysirror-scene.workspace = true
-crysirror-image.workspace = true
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crysirror-tasks = { path = "../crysirror-tasks", optional = true }
+crysirror-scene = { path = "../crysirror-scene", default-features = false }
+crysirror-image = { path = "../crysirror-image", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 anyhow.workspace = true
 glam.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-image.workspace = true
+serde_json = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 encoding_rs = "0.8"
 # Pure-Rust glTF parser. "import" is off: buffers resolve through the engine VFS.
-gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_lights_punctual", "extras"] }
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_lights_punctual", "extras"], optional = true }
 
 [dev-dependencies]
 crysirror-image.workspace = true

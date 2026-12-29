@@ -6,24 +6,27 @@
 //! by Blender itself (tools/blender_export_gltf.py), because the `.blend` layout
 //! is an undocumented, version-specific dump of Blender's memory structures.
 #![forbid(unsafe_code)]
+#[cfg(feature = "full-asset")]
 pub mod anim;
+#[cfg(feature = "full-asset")]
 pub mod cluster;
+#[cfg(feature = "full-asset")]
 pub mod indices;
+#[cfg(feature = "full-asset")]
 pub mod interchange;
+#[cfg(feature = "full-asset")]
 pub mod pbr;
+#[cfg(feature = "full-asset")]
 pub mod rig;
+#[cfg(feature = "full-asset")]
 pub mod shapes;
+#[cfg(feature = "full-asset")]
 pub mod sky;
+#[cfg(feature = "full-asset")]
 pub mod spring;
+#[cfg(feature = "full-asset")]
 pub mod terrain;
 pub mod tqmo;
-use anyhow::{bail, ensure, Context, Result};
-use crysirror_scene::{
-    model::Geometry,
-    world::{EntitySpec, Transform},
-};
-use glam::{EulerRot, Quat};
-use serde::Serialize;
 
 /// Mirrors `crysirror_core::limits::LARGE_ASSET_BYTES` (64 MiB on PS Vita
 /// and Switch, 256 MiB in the browser, 1 GiB elsewhere).
@@ -35,6 +38,17 @@ pub const MAX_IMPORT_BYTES: usize = 256 << 20;
 pub const MAX_IMPORT_BYTES: usize = 1 << 30;
 pub const MAX_ENTITIES: usize = 4096;
 pub const MAX_TRIANGLES: usize = 1_000_000 / 3;
+
+#[cfg(feature = "full-asset")]
+mod full_import {
+use super::*;
+use anyhow::{bail, ensure, Context, Result};
+use crysirror_scene::{
+    model::Geometry,
+    world::{EntitySpec, Transform},
+};
+use glam::{EulerRot, Quat};
+use serde::Serialize;
 /// glTF extensions whose data the engine represents (others are reported).
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "KHR_materials_emissive_strength",
@@ -523,3 +537,6 @@ mod tests {
         assert!(import_gltf(b"not gltf", &ImportOptions::default(), |_| bail!("x")).is_err());
     }
 }
+}
+#[cfg(feature = "full-asset")]
+pub use full_import::*;

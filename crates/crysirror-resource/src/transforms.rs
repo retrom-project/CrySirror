@@ -2,10 +2,12 @@
 use crate::{context::Resident, io::AssetIo, read_all, DecodeContext, KeyMaterial};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::service::{AssetReader, MemoryAssetReader};
+#[cfg(feature = "full-resource")]
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read, sync::Arc};
 
+#[cfg(feature = "full-resource")]
 mod malie;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,7 +125,9 @@ impl ByteTransform for Builtin {
         context: &DecodeContext,
     ) -> Result<Arc<dyn AssetReader>> {
         match spec.algorithm.as_str() {
+            #[cfg(feature = "full-resource")]
             "malie-camellia" | "malie-cfi" => malie::apply(spec, input, context),
+            #[cfg(feature = "full-resource")]
             "aes-cbc" | "aes256-cbc" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -214,6 +218,7 @@ impl ByteTransform for Builtin {
                     offset: params.offset,
                 }))
             }
+            #[cfg(feature = "full-resource")]
             "aes-ctr128be" | "aes-ctr128le" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -343,6 +348,7 @@ impl AssetReader for XorReader {
         Ok(n)
     }
 }
+#[cfg(feature = "full-resource")]
 struct AesReader {
     input: Arc<dyn AssetReader>,
     key: KeyMaterial,
@@ -350,6 +356,7 @@ struct AesReader {
     offset: u64,
     little: bool,
 }
+#[cfg(feature = "full-resource")]
 fn cipher<C: KeyIvInit + StreamCipher + StreamCipherSeek>(
     key: &[u8],
     iv: &[u8],
@@ -366,6 +373,7 @@ fn cipher<C: KeyIvInit + StreamCipher + StreamCipherSeek>(
         .map_err(|_| anyhow::anyhow!("cipher counter exhausted"))?;
     Ok(())
 }
+#[cfg(feature = "full-resource")]
 impl AssetReader for AesReader {
     fn len(&self) -> crysirror_core::Result<u64> {
         self.input.len()

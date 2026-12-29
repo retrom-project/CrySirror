@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn probe_link(s: &dyn AssetReader) -> Result<bool> {
+#[cfg(feature = "all-formats")]
+mod other {
+use super::*;
+
+pub(in crate::legacy::f) fn probe_link(s: &dyn AssetReader) -> Result<bool> {
     if !magic(s, 0, b"LINK")? {
         return Ok(false);
     }
@@ -11,7 +15,7 @@ pub(super) fn probe_link(s: &dyn AssetReader) -> Result<bool> {
     let at = 12 + u64::from(u32_at(s, 8)?) + (n - 1) * 8;
     Ok(u64::from(u32_at(s, at)?) + u64::from(u32_at(s, at + 4)?) == length(s)?)
 }
-pub(super) fn link(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn link(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 4)? as usize;
     limits(cx, n)?;
     let names_size = u32_at(s, 8)? as u64;
@@ -39,7 +43,7 @@ pub(super) fn link(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     }
     Ok(rows)
 }
-pub(super) fn kaguya_lzss(b: &[u8], size: usize) -> Result<Vec<u8>> {
+pub(in crate::legacy::f) fn kaguya_lzss(b: &[u8], size: usize) -> Result<Vec<u8>> {
     let mut c = Cursor::new(b);
     let mut ring = [0u8; 256];
     let mut write = 0xefusize;
@@ -76,7 +80,7 @@ pub(super) fn kaguya_lzss(b: &[u8], size: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub(super) fn link2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn link2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let table = window(s, cx, 8)?;
     let mut c = Cursor::new(&table);
     let n = u32_at(s, 4)? as usize;
@@ -104,7 +108,7 @@ pub(super) fn link2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>>
     }
     Ok(rows)
 }
-pub(super) fn linkn(s: &dyn AssetReader, cx: &DecodeContext, version: u8) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn linkn(s: &dyn AssetReader, cx: &DecodeContext, version: u8) -> Result<Vec<Row>> {
     let mut at = match version {
         3 => 8,
         4 | 5 => 10,
@@ -145,7 +149,7 @@ pub(super) fn linkn(s: &dyn AssetReader, cx: &DecodeContext, version: u8) -> Res
     }
     Ok(rows)
 }
-pub(super) fn wfl(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn wfl(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let mut at = 4;
     let size = length(s)?;
     let mut rows = Vec::new();
@@ -216,7 +220,7 @@ fn bit_lzss(b: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn leaf_a(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn leaf_a(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u16_at(s, 2)? as usize;
     limits(cx, n)?;
     let base = 4 + n as u64 * 32;
@@ -260,7 +264,7 @@ pub(super) fn leaf_a(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>
         })
         .collect()
 }
-pub(super) fn ar10(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn ar10(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 4)? as usize;
     limits(cx, n)?;
     let base = u64::from(u32_at(s, 8)?);
@@ -290,7 +294,7 @@ pub(super) fn ar10(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     }
     Ok(rows)
 }
-pub(super) fn lac(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn lac(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 4)? as usize;
     limits(cx, n)?;
     index(s, cx, 8, n as u64 * 40)?
@@ -320,7 +324,7 @@ fn packed_header(s: &dyn AssetReader, path: String, at: u64, size: u64, plan: Pl
         plan,
     ))
 }
-pub(super) fn kcap(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn kcap(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 4)? as usize;
     limits(cx, n)?;
     if n == 0 {
@@ -358,7 +362,7 @@ pub(super) fn kcap(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
         })
         .collect()
 }
-pub(super) fn pak1(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn pak1(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 0)? as usize;
     limits(cx, n)?;
     let mut rows = Vec::new();
@@ -436,7 +440,7 @@ fn pak1_lzss(b: &[u8], size: usize, cap: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub(super) fn pak2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn pak2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u16_at(s, 0x1c)? as usize;
     limits(cx, n)?;
     let base = 0x20 + n as u64 * 32;
@@ -455,7 +459,7 @@ pub(super) fn pak2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     Ok(rows)
 }
 
-pub(super) fn nekopack4(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn nekopack4(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let t = window(s, cx, 14)?;
     let mut c = Cursor::new(&t);
     let mut rows = Vec::new();
@@ -492,7 +496,7 @@ pub(super) fn nekopack4(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<R
     }
     Ok(rows)
 }
-pub(super) fn gamedat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn gamedat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let v = bytes(s, 11, 1, 1)?[0];
     ensure!(v == b'K' || v == b'2', "unknown GAMEDAT version");
     let n = u32_at(s, 12)? as usize;
@@ -525,10 +529,10 @@ pub(super) fn gamedat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row
         })
         .collect()
 }
-pub(super) fn probe_gpda(s: &dyn AssetReader) -> Result<bool> {
+pub(in crate::legacy::f) fn probe_gpda(s: &dyn AssetReader) -> Result<bool> {
     Ok(magic(s, 0, b"GPDA")? && u64::from(u32_at(s, 4)?) == length(s)?)
 }
-pub(super) fn gpda(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn gpda(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u32_at(s, 12)? as usize;
     limits(cx, n)?;
     let mut rows = Vec::new();
@@ -549,7 +553,7 @@ pub(super) fn gpda(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     name_unnamed(&mut rows);
     Ok(rows)
 }
-pub(super) fn mgr(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn mgr(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let n = u16_at(s, 0)? as usize;
     limits(cx, n)?;
     (0..n)
@@ -598,6 +602,9 @@ pub(super) fn mgr(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         })
         .collect()
 }
+}
+#[cfg(feature = "all-formats")]
+pub(super) use other::*;
 fn dat_name(path: &str) -> String {
     let name = if path.is_empty() { "unknown" } else { path };
     match name.rsplit_once('.') {

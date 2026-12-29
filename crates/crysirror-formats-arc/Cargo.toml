@@ -7,11 +7,27 @@ rust-version.workspace = true
 publish = false
 description = "Archive, image and audio format plugins for CrySirror"
 
+[features]
+default = ["all-formats"]
+qlie = []
+all-formats = [
+    "qlie",
+    "dep:crysirror-audio",
+    "dep:cridecoder",
+    "dep:argon2",
+    "dep:blake2",
+    "dep:sha3",
+    "dep:siphasher",
+    "dep:chacha20poly1305",
+    "crysirror-resource/full-resource",
+    "crysirror-image/full-image",
+]
+
 [dependencies]
 crysirror-core.workspace = true
-crysirror-resource.workspace = true
-crysirror-image.workspace = true
-crysirror-audio.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
+crysirror-image = { path = "../crysirror-image", default-features = false }
+crysirror-audio = { path = "../crysirror-audio", optional = true }
 image.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 log = "0.4"
@@ -20,13 +36,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"
 encoding_rs = "0.8"
-cridecoder = { version = "=0.3.7", default-features = false }
+cridecoder = { version = "=0.3.7", default-features = false, optional = true }
 
-argon2 = "=0.5.3"
-blake2 = "=0.10.6"
-sha3 = "=0.10.8"
-siphasher = "1.0"
-chacha20poly1305 = "=0.10.1"
+argon2 = { version = "=0.5.3", optional = true }
+blake2 = { version = "=0.10.6", optional = true }
+sha3 = { version = "=0.10.8", optional = true }
+siphasher = { version = "1.0", optional = true }
+chacha20poly1305 = { version = "=0.10.1", optional = true }
 pelite = {version="=0.10.0", default-features=false, features=["std"]}
 
 [dev-dependencies]

@@ -6,21 +6,31 @@ mod composite;
 mod texture_cache;
 mod clip_sampling;
 mod frame_history;
+#[cfg(feature = "full-renderer")]
 mod embedded;
+#[cfg(feature = "full-renderer")]
 pub use embedded::EmbeddedTarget;
 pub mod geometry;
 mod glyph_run;
+#[cfg(feature = "full-renderer")]
 mod hardware_rt;
+#[cfg(feature = "full-renderer")]
 pub mod lights;
+#[cfg(feature = "full-renderer")]
 pub mod particles;
+#[cfg(feature = "full-renderer")]
 pub mod pbr;
+#[cfg(feature = "full-renderer")]
 pub mod probes;
+#[cfg(feature = "full-renderer")]
 mod nd_title_glow;
+#[cfg(feature = "full-renderer")]
 mod nd_title_transfer;
+#[cfg(feature = "full-renderer")]
 mod program;
 // The synchronous program service requires Send + Sync. Browser WebGPU
 // handles stay on their owning JS thread and the web host uses CPU Canvas.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
 pub mod program_device;
 mod profile;
 mod projected_mesh;
@@ -28,24 +38,37 @@ mod stored_blend;
 mod coverage;
 mod pipeline;
 pub use pipeline::PreparationPending;
+#[cfg(feature = "full-renderer")]
 mod puppet;
 mod quad;
+#[cfg(feature = "full-renderer")]
 mod puppet_backdrop;
+#[cfg(feature = "full-renderer")]
 mod ray_geometry;
+#[cfg(feature = "full-renderer")]
 mod raytrace;
+#[cfg(feature = "full-renderer")]
 mod ray_lite;
+#[cfg(feature = "full-renderer")]
 pub mod rt_capabilities;
+#[cfg(feature = "full-renderer")]
 mod rt_pbr;
 mod sampling;
 pub mod text;
 mod transition;
 mod render_targets;
+#[cfg(feature = "full-renderer")]
 mod layer_program;
 mod rgba_stencil;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_gpu;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_render;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_reduced;
+#[cfg(feature = "full-renderer")]
 pub mod heat_displacement;
+#[cfg(feature = "full-renderer")]
 pub mod vsm;
 use anyhow::{ensure, Context, Result};
 pub use crysirror_core::graphics::{GraphicsCapabilities, RenderingPath};
@@ -80,22 +103,35 @@ fn experimental_ray_query_token() -> wgpu::ExperimentalFeatures {
 }
 impl Gpu {
     pub fn capabilities(&self) -> GraphicsCapabilities {
-        GraphicsCapabilities {
-            raster: true,
-            // Compute profile, or the lite fragment profile where compute
-            // storage is absent (ray_lite.rs).
-            compute_raytrace: (self
-                .adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-                && self.device.limits().max_storage_buffers_per_shader_stage >= 1
-                && self.device.limits().max_storage_textures_per_shader_stage >= 1
-                && !ray_lite::preferred(self))
-                || ray_lite::supported(self),
-            hardware_raytrace: rt_capabilities::report(&self.adapter, Some(&self.device)).enabled,
+        #[cfg(feature = "full-renderer")]
+        {
+            GraphicsCapabilities {
+                raster: true,
+                // Compute profile, or the lite fragment profile where compute
+                // storage is absent (ray_lite.rs).
+                compute_raytrace: (self
+                    .adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                    && self.device.limits().max_storage_buffers_per_shader_stage >= 1
+                    && self.device.limits().max_storage_textures_per_shader_stage >= 1
+                    && !ray_lite::preferred(self))
+                    || ray_lite::supported(self),
+                hardware_raytrace: rt_capabilities::report(&self.adapter, Some(&self.device))
+                    .enabled,
+            }
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            GraphicsCapabilities {
+                raster: true,
+                compute_raytrace: false,
+                hardware_raytrace: false,
+            }
         }
     }
+    #[cfg(feature = "full-renderer")]
     pub fn hardware_rt_report(&self) -> rt_capabilities::HardwareRtReport {
         rt_capabilities::report(&self.adapter, Some(&self.device))
     }
@@ -113,6 +149,10 @@ impl Gpu {
         path: RenderingPath,
     ) -> Result<Self> {
         let adapter = if path == RenderingPath::HardwareRaytrace {
+            #[cfg(not(feature = "full-renderer"))]
+            anyhow::bail!("hardware ray tracing disabled in this build");
+            #[cfg(feature = "full-renderer")]
+            {
             let all = instance.enumerate_adapters(wgpu::Backends::all()).await;
             let mut diagnostics = Vec::new();
             let mut candidates = Vec::new();
@@ -145,6 +185,7 @@ impl Gpu {
                     diagnostics.join("; ")
                 )
             })?
+            }
         } else {
             instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
@@ -157,8 +198,20 @@ impl Gpu {
                 .context("no suitable GPU adapter")?
         };
         let rt = path == RenderingPath::HardwareRaytrace;
+        #[cfg(feature = "full-renderer")]
         let mut limits = if rt {
             rt_capabilities::negotiate_limits(&adapter.limits())?
+        } else {
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+        };
+        #[cfg(not(feature = "full-renderer"))]
+        let mut limits = if adapter.get_info().backend == wgpu::Backend::Gl
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
         } else {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
@@ -352,6 +405,7 @@ fn filter_sampling(record:&mut FilterGpu,sampling:crysirror_scene::layer::ImageS
 /// Render targets, uniforms, texture caches and temporal state stay per renderer.
 struct DrawPipelines {
     composite: composite::CompositePipeline,
+    #[cfg(feature = "full-renderer")]
     puppet: Arc<puppet::PuppetPipelines>,
     transition: Arc<transition::TransitionPipelines>,
     camera_layout: wgpu::BindGroupLayout,
@@ -372,6 +426,7 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
 
 pub struct Renderer {
     draw_pipelines: Arc<DrawPipelines>,
+    #[cfg(feature = "full-renderer")]
     programs: layer_program::Programs,
     /// Consecutive-frame capture (movies): temporal history carries over from
     /// the previous capture, so only the first capture accumulates warm-up passes.
@@ -429,14 +484,19 @@ pub struct Renderer {
     /// The frame's layer depth buffer for depth-tested mesh programs.
     layer_depth: Option<Depth>,
     path: RenderingPath,
+    #[cfg(feature = "full-renderer")]
     raytracer: Option<raytrace::RayTracer>,
+    #[cfg(feature = "full-renderer")]
     ray_lite: Option<ray_lite::RayLite>,
+    #[cfg(feature = "full-renderer")]
     hardware_rt: Option<hardware_rt::HardwareRt>,
     /// Physically based path (ADR 0010); created on first use.
+    #[cfg(feature = "full-renderer")]
     pbr: Option<pbr::PbrRenderer>,
     transitions: transition::Transitions,
     transition: Option<crysirror_scene::layer::TransitionFrame>,
     /// Puppet layer targets and pipelines (ADR 0029).
+    #[cfg(feature = "full-renderer")]
     puppets: puppet::PuppetRenderer,
 }
 impl Renderer {
@@ -752,6 +812,7 @@ impl DrawPipelines {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
         });
+        #[cfg(feature = "full-renderer")]
         let puppet = Arc::new(puppet::PuppetPipelines::new(
             d,
             &texture_layout,
@@ -761,12 +822,15 @@ impl DrawPipelines {
         ));
         Self {
             composite: composite::CompositePipeline::new(d, format),
+            #[cfg(feature = "full-renderer")]
             puppet,
             transition: Arc::new(transition::TransitionPipelines::new(d, &gpu.queue, format)),
             camera_layout, texture_layout, filter_layout, coverage_layout,
             quads: quad::Quads::new(d, format, quad_shader, quad_layout, filtered_layout, timings.clone()),
             timings,
-            mesh_pipeline, ray_composite_pipeline, coverage_white,
+            mesh_pipeline,
+            ray_composite_pipeline,
+            coverage_white,
             _coverage_white_texture: coverage_white_texture,
         }
     }
@@ -808,6 +872,7 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        #[cfg(feature = "full-renderer")]
         let puppets = puppet::PuppetRenderer::new(draw_pipelines.puppet.clone());
         let transitions = transition::Transitions::new(draw_pipelines.transition.clone(), encode);
         Self {
@@ -820,8 +885,10 @@ impl Renderer {
             profile_intermediate_stages: false,
             profiler: Default::default(),
             profile_frame: 0,
+            #[cfg(feature = "full-renderer")]
             puppets,
             format,
+            #[cfg(feature = "full-renderer")]
             programs: layer_program::Programs::new(d, &draw_pipelines.texture_layout),
             compositor: None,
             snapshot_plain_images: std::collections::HashMap::new(),
@@ -854,9 +921,13 @@ impl Renderer {
             depth: None,
             layer_depth: None,
             path: RenderingPath::Raster,
+            #[cfg(feature = "full-renderer")]
             raytracer: None,
+            #[cfg(feature = "full-renderer")]
             ray_lite: None,
+            #[cfg(feature = "full-renderer")]
             hardware_rt: None,
+            #[cfg(feature = "full-renderer")]
             pbr: None,
             transitions,
             transition: None,
@@ -864,6 +935,7 @@ impl Renderer {
         }
     }
     /// The PBR renderer once a PBR scene was set (statistics accessors).
+    #[cfg(feature = "full-renderer")]
     pub fn pbr(&self) -> Option<&pbr::PbrRenderer> {
         self.pbr.as_ref()
     }
@@ -923,6 +995,13 @@ impl Renderer {
     }
     /// Select the PBR path with an extracted scene, or the legacy path with `None`.
     pub fn set_pbr_scene(&mut self, scene: Option<crysirror_scene::view::PbrScene>) -> Result<()> {
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            let _ = scene;
+            Ok(())
+        }
+        #[cfg(feature = "full-renderer")]
+        {
         let _span = self
             .profiler
             .span(self.profile_frame, "renderer.scene_pipelines");
@@ -957,13 +1036,22 @@ impl Renderer {
             p.set_scene(scene);
         }
         Ok(())
+        }
     }
     fn pbr_active(&self) -> bool {
-        self.pbr.as_ref().is_some_and(|p| p.active())
+        #[cfg(feature = "full-renderer")]
+        {
+            self.pbr.as_ref().is_some_and(|p| p.active())
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            false
+        }
     }
     pub fn set_profiler(&mut self, profiler: crysirror_tasks::profile::Profiler, frame: u64) {
         self.profiler = profiler;
         self.profile_frame = frame;
+        #[cfg(feature = "full-renderer")]
         if let Some(p) = &mut self.pbr {
             p.set_profiler(self.profiler.clone(), frame);
         }
@@ -981,7 +1069,10 @@ impl Renderer {
                 atlases.extend(puppet.textures.iter().map(|asset| (primitive.owner, asset.as_str())));
             }
         }
+        #[cfg(feature = "full-renderer")]
         let mut puppets = self.puppets.resource_counts();
+        #[cfg(not(feature = "full-renderer"))]
+        let mut puppets = serde_json::json!({});
         puppets["referenced_sources"] = atlases.len().into();
         puppets["output_textures"] = self.textures.keys().filter(|key| key.starts_with("puppet:")).count().into();
         Ok(
@@ -994,30 +1085,44 @@ impl Renderer {
         self.profile_report()
     }
     pub fn hardware_rt_stats(&self) -> Option<serde_json::Value> {
-        if self.pbr_active() {
-            return self.pbr.as_ref()?.hardware_rt_stats();
+        #[cfg(feature = "full-renderer")]
+        {
+            if self.pbr_active() {
+                return self.pbr.as_ref()?.hardware_rt_stats();
+            }
+            let stats = self.hardware_rt.as_ref()?.stats();
+            Some(
+                serde_json::json!({"builds_encoded":stats.builds_encoded,"primary_dispatches":stats.primary_dispatches,"shadow_dispatches":stats.shadow_dispatches,"triangles":stats.triangles,"blas_builds_encoded":stats.blas_builds_encoded,"tlas_builds_encoded":stats.tlas_builds_encoded,"resident_blas":stats.resident_blas,"instances":stats.instances,"cpu_geometry_hits":stats.cpu_geometry_hits,"cpu_geometry_misses":stats.cpu_geometry_misses}),
+            )
         }
-        let stats = self.hardware_rt.as_ref()?.stats();
-        Some(
-            serde_json::json!({"builds_encoded":stats.builds_encoded,"primary_dispatches":stats.primary_dispatches,"shadow_dispatches":stats.shadow_dispatches,"triangles":stats.triangles,"blas_builds_encoded":stats.blas_builds_encoded,"tlas_builds_encoded":stats.tlas_builds_encoded,"resident_blas":stats.resident_blas,"instances":stats.instances,"cpu_geometry_hits":stats.cpu_geometry_hits,"cpu_geometry_misses":stats.cpu_geometry_misses}),
-        )
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            None
+        }
     }
     pub fn set_rendering_path(&mut self, path: RenderingPath) -> Result<()> {
-        self.gpu.capabilities().require(path).map_err(|e| {
-            anyhow::anyhow!(
-                "{e}; {}",
-                self.gpu.hardware_rt_report().reason.unwrap_or_default()
-            )
-        })?;
-        if let Some(p) = &mut self.pbr {
-            p.set_hardware_rt(path == RenderingPath::HardwareRaytrace)?;
-        }
-        if path == RenderingPath::ComputeRaytrace && self.raytracer.is_none() && self.ray_lite.is_none() {
-            if ray_lite::preferred(&self.gpu) {
-                self.ray_lite = Some(ray_lite::RayLite::new(&self.gpu));
-            } else {
-                self.raytracer = Some(raytrace::RayTracer::new(&self.gpu));
+        #[cfg(feature = "full-renderer")]
+        {
+            self.gpu.capabilities().require(path).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}; {}",
+                    self.gpu.hardware_rt_report().reason.unwrap_or_default()
+                )
+            })?;
+            if let Some(p) = &mut self.pbr {
+                p.set_hardware_rt(path == RenderingPath::HardwareRaytrace)?;
             }
+            if path == RenderingPath::ComputeRaytrace && self.raytracer.is_none() && self.ray_lite.is_none() {
+                if ray_lite::preferred(&self.gpu) {
+                    self.ray_lite = Some(ray_lite::RayLite::new(&self.gpu));
+                } else {
+                    self.raytracer = Some(raytrace::RayTracer::new(&self.gpu));
+                }
+            }
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            self.gpu.capabilities().require(path).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         self.path = path;
         Ok(())
@@ -1025,6 +1130,7 @@ impl Renderer {
     /// Trace `ComputeRaytrace` scenes through the lite fragment profile even
     /// where compute is available: previews the console profile on desktop
     /// (it is chosen automatically on GPUs without compute storage).
+    #[cfg(feature = "full-renderer")]
     pub fn use_lite_rays(&mut self) -> Result<()> {
         ensure!(ray_lite::supported(&self.gpu), "GPU cannot run the lite ray profile");
         self.raytracer = None;
@@ -1055,7 +1161,7 @@ impl Renderer {
     }
     /// Install before VM boot: client-scoped GPU program devices (script
     /// GLSL Canvas programs) on this renderer's device.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
     pub fn program_device_provider(&self) -> Arc<dyn crysirror_core::service::ProgramDeviceProvider> {
         program_device::ProgramDevices::new(self.gpu.clone())
     }
@@ -1340,9 +1446,13 @@ impl Renderer {
         Ok(())
     }
     fn puppet_size(p: &Primitive) -> [u32; 2] {
+        #[cfg(feature = "full-renderer")]
+        let max_target = puppet::MAX_TARGET;
+        #[cfg(not(feature = "full-renderer"))]
+        let max_target = 4096u32;
         [
-            p.size[0].clamp(1, puppet::MAX_TARGET),
-            p.size[1].clamp(1, puppet::MAX_TARGET),
+            p.size[0].clamp(1, max_target),
+            p.size[1].clamp(1, max_target),
         ]
     }
     /// An empty sRGB texture the GPU renders into (puppet layers).
@@ -1495,55 +1605,60 @@ impl Renderer {
         // Freeze all old pictures before any new layer is drawn, including
         // mutual/cross-layer references. Duplicate extraction of one immutable
         // declaration does not advance history a second time.
+        #[cfg(feature = "full-renderer")]
         let mut history_render = std::collections::BTreeMap::new();
+        #[cfg(feature = "full-renderer")]
         let mut history_dependencies = BTreeMap::new();
-        for p in &frame {
-            if self.histories.registered(ClientId(p.owner), p.id) {
+        #[cfg(feature = "full-renderer")]
+        {
+            for p in &frame {
+                if self.histories.registered(ClientId(p.owner), p.id) {
+                    if let Some(mesh) = &p.puppet {
+                        let size = Self::puppet_size(p);
+                        let key = format!("puppet:{}:{}:{}x{}", p.owner, p.id, size[0], size[1]);
+                        if !self.textures.contains_key(&key) {
+                            self.render_texture(key.clone(), size)?;
+                        }
+                        let dependencies = mesh
+                            .textures
+                            .iter()
+                            .map(|t| {
+                                if crysirror_core::service::frame_history_layer(t).is_some() {
+                                    Ok(t.clone())
+                                } else {
+                                    Self::image_key(assets, p.owner, t)
+                                }
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let needed = self.histories.begin(
+                            p.owner,
+                            p.id,
+                            size,
+                            mesh,
+                            &self.textures[&key].texture,
+                            &dependencies,
+                        )?;
+                        history_dependencies.insert((p.owner, p.id), dependencies);
+                        history_render.insert((p.owner, p.id), needed);
+                    }
+                }
+            }
+            let mut sources = BTreeSet::new();
+            for p in &frame {
+                if history_render.get(&(p.owner, p.id)) == Some(&false) {
+                    continue;
+                }
                 if let Some(mesh) = &p.puppet {
-                    let size = Self::puppet_size(p);
-                    let key = format!("puppet:{}:{}:{}x{}", p.owner, p.id, size[0], size[1]);
-                    if !self.textures.contains_key(&key) {
-                        self.render_texture(key.clone(), size)?;
-                    }
-                    let dependencies = mesh
-                        .textures
-                        .iter()
-                        .map(|t| {
-                            if crysirror_core::service::frame_history_layer(t).is_some() {
-                                Ok(t.clone())
-                            } else {
-                                Self::image_key(assets, p.owner, t)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let needed = self.histories.begin(
-                        p.owner,
-                        p.id,
-                        size,
-                        mesh,
-                        &self.textures[&key].texture,
-                        &dependencies,
-                    )?;
-                    history_dependencies.insert((p.owner, p.id), dependencies);
-                    history_render.insert((p.owner, p.id), needed);
-                }
-            }
-        }
-        let mut sources = BTreeSet::new();
-        for p in &frame {
-            if history_render.get(&(p.owner, p.id)) == Some(&false) {
-                continue;
-            }
-            if let Some(mesh) = &p.puppet {
-                for texture in &mesh.textures {
-                    if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
-                        sources.insert((p.owner, layer));
+                    for texture in &mesh.textures {
+                        if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
+                            sources.insert((p.owner, layer));
+                        }
                     }
                 }
             }
-        }
-        for (owner, layer) in sources {
-            self.histories.freeze(owner, layer)?;
+            for (owner, layer) in sources {
+                self.histories.freeze(owner, layer)?;
+            }
         }
         let text = |p: &Primitive| -> Option<TextRun> {
             if let Paint::Text {
@@ -1672,6 +1787,7 @@ impl Renderer {
             used.extend(names.iter().cloned());
             puppet_textures.push(names);
         }
+        #[cfg(feature = "full-renderer")]
         self.puppets.retain(
             &keys
                 .iter()
@@ -1727,6 +1843,7 @@ impl Renderer {
                 if !self.textures.contains_key(&key) { pending_targets.insert(key); }
             }
         }
+        #[cfg(feature = "full-renderer")]
         self.programs.frame.clear();
         let mut coverage_active=BTreeMap::new();
         for (((p, key), fkeys), tex_keys) in
@@ -1798,6 +1915,13 @@ impl Renderer {
                     *tint
                 }
                 Paint::Puppet { tint, .. } | Paint::Mesh { tint, .. } => {
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = tint;
+                        anyhow::bail!("puppet/mesh rendering disabled in this build");
+                    }
+                    #[cfg(feature = "full-renderer")]
+                    {
                     let size = Self::puppet_size(p);
                     if !self.textures.contains_key(&key) {
                         self.render_texture(key.clone(), size)?;
@@ -1888,6 +2012,7 @@ impl Renderer {
                         }
                     }
                     *tint
+                    }
                 }
                 Paint::Text { color, .. } => {
                     if !self.textures.contains_key(&key) {
@@ -1947,19 +2072,27 @@ impl Renderer {
             }
             let program = match p.filter.as_ref().and_then(|f| f.program.as_ref()) {
                 Some(program) => {
-                    let mut extra_keys = Vec::new();
-                    let mut ready = true;
-                    for asset in &program.images {
-                        let k = Self::image_key(assets, p.owner, asset)?;
-                        ready &= self.ensure_image(assets, p.owner, asset, &k)?;
-                        extra_keys.push(k);
+                    #[cfg(feature = "full-renderer")]
+                    {
+                        let mut extra_keys = Vec::new();
+                        let mut ready = true;
+                        for asset in &program.images {
+                            let k = Self::image_key(assets, p.owner, asset)?;
+                            ready &= self.ensure_image(assets, p.owner, asset, &k)?;
+                            extra_keys.push(k);
+                        }
+                        if !ready {
+                            if let Some((key,_,_)) = &output { pending_targets.insert(key.clone()); }
+                            continue;
+                        }
+                        let extra: Vec<&wgpu::TextureView> = extra_keys.iter().map(|k| &self.textures[k].view).collect();
+                        Some(self.programs.prepare(&self.gpu.device, &self.draw_pipelines, self.format, &self.sampler, program, p.blend, &self.textures[&key].view, &extra)?)
                     }
-                    if !ready {
-                        if let Some((key,_,_)) = &output { pending_targets.insert(key.clone()); }
-                        continue;
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = program;
+                        anyhow::bail!("layer shader programs disabled in this build");
                     }
-                    let extra: Vec<&wgpu::TextureView> = extra_keys.iter().map(|k| &self.textures[k].view).collect();
-                    Some(self.programs.prepare(&self.gpu.device, &self.draw_pipelines, self.format, &self.sampler, program, p.blend, &self.textures[&key].view, &extra)?)
                 }
                 None => None,
             };
@@ -2180,6 +2313,7 @@ impl Renderer {
             });
         // Each render owns a fresh encoder and submits internally on success.
         // Any tokens left by a prior error belong to an abandoned encoder.
+        #[cfg(feature = "full-renderer")]
         if !self.flushing_target_writes {
             if let Some(p) = &mut self.pbr { p.cancel_unsubmitted_vfx()?; }
         }
@@ -2200,6 +2334,7 @@ impl Renderer {
             !(pbr_active && self.path == RenderingPath::ComputeRaytrace),
             "the PBR scene renders on the raster path only; compute ray tracing of PBR materials is not implemented"
         );
+        #[cfg(feature = "full-renderer")]
         let ray_texture = if !self.flushing_target_writes && self.path == RenderingPath::HardwareRaytrace && !pbr_active {
             let scene = self
                 .scene3d
@@ -2308,6 +2443,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            #[cfg(feature = "full-renderer")]
             if pbr_active {
                 let pbr = self.pbr.as_mut().unwrap();
                 pbr.photo_alpha = true;
@@ -2315,7 +2451,10 @@ impl Renderer {
                 pbr.photo_alpha = false;
                 encoded?;
             }
+            #[cfg(not(feature = "full-renderer"))]
+            let _ = size;
         } else if pbr_active {
+            #[cfg(feature = "full-renderer")]
             self.pbr.as_mut().unwrap().encode(
                 assets,
                 &mut encoder,
@@ -2324,6 +2463,7 @@ impl Renderer {
                 [vp.x, vp.y, vp.width, vp.height],
             )?;
         }
+        #[cfg(feature = "full-renderer")]
         if let Some(texture) = ray_texture {
             let view = texture.create_view(&Default::default());
             let bind = self
@@ -2483,23 +2623,31 @@ impl Renderer {
                 }
                 pass.set_scissor_rect(x, y, right - x, bottom - y);
                 if let Some(index) = draw.program {
-                    let (pipeline, image, params, varyings) = self.programs.pipeline(index).context("layer program draw")?;
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, image, &[]);
-                    pass.set_bind_group(1, &self.programs.empty, &[]);
-                    pass.set_bind_group(2, &self.programs.empty, &[]);
-                    pass.set_bind_group(3, params, &[]);
-                    if let Some(varyings) = varyings {
-                        // The varyings buffer starts at this draw's first vertex.
-                        let stride = std::mem::size_of::<clip_sampling::LayerVertex>() as u64;
-                        pass.set_vertex_buffer(0, buffer.slice(u64::from(draw.range.start) * stride..));
-                        pass.set_vertex_buffer(1, varyings.slice(..));
-                        pass.draw(0..draw.range.len() as u32, 0..1);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
-                    } else {
-                        pass.draw(draw.range.clone(), 0..1);
+                    #[cfg(feature = "full-renderer")]
+                    {
+                        let (pipeline, image, params, varyings) = self.programs.pipeline(index).context("layer program draw")?;
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, image, &[]);
+                        pass.set_bind_group(1, &self.programs.empty, &[]);
+                        pass.set_bind_group(2, &self.programs.empty, &[]);
+                        pass.set_bind_group(3, params, &[]);
+                        if let Some(varyings) = varyings {
+                            // The varyings buffer starts at this draw's first vertex.
+                            let stride = std::mem::size_of::<clip_sampling::LayerVertex>() as u64;
+                            pass.set_vertex_buffer(0, buffer.slice(u64::from(draw.range.start) * stride..));
+                            pass.set_vertex_buffer(1, varyings.slice(..));
+                            pass.draw(0..draw.range.len() as u32, 0..1);
+                            pass.set_vertex_buffer(0, buffer.slice(..));
+                        } else {
+                            pass.draw(draw.range.clone(), 0..1);
+                        }
+                        continue;
                     }
-                    continue;
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = index;
+                        anyhow::bail!("layer shader programs disabled in this build");
+                    }
                 }
                 let filtered = draw.filter.is_some() || draw.rgba_contribution
                     || matches!(draw.blend, Blend::StoredByte { .. });
@@ -2542,11 +2690,13 @@ impl Renderer {
             if let Some((key,_,revision)) = &draw.output { self.target_write_revisions.insert(key.clone(),*revision); }
         }
         self.gpu_timings.submitted(&self.gpu, gpu_sample);
+        #[cfg(feature = "full-renderer")]
         if !self.flushing_target_writes && self.path == RenderingPath::HardwareRaytrace && !pbr_active {
             if let Some(rt) = &mut self.hardware_rt {
                 rt.mark_submitted();
             }
         }
+        #[cfg(feature = "full-renderer")]
         if pbr_active {
             if let Some(p) = &mut self.pbr {
                 p.after_submit()?;
@@ -2608,6 +2758,7 @@ impl Renderer {
         });
         let view = texture.create_view(&Default::default());
         // TAA needs history: a still capture accumulates jittered frames.
+        #[cfg(feature = "full-renderer")]
         let passes = if self.movie_capture && self.movie_warmed {
             1
         } else {
@@ -2616,7 +2767,12 @@ impl Renderer {
                 .filter(|p| p.active())
                 .map_or(1, |p| p.warmup_frames())
         };
-        self.movie_warmed = self.pbr.as_ref().is_some_and(|p| p.active());
+        #[cfg(feature = "full-renderer")]
+        {
+            self.movie_warmed = self.pbr.as_ref().is_some_and(|p| p.active());
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        let passes = 1usize;
         for _ in 0..passes {
             self.render(
                 scene,
@@ -2633,7 +2789,7 @@ impl Renderer {
     }
     /// Render an isolated World view. Its color/depth and animation history are independent
     /// of the main camera. The returned reader holds the GPU target until its worker fence.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
     pub fn world_photo(
         &self,
         scene: crysirror_scene::view::PbrScene,
@@ -2705,6 +2861,7 @@ impl Renderer {
     }
 }
 
+#[cfg(feature = "full-renderer")]
 pub mod effect;
 
 

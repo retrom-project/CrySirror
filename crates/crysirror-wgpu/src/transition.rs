@@ -524,6 +524,7 @@ mod tests {
         gpu.queue.submit([encoder.finish()]);
     }
 
+    #[cfg(feature = "full-renderer")]
     #[test]
     fn ordered_dither_shader_validates_without_a_gpu() {
         let source = crysirror_shaders::wgsl::ORDERED_DITHER;

@@ -2171,6 +2171,13 @@ impl HostServices for SharedHost {
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
     }
     fn upload_hdr(&mut self, client: ClientId, id: u32, width: u32, height: u32, rgb: &[[f32; 3]]) -> crysirror_core::Result<VfsPath> {
+        #[cfg(not(feature = "full-runtime"))]
+        {
+            let _ = (client, id, width, height, rgb);
+            return Err(Error::Unsupported("HDR environment upload disabled in this build"));
+        }
+        #[cfg(feature = "full-runtime")]
+        {
         if !self.clients.contains(&client) {
             return Err(Error::NotFound);
         }
@@ -2186,6 +2193,7 @@ impl HostServices for SharedHost {
         self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), bytes));
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
+        }
     }
     fn release_model(&mut self, client: ClientId, path: &VfsPath) -> crysirror_core::Result<()> {
         if !self.clients.contains(&client) {
@@ -3036,10 +3044,17 @@ impl Runtime {
                 // asset cache budget (Uncharted 2's 352 MB movies).
                 let opening = (|| -> Result<_> {
                     let stream = if mpeg_reader {
-                        let path = VfsPath::new(crysirror_core::path::Mount::Asset, &spec.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
-                        let storage = core(self.host.fs.storage(ClientId(client)))?;
-                        let source = core(storage.open_asset(&path))?;
-                        crysirror_video::open_mpeg_seekable(crysirror_resource::AssetIo::new(source)?)
+                        #[cfg(feature = "video-mpeg")]
+                        {
+                            let path = VfsPath::new(crysirror_core::path::Mount::Asset, &spec.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let storage = core(self.host.fs.storage(ClientId(client)))?;
+                            let source = core(storage.open_asset(&path))?;
+                            crysirror_video::open_mpeg_seekable(crysirror_resource::AssetIo::new(source)?)
+                        }
+                        #[cfg(not(feature = "video-mpeg"))]
+                        {
+                            Err(anyhow::anyhow!("MPEG playback is disabled in this build"))
+                        }
                     } else {
                         let bytes = self.assets.read_uncached_for(ClientId(client), &spec.asset)?;
                         crysirror_video::open(bytes.to_vec())

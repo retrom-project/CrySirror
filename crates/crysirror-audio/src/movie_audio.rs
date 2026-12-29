@@ -35,6 +35,7 @@ pub struct Chunk {
     pub samples: Vec<f32>,
 }
 
+#[cfg(feature = "full-audio")]
 fn open(reader: Arc<dyn AssetReader>, container: Container) -> Result<Box<dyn FormatReader>> {
     let stream = MediaSourceStream::new(Box::new(AssetMedia(crysirror_io::AssetIo::new(reader)?)), Default::default());
     let options = FormatOptions { enable_gapless: false, ..Default::default() };
@@ -42,6 +43,11 @@ fn open(reader: Arc<dyn AssetReader>, container: Container) -> Result<Box<dyn Fo
         Container::Matroska => Box::new(symphonia::default::formats::MkvReader::try_new(stream, &options).context("open Matroska audio demuxer")?),
         Container::Mp4 => Box::new(symphonia::default::formats::IsoMp4Reader::try_new(stream, &options).context("open MP4 audio demuxer")?),
     })
+}
+
+#[cfg(not(feature = "full-audio"))]
+fn open(_reader: Arc<dyn AssetReader>, container: Container) -> Result<Box<dyn FormatReader>> {
+    bail!("movie audio container {container:?} is disabled in this build")
 }
 
 /// Whether the container has an audio track (one with a sample rate).

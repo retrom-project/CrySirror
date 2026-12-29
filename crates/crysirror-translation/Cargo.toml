@@ -8,10 +8,14 @@ license = "MIT AND MPL-2.0"
 publish = false
 description = "Load game translation resources through CrySirror client storage"
 
+[features]
+default = ["full-resource"]
+full-resource = ["crysirror-resource/full-resource"]
+
 [dependencies]
 anyhow.workspace = true
 crysirror-core.workspace = true
-crysirror-resource.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
 sha2 = "0.10.9"
 encoding_rs = "0.8"
 serde.workspace = true

@@ -3,8 +3,14 @@
 use super::*;
 mod qlie31;
 mod qlie_keys;
+#[cfg(feature = "all-formats")]
+pub(super) mod cpz3;
 
-pub(super) fn leafpack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+#[cfg(feature = "all-formats")]
+mod other {
+use super::*;
+
+pub(in crate::legacy::f) fn leafpack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let key = key_bytes(cx, "leaf/leafpack")?;
     let n = u16_at(s, 8)? as usize;
     limits(cx, n)?;
@@ -50,7 +56,7 @@ pub(super) fn leafpack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Ro
         .collect()
 }
 
-pub(super) fn kaguya_plan(cx: &DecodeContext, id: &str) -> Result<Plan> {
+pub(in crate::legacy::f) fn kaguya_plan(cx: &DecodeContext, id: &str) -> Result<Plan> {
     let p = profile(cx, id).or_else(|_| profile(cx, "kaguya/link"))?;
     let alias = p["key_id"]
         .as_str()
@@ -151,7 +157,7 @@ fn kaguya_spans(b: &[u8], anm: bool) -> Result<Vec<(usize, usize)>> {
     Ok(spans)
 }
 
-pub(super) fn npa_sg(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn npa_sg(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let key = key_bytes(cx, "nitroplus/npa-sg")?;
     let size = u32_at(s, 0)? as u64;
     let mut table = index(s, cx, 4, size)?;
@@ -219,7 +225,7 @@ fn key_word(cx: &DecodeContext, p: &serde_json::Value, field: &str) -> Result<u3
             Ok(u32::from_le_bytes(b.try_into().unwrap()))
         })
 }
-pub(super) fn npa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn npa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let p = profile(cx, "nitroplus/npa")?;
     let h = bytes(s, 7, 34, 34)?;
     let k1 = le32(&h, 0)?;
@@ -314,7 +320,7 @@ pub(super) fn npa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-pub(super) fn npk2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn npk2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let key = key_bytes(cx, "nitroplus/npk2")?;
     let iv: [u8; 16] = bytes(s, 8, 16, 16)?.try_into().unwrap();
     let n = u32_at(s, 24)? as usize;
@@ -674,14 +680,13 @@ fn cpz7_index_mask(block: &[u8]) -> Result<Vec<u8>> {
     Ok(mask)
 }
 
-pub(super) mod cpz3;
 
 /// CVNS `CPZ1` (cvns.exe 2004-05-15, 0x41ee80): a 16-byte header (magic, count, index
 /// bytes, reserved), the index and the members, all transformed as
 /// `(byte ^ key[i % 64]) - 108` with the position restarting at every block. Index
 /// records are size, length, offset after the index, 12 reserved bytes and a CP932 name.
 /// The 64-byte key is the program's embedded key after its load-time transform.
-pub(super) fn cpz1(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn cpz1(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     const ID: &str = "purple-software/cpz1";
     let key: Arc<[u8; 64]> = key_bytes(cx, ID)?.with_bytes(|bytes| {
         let key: [u8; 64] = bytes.get(..64).context("CPZ1 key requires 64 bytes")?.try_into()?;
@@ -731,7 +736,7 @@ fn cpz1_crypt(bytes: &mut [u8], key: &[u8; 64]) {
     }
 }
 
-pub(super) fn cpz(s: &dyn AssetReader, cx: &DecodeContext, v: u8) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn cpz(s: &dyn AssetReader, cx: &DecodeContext, v: u8) -> Result<Vec<Row>> {
     let id = match v {
         5 => "purple-software/cpz5",
         6 => "purple-software/cpz6",
@@ -886,6 +891,9 @@ pub(super) fn cpz(s: &dyn AssetReader, cx: &DecodeContext, v: u8) -> Result<Vec<
     }
     Ok(rows)
 }
+}
+#[cfg(feature = "all-formats")]
+pub(super) use other::*;
 
 const PACK_MAGIC_V1: &[u8] = b"FilePackVer1.0\0\0";
 const PACK_MAGIC_V2: &[u8] = b"FilePackVer2.0\0\0";
@@ -1415,7 +1423,7 @@ pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     Ok(rows)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all-formats"))]
 mod cpz7_tests {
     use super::*;
 

@@ -190,6 +190,7 @@ fn invert3(m: [f64; 9]) -> Option<[f64; 9]> {
 }
 /// AGG `image_filter_hermite` LUT for the 2x2 filter: 14-bit weights at
 /// 1/256 subpixel steps, index 0..512 covering positions -1..1.
+#[cfg(feature = "full-image")]
 fn hermite_lut() -> [i32; 512] {
     let mut lut = [0; 512];
     for (i, w) in lut.iter_mut().enumerate() {
@@ -208,6 +209,16 @@ impl PerspectiveCopy {
         );
         Ok(())
     }
+    #[cfg(not(feature = "full-image"))]
+    pub fn apply(
+        &self,
+        _destination: &ImageSurface,
+        _source: &ImageSurface,
+        _check: &dyn Fn() -> Result<()>,
+    ) -> Result<ImageSurface> {
+        anyhow::bail!("perspective copy is disabled in this build")
+    }
+    #[cfg(feature = "full-image")]
     pub fn apply(
         &self,
         destination: &ImageSurface,
@@ -313,7 +324,7 @@ impl PerspectiveCopy {
         Ok(out)
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "full-image"))]
 mod perspective_copy_tests {
     use super::*;
     #[test]

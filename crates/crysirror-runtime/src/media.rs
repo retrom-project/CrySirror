@@ -13,11 +13,17 @@ use crysirror_core::{
     service::{AssetReader, AudioParameters, AudioPcm16Gain, AudioRequest, ClientStorage, PcmAudio, PcmBus},
     state::ClientId,
 };
+#[cfg(feature = "video-theora")]
 use crysirror_video::mgv;
-use crysirror_video::{
-    amv, asf, avi, cmv, flv, imoavi, isobmff, theora, webm,
-    mpeg::{self, VideoFrame},
-};
+#[cfg(feature = "video-extra")]
+use crysirror_video::{amv, avi, cmv, flv, isobmff, webm};
+#[cfg(feature = "video-wmv")]
+use crysirror_video::asf;
+#[cfg(feature = "video-imoavi")]
+use crysirror_video::imoavi;
+#[cfg(feature = "video-theora")]
+use crysirror_video::theora;
+use crysirror_video::mpeg::{self, VideoFrame};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -456,12 +462,20 @@ fn protected(journal: &Mutex<Journal>, work: impl FnOnce() -> Result<()>) {
 }
 /// Probe without consuming the capability-backed reader's cursor.
 fn mp4_input(reader: &mut (impl Read + Seek)) -> Result<bool> {
-    let start = reader.stream_position()?;
-    let mut head = [0u8; 8];
-    let result = reader.read_exact(&mut head);
-    reader.seek(SeekFrom::Start(start))?;
-    result.context("media container header")?;
-    Ok(isobmff::is_mp4(&head))
+    #[cfg(feature = "video-extra")]
+    {
+        let start = reader.stream_position()?;
+        let mut head = [0u8; 8];
+        let result = reader.read_exact(&mut head);
+        reader.seek(SeekFrom::Start(start))?;
+        result.context("media container header")?;
+        Ok(isobmff::is_mp4(&head))
+    }
+    #[cfg(not(feature = "video-extra"))]
+    {
+        let _ = reader;
+        Ok(false)
+    }
 }
 
 struct Workers {
@@ -539,7 +553,10 @@ impl Workers {
                     }
                     let mut video_reader = AssetCursor::new(video_input.reader()?)?;
                     let mp4 = mp4_input(&mut video_reader)?;
+                    #[cfg(feature = "video-extra")]
                     if control.is_some() { ensure!(cmv::is_input(&mut video_reader)?, "indexed playback needs CMV"); }
+                    #[cfg(not(feature = "video-extra"))]
+                    if control.is_some() { anyhow::bail!("indexed playback needs CMV"); }
                     let decode_ms = std::cell::Cell::new(0);
                     let publish_metadata = |info: crysirror_video::VideoMetadata| -> Result<()> {
                         crysirror_image::rgba_len(info.size[0], info.size[1])?;
@@ -578,8 +595,11 @@ impl Workers {
                             })
                             .is_ok())
                     };
-                    if mp4 {
-                        let mut decoder = isobmff::Mp4Stream::new(video_reader)?;
+                    let mut handled = false;
+                    #[cfg(feature = "video-extra")]
+                    if !handled && mp4 {
+                        handled = true;
+                        let mut decoder = isobmff::Mp4Stream::new(AssetCursor::new(video_input.reader()?)?)?;
                         publish_metadata(crysirror_video::VideoMetadata {
                             size: [decoder.info().width, decoder.info().height],
                             duration_ms: None,
@@ -592,13 +612,21 @@ impl Workers {
                                 break;
                             }
                         }
-                    } else if mgv::is_input(&mut video_reader)? {
+                    }
+                    #[cfg(not(feature = "video-extra"))]
+                    let _ = mp4;
+                    #[cfg(feature = "video-theora")]
+                    if !handled && mgv::is_input(&mut video_reader)? {
+                        handled = true;
                         let (offset, length) = mgv::Layout::read(&mut video_reader)?.video;
                         let range = crysirror_resource::subrange(mgv_source.reader()?, offset, length)?;
                         theora::decode_video_with_metadata(AssetCursor::new(range)?,
                             || stop.load(Ordering::Acquire), publish_metadata, publish)?;
-                    } else if cmv::is_input(&mut video_reader)? {
-                        let mut decoder = cmv::Movie::new(video_reader)?;
+                    }
+                    #[cfg(feature = "video-extra")]
+                    if !handled && cmv::is_input(&mut video_reader)? {
+                        handled = true;
+                        let mut decoder = cmv::Movie::new(&mut video_reader)?;
                         publish_metadata(decoder.metadata())?;
                         if let Some(control) = &control {
                             let _ = control.index.set(decoder.frame_index());
@@ -623,8 +651,11 @@ impl Workers {
                                 width: frame.width, height: frame.height, rgba: frame.rgba,
                             })? { break; }
                         }
-                    } else if avi::stream::is_input(&mut video_reader)? {
-                        let mut movie = avi::stream::Movie::open(video_reader)?;
+                    }
+                    #[cfg(feature = "video-extra")]
+                    if !handled && avi::stream::is_input(&mut video_reader)? {
+                        handled = true;
+                        let mut movie = avi::stream::Movie::open(&mut video_reader)?;
                         publish_metadata(movie.metadata())?;
                         // The first picture sets the common video/PCM time origin.
                         if seek_ms != 0 && let Some(first) = movie.next_picture(|| stop.load(Ordering::Acquire))? {
@@ -634,8 +665,11 @@ impl Workers {
                         while let Some(frame) = movie.next_picture(|| stop.load(Ordering::Acquire))? {
                             if !publish(frame)? { break; }
                         }
-                    } else if flv::is_input(&mut video_reader)? {
-                        let mut stream = flv::FlvStream::new(video_reader, || stop.load(Ordering::Acquire))?;
+                    }
+                    #[cfg(feature = "video-extra")]
+                    if !handled && flv::is_input(&mut video_reader)? {
+                        handled = true;
+                        let mut stream = flv::FlvStream::new(&mut video_reader, || stop.load(Ordering::Acquire))?;
                         publish_metadata(stream.metadata())?;
                         while let Some(frame) = stream.next_picture(|| stop.load(Ordering::Acquire))? {
                             if !publish(VideoFrame {
@@ -647,21 +681,36 @@ impl Workers {
                                 break;
                             }
                         }
-                    } else if webm::is_input(&mut video_reader)? {
-                        webm::decode_video_with_metadata(video_reader,
+                    }
+                    #[cfg(feature = "video-extra")]
+                    if !handled && webm::is_input(&mut video_reader)? {
+                        handled = true;
+                        webm::decode_video_with_metadata(&mut video_reader,
                             ||stop.load(Ordering::Acquire), publish_metadata, publish)?;
-                    } else if imoavi::is_input(&mut video_reader)? {
-                        imoavi::decode_video_with_metadata(video_reader,
+                    }
+                    #[cfg(feature = "video-imoavi")]
+                    if !handled && imoavi::is_input(&mut video_reader)? {
+                        handled = true;
+                        imoavi::decode_video_with_metadata(&mut video_reader,
                             ||stop.load(Ordering::Acquire), publish_metadata, publish)?;
-                    } else if asf::is_asf(&mut video_reader)? {
-                        asf::decode_video_with_metadata(video_reader, || stop.load(Ordering::Acquire), publish_metadata, publish)?;
-                    } else if theora::is_input(&mut video_reader)? {
+                    }
+                    #[cfg(feature = "video-wmv")]
+                    if !handled && asf::is_asf(&mut video_reader)? {
+                        handled = true;
+                        asf::decode_video_with_metadata(&mut video_reader, || stop.load(Ordering::Acquire), publish_metadata, publish)?;
+                    }
+                    #[cfg(feature = "video-theora")]
+                    if !handled && theora::is_input(&mut video_reader)? {
+                        handled = true;
                         let mut magic = [0; 4];
                         video_reader.read_exact(&mut magic)?;
                         video_reader.seek(SeekFrom::Start(0))?;
                         errors.lock().unwrap_or_else(|e| e.into_inner()).plain_ogg = magic == *b"OggS";
-                        theora::decode_video_with_metadata(video_reader, || stop.load(Ordering::Acquire), publish_metadata, publish)?;
-                    } else if amv::is_input(&mut video_reader)? {
+                        theora::decode_video_with_metadata(&mut video_reader, || stop.load(Ordering::Acquire), publish_metadata, publish)?;
+                    }
+                    #[cfg(feature = "video-extra")]
+                    if !handled && amv::is_input(&mut video_reader)? {
+                        handled = true;
                         let info = amv::info(&mut video_reader)?;
                         let numerator = u128::from(info.frames) * u128::from(info.scale) * 1000;
                         let denominator = u128::from(info.rate);
@@ -670,8 +719,11 @@ impl Workers {
                             duration_ms: Some(u64::try_from((numerator + denominator / 2) / denominator)?),
                             frame_ms: Some(info.frame_ms),
                         })?;
-                        amv::decode_video(video_reader, || stop.load(Ordering::Acquire), publish)?;
-                    } else {
+                        amv::decode_video(&mut video_reader, || stop.load(Ordering::Acquire), publish)?;
+                    }
+                    #[cfg(feature = "video-mpeg")]
+                    if !handled {
+                        handled = true;
                         if let Some(info) = mpeg::sequence_info(&mut video_reader)? {
                             publish_metadata(crysirror_video::VideoMetadata {
                                 size: [info.width, info.height],
@@ -679,7 +731,10 @@ impl Workers {
                                 frame_ms: Some(info.frame_ms),
                             })?;
                         }
-                        mpeg::decode_video(video_reader, || stop.load(Ordering::Acquire), publish)?;
+                        mpeg::decode_video(&mut video_reader, || stop.load(Ordering::Acquire), publish)?;
+                    }
+                    if !handled {
+                        anyhow::bail!("unsupported video container in this build");
                     }
                     Ok(())
                 });
@@ -710,19 +765,24 @@ impl Workers {
                             return Ok(());
                         }
                         let mut reader = AssetCursor::new(source.reader()?)?;
+                        #[cfg(feature = "video-extra")]
                         ensure!(audio_stream == 0 || avi::stream::is_input(&mut reader)?, "audio stream selection requires AVI");
+                        #[cfg(not(feature = "video-extra"))]
+                        ensure!(audio_stream == 0, "audio stream selection requires AVI");
                         // MP4 and WebM sound tracks go through the shared
                         // container audio decoder (AAC, Vorbis, Opus).
                         let mut container = None;
                         if mp4_input(&mut reader)? {
                             container = Some(crysirror_audio::movie_audio::Container::Mp4);
                         }
+                        #[cfg(feature = "video-imoavi")]
                         if container.is_none() && imoavi::is_input(&mut reader)? {
                             ensure!(!imoavi::info(&mut reader)?.has_audio,
                                 "IMOAVI audio decoding is not implemented; explicitly disable audio for video-only playback");
                             let _ = tx.send(None);
                             return Ok(());
                         }
+                        #[cfg(feature = "video-extra")]
                         if container.is_none() && webm::is_input(&mut reader)? {
                             if !webm::info(&mut reader)?.has_audio {
                                 let _ = tx.send(None);
@@ -730,6 +790,7 @@ impl Workers {
                             }
                             container = Some(crysirror_audio::movie_audio::Container::Matroska);
                         }
+                        #[cfg(feature = "video-extra")]
                         if container.is_none() && amv::is_input(&mut reader)? {
                             // AlphaMovie carries no audio stream.
                             let _ = tx.send(None);
@@ -764,34 +825,60 @@ impl Workers {
                             samples.append(builder.as_mut().unwrap())?;
                             Ok(true)
                         };
+                        let mut handled = false;
                         if let Some(container) = container {
+                            handled = true;
                             crysirror_audio::movie_audio::decode(source.reader()?, container, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms, c.sample_rate, c.channels, DecodedSamples::F32(c.samples)))?;
-                        } else if flv::is_input(&mut reader)? {
+                        }
+                        #[cfg(feature = "video-extra")]
+                        if !handled && flv::is_input(&mut reader)? {
+                            handled = true;
                             crysirror_audio::movie_audio::decode_flv(
-                                reader,
+                                &mut reader,
                                 || stop.load(Ordering::Acquire),
                                 |c| accept(c.pts_ms, c.sample_rate, c.channels, DecodedSamples::F32(c.samples)),
                             )?;
-                        } else if mgv::is_input(&mut reader)? {
+                        }
+                        #[cfg(feature = "video-theora")]
+                        if !handled && mgv::is_input(&mut reader)? {
+                            handled = true;
                             if let Some((offset, length)) = mgv::Layout::read(&mut reader)?.audio {
                                 let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
                                 theora::decode_audio(AssetCursor::new(range)?, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms, c.sample_rate, c.channels, DecodedSamples::F32(c.samples)))?;
                             }
-                        } else if cmv::is_input(&mut reader)? {
+                        }
+                        #[cfg(feature = "video-extra")]
+                        if !handled && cmv::is_input(&mut reader)? {
+                            handled = true;
                             if let Some((offset, length)) = cmv::Index::read(&mut reader)?.audio {
                                 let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
                                 theora::decode_audio(AssetCursor::new(range)?, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms, c.sample_rate, c.channels, DecodedSamples::F32(c.samples)))?;
                             }
-                        } else if avi::stream::is_input(&mut reader)? {
-                            let mut movie = avi::stream::Movie::open(reader)?;
+                        }
+                        #[cfg(feature = "video-extra")]
+                        if !handled && avi::stream::is_input(&mut reader)? {
+                            handled = true;
+                            let mut movie = avi::stream::Movie::open(&mut reader)?;
                             if audio_stream != 0 { movie.select_audio(audio_stream as usize)?; }
                             movie.pcm(|| stop.load(Ordering::Acquire), |pts, rate, ch, pcm| accept(pts, rate, ch, DecodedSamples::I16(pcm)))?;
-                        } else if asf::is_asf(&mut reader)? {
-                            asf::decode_audio(reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::F32(c.samples)))?;
-                        } else if theora::is_input(&mut reader)? {
-                            theora::decode_audio(reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::F32(c.samples)))?;
-                        } else {
-                            mpeg::decode_audio(reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::I16(c.samples)))?;
+                        }
+                        #[cfg(feature = "video-wmv")]
+                        if !handled && asf::is_asf(&mut reader)? {
+                            handled = true;
+                            asf::decode_audio(&mut reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::F32(c.samples)))?;
+                        }
+                        #[cfg(feature = "video-theora")]
+                        if !handled && theora::is_input(&mut reader)? {
+                            handled = true;
+                            theora::decode_audio(&mut reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::F32(c.samples)))?;
+                        }
+                        #[cfg(feature = "video-mpeg")]
+                        if !handled {
+                            handled = true;
+                            mpeg::decode_audio(&mut reader, || stop.load(Ordering::Acquire), |c| accept(c.pts_ms,c.sample_rate,c.channels,DecodedSamples::I16(c.samples)))?;
+                        }
+                        if !handled {
+                            anyhow::bail!("unsupported media audio container in this build");
                         }
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
