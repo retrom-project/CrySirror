@@ -3682,6 +3682,9 @@ impl Runtime {
     pub fn now_ms(&self) -> u64 {
         self.host.clock_ms
     }
+    pub fn session_native_diagnostics(&self) -> Option<Vec<u8>> {
+        self.sessions.first().map(|s| s.vm.diagnostics())
+    }
     pub fn inspect(&self) -> serde_json::Value {
         serde_json::json!({"name":self.project.name,"frame":self.host.scene.frame(),"time_ms":self.host.clock_ms,
             "native_restore":self.native_restores.inspect(),

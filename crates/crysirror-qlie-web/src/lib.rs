@@ -71,6 +71,8 @@ mod web_engine {
         overlay_roots: Vec<String>,
         text_encoding: String,
         last_pointer: [i32; 2],
+        latched_press_pointer: Option<[i32; 2]>,
+        pending_release_pointer: Option<[i32; 2]>,
     }
 
     #[wasm_bindgen]
@@ -222,6 +224,8 @@ mod web_engine {
         #[wasm_bindgen(js_name = releaseAllInputs)]
         pub fn release_all_inputs(&mut self) {
             self.pressed_accum = 0;
+            self.latched_press_pointer = None;
+            self.pending_release_pointer = None;
         }
 
         #[wasm_bindgen(js_name = presentedFrames)]
@@ -231,6 +235,11 @@ mod web_engine {
 
         #[wasm_bindgen(js_name = diagnosticSnapshot)]
         pub fn diagnostic_snapshot(&self) -> String {
+            let native: serde_json::Value = self
+                .runtime
+                .session_native_diagnostics()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or(serde_json::Value::Null);
             serde_json::json!({
                 "core": "qlie",
                 "backend": self.gpu_surface.backend,
@@ -247,6 +256,10 @@ mod web_engine {
                 "textEncoding": self.text_encoding,
                 "hasFocusedTextField": self.has_focused_text_field(),
                 "exiting": self.is_exiting(),
+                "uiRevision": self.runtime.host.engine.ui.revision(),
+                "vmModule": native["module"],
+                "vmLine": native["line"],
+                "vmThread": native["thread"],
             })
             .to_string()
         }
@@ -420,6 +433,8 @@ mod web_engine {
                 overlay_roots,
                 text_encoding,
                 last_pointer: [0, 0],
+                latched_press_pointer: None,
+                pending_release_pointer: None,
             })
         }
 
@@ -455,6 +470,10 @@ mod web_engine {
                     extra,
                 )?,
             ));
+            // Admit the audio MixJob immediately so the cooperative wasm task
+            // queue renders it between rAF ticks instead of deferring admission
+            // to the next frame's poll_audio() (which halves runtime tick rate).
+            let _ = self.poll_audio()?;
             Ok(())
         }
 
@@ -528,6 +547,12 @@ mod web_engine {
                 .saturating_add(u64::from(delta_ms.min(100)))
                 .min(100);
             self.pressed_accum |= pressed;
+            const MOUSE_BUTTONS: u64 = crysirror_core::service::buttons::MOUSE_LEFT
+                | crysirror_core::service::buttons::MOUSE_RIGHT
+                | crysirror_core::service::buttons::MOUSE_MIDDLE;
+            if (pressed & MOUSE_BUTTONS) != 0 && self.latched_press_pointer.is_none() {
+                self.latched_press_pointer = Some([pointer_x, pointer_y]);
+            }
 
             let moved = pointer_moved || [pointer_x, pointer_y] != self.last_pointer;
             self.last_pointer = [pointer_x, pointer_y];
@@ -573,11 +598,21 @@ mod web_engine {
             }
 
             if self.poll_audio()? {
+                let [tick_x, tick_y] = if let Some(pos) = self.latched_press_pointer.take() {
+                    if ((self.pressed_accum & !down) & MOUSE_BUTTONS) != 0 {
+                        self.pending_release_pointer = Some(pos);
+                    }
+                    pos
+                } else if let Some(pos) = self.pending_release_pointer.take() {
+                    pos
+                } else {
+                    [pointer_x, pointer_y]
+                };
                 let input = InputFrame {
                     buttons_down: effective_down,
                     buttons_pressed: self.pressed_accum,
-                    pointer_x,
-                    pointer_y,
+                    pointer_x: tick_x,
+                    pointer_y: tick_y,
                 };
                 let elapsed = std::mem::take(&mut self.elapsed);
                 self.runtime.tick(elapsed, input)?;
