@@ -204,8 +204,8 @@ mod web_engine {
         #[wasm_bindgen(js_name = setVideoMode)]
         pub fn set_video_mode(&mut self, mode: &str) {
             self.video_mode = match mode {
-                "original" => "original".into(),
-                _ => "smooth".into(),
+                "smooth" => "smooth".into(),
+                _ => "original".into(),
             };
         }
 
@@ -386,8 +386,8 @@ mod web_engine {
             })?;
 
             let video_mode = match config.video_mode.as_deref() {
-                Some("original") => "original".into(),
-                _ => "smooth".into(),
+                Some("smooth") => "smooth".into(),
+                _ => "original".into(),
             };
 
             Ok(Self {

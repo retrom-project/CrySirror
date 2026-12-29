@@ -158,9 +158,10 @@ async function readOverlayFont(files, readFile, overlayFontPath) {
   return readExactFileBytes(file, readFile, "QLIE_OVERLAY_FONT_READ_FAILED");
 }
 
-function applyCanvasVideoMode(canvas, mode) {
+export function applyCanvasVideoMode(canvas, _mode) {
   if (!canvas?.style) return;
-  canvas.style.imageRendering = mode === "original" ? "pixelated" : "auto";
+  // Visual novels never use CSS `pixelated` scaling (`original` and `smooth` both use `auto`).
+  canvas.style.imageRendering = "auto";
 }
 
 export async function create(options) {
@@ -184,7 +185,7 @@ export async function create(options) {
   let lastDiagnostics = null;
   let status = { progress: false, revision: "0", changed: false };
   let size = { width: canvas.width || 1280, height: canvas.height || 720 };
-  let videoMode = options.videoMode === "original" ? "original" : "smooth";
+  let videoMode = options.videoMode === "smooth" ? "smooth" : "original";
   let untransferredPorts = [];
   const pending = new Map();
 
@@ -413,7 +414,7 @@ export async function create(options) {
       getDiagnosticSnapshot: () => lastDiagnostics,
       refreshDiagnostics: () => command("diagnostics"),
       setVideoMode: (mode) => {
-        videoMode = mode === "original" ? "original" : "smooth";
+        videoMode = mode === "smooth" ? "smooth" : "original";
         applyCanvasVideoMode(canvas, videoMode);
         notify("video-mode", { mode: videoMode });
       },

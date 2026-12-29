@@ -1,6 +1,6 @@
 # Retrom browser integration (QLIE)
 
-`main` mirrors upstream `xyb0921/CrySirror`. Retrom maintains `retrom/g673bb4977612`,
+`main` mirrors upstream `xmoezzz/CrySirror`. Retrom maintains `retrom/g673bb4977612`,
 based on upstream commit `673bb4977612b3da4fb4f4c6055700b96e8900dc`.
 Use `feat/*`, `fix/*`, `build/*`, or `sync/upstream-*` branches for changes.
 The authoritative baseline, ABI, and immutable release names are in `retrom-fork.json`.

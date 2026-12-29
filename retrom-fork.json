@@ -6,7 +6,7 @@
   "upstreams": [
     {
       "role": "engine",
-      "repository": "https://github.com/xyb0921/CrySirror",
+      "repository": "https://github.com/xmoezzz/CrySirror",
       "refType": "COMMIT",
       "ref": "673bb4977612b3da4fb4f4c6055700b96e8900dc",
       "commit": "673bb4977612b3da4fb4f4c6055700b96e8900dc"

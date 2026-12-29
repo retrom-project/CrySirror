@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   abi,
+  applyCanvasVideoMode,
   isRuntimeMetadataPath,
   normalizeOverlayRoots,
   openDirectSyncGroups,
@@ -88,4 +89,12 @@ test("readDirectChunked splits large reads cleanly", () => {
     [7, 10, 10],
     [7, 20, 5],
   ]);
+});
+
+test("Visual Novel videoMode never sets CSS pixelated rendering", () => {
+  const fakeCanvas = { style: { imageRendering: "pixelated" } };
+  applyCanvasVideoMode(fakeCanvas, "original");
+  assert.equal(fakeCanvas.style.imageRendering, "auto");
+  applyCanvasVideoMode(fakeCanvas, "smooth");
+  assert.equal(fakeCanvas.style.imageRendering, "auto");
 });

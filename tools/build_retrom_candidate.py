@@ -352,7 +352,7 @@ def main():
 
     wasm_opt = find_wasm_opt()
     wasm_out = output / "qlie_bg.wasm"
-    opt_level = os.environ.get("QLIE_WASM_OPT_LEVEL", "-Os")
+    opt_level = os.environ.get("QLIE_WASM_OPT_LEVEL", "-Oz")
     run(
         wasm_opt,
         opt_level,

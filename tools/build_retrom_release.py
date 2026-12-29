@@ -11,7 +11,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-from build_retrom_candidate import ROOT, digest, git, main as build_candidate
+from build_retrom_candidate import ROOT, digest, find_wasm_opt, git, main as build_candidate
 
 ASSETS = (
     "qlie.mjs",
@@ -120,6 +120,9 @@ def main() -> None:
         "sizeBytes": (output / name).stat().st_size,
         "sha256": digest(output / name),
     }
+    wasm_opt_raw = subprocess.check_output([find_wasm_opt(), "--version"]).decode().strip()
+    wasm_opt_match = re.search(r"version\s+([0-9]+(?:\.[A-Za-z0-9]+)?)", wasm_opt_raw)
+    wasm_opt_version = wasm_opt_match.group(1) if wasm_opt_match else wasm_opt_raw
     metadata = {
         "schemaVersion": 1,
         "repository": REPOSITORY,
@@ -133,7 +136,7 @@ def main() -> None:
         "build": {
             "rust": "1.101.0",
             "wasmBindgen": "0.2.129",
-            "wasmOpt": "134",
+            "wasmOpt": wasm_opt_version,
             "node": "24.22.1",
             "esbuild": "0.27.0",
         },

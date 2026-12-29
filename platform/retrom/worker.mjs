@@ -236,7 +236,7 @@ async function start(message) {
     gbkWrappers: message.gbkWrappers,
     relaxedRuby: message.relaxedRuby,
     preferWebgl2: Boolean(message.preferWebgl2),
-    videoMode: message.videoMode ?? "smooth",
+    videoMode: message.videoMode ?? "original",
   });
 
   engine = await QlieWebEngine.create(
@@ -339,7 +339,7 @@ globalThis.onmessage = async (event) => {
         break;
       case "video-mode":
         if (!stopped && engine) {
-          engine.setVideoMode(String(message.mode || "smooth"));
+          engine.setVideoMode(String(message.mode || "original"));
         }
         break;
       case "pause":
