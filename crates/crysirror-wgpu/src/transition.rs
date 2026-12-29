@@ -99,6 +99,7 @@ impl TransitionPipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
+        present_format: wgpu::TextureFormat,
         distinct_srgb_views: bool,
     ) -> Self {
         let raw_format = if distinct_srgb_views {
@@ -133,7 +134,7 @@ impl TransitionPipelines {
                     module: &present_shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
+                    targets: &[Some(present_format.into())],
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
@@ -143,8 +144,10 @@ impl TransitionPipelines {
         };
         let copy_pipeline = present("fs_copy");
         let encode_pipeline = present("fs_encode");
-        let decode_pipeline = present(if format.is_srgb() {
+        let decode_pipeline = present(if present_format.is_srgb() && !raw_format.is_srgb() {
             "fs_decode"
+        } else if !present_format.is_srgb() && raw_format.is_srgb() {
+            "fs_encode"
         } else {
             "fs_copy"
         });
@@ -511,7 +514,11 @@ mod tests {
     fn direct_presentation_does_not_allocate_a_wipe_output() {
         let gpu = pollster::block_on(crate::Gpu::request(&wgpu::Instance::default(), None)).unwrap();
         let pipelines = std::sync::Arc::new(TransitionPipelines::new(
-            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb,
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            true,
         ));
         let size = [8, 8];
         let target = pipelines.frame_tex(&gpu.device, size);

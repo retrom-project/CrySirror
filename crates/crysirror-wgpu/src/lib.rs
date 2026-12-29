@@ -643,7 +643,7 @@ fn premultiplied_blend(blend: Blend) -> bool {
 }
 
 impl DrawPipelines {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, present_format: wgpu::TextureFormat) -> Self {
         let timings = crysirror_tasks::profile::Profiler::default();
         let _setup = timings.span(0, "draw_pipelines.setup");
         let d = &gpu.device;
@@ -861,6 +861,7 @@ impl DrawPipelines {
                 d,
                 &gpu.queue,
                 format,
+                present_format,
                 gpu.supports_distinct_srgb_views(),
             )),
             camera_layout, texture_layout, filter_layout, filter_uses_storage, coverage_layout,
@@ -876,16 +877,38 @@ impl DrawPipelines {
 
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>, format: wgpu::TextureFormat) -> Self {
-        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format));
+        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format, format));
         Self::with_draw_pipelines(gpu, format, draw_pipelines, false)
     }
 
     /// The destination is a display, so an 8-bit UNORM swapchain needs
     /// explicit sRGB encoding in the final pass. Offscreen draws never opt in.
-    pub fn new_for_surface(gpu: Arc<Gpu>, format: wgpu::TextureFormat) -> Self {
-        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format));
-        let encode = matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm);
-        Self::with_draw_pipelines(gpu, format, draw_pipelines, encode)
+    /// Keep internal render targets (composed frame, backdrop, snapshots, captures)
+    /// in sRGB whenever the adapter supports sRGB render attachments (including WebGL2
+    /// `SRGB8_ALPHA8`), so screen captures, blurs, blends, and thumbnails never
+    /// suffer linear-vs-sRGB double-gamma darkening.
+    pub fn new_for_surface(gpu: Arc<Gpu>, surface_format: wgpu::TextureFormat) -> Self {
+        let unorm_surface = matches!(
+            surface_format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        );
+        let srgb_candidate = surface_format.add_srgb_suffix();
+        let internal_format = if unorm_surface
+            && gpu
+                .adapter
+                .get_texture_format_features(srgb_candidate)
+                .allowed_usages
+                .contains(
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+        {
+            srgb_candidate
+        } else {
+            surface_format
+        };
+        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, internal_format, surface_format));
+        let encode = unorm_surface;
+        Self::with_draw_pipelines(gpu, internal_format, draw_pipelines, encode)
     }
 
     fn with_draw_pipelines(gpu: Arc<Gpu>, format: wgpu::TextureFormat, draw_pipelines: Arc<DrawPipelines>, encode: bool) -> Self {

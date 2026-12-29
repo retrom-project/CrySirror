@@ -337,6 +337,10 @@ impl<R: Read + Seek> AudioDecoder<R> {
         }))
     }
 
+    pub fn info(&self) -> (u32, u16) {
+        (self.rate, self.channels)
+    }
+
     pub fn next_chunk(&mut self) -> Result<Option<crate::asf::AudioChunk>> {
         let n = self
             .decoder

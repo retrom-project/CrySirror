@@ -2388,7 +2388,7 @@ impl QlieVm {
                     if super::visual::is_game_thread_image_path(&s(0)) {
                         return self.load_game_thread_image(h, &id, &s(0));
                     }
-                    let path = if kind == "theora" {
+                    let path = if kind == "theora" || super::visual::is_movie_path(&s(0)) {
                         self.resolve_movie(m, &s(0))?
                     } else {
                         self.resolve(m, &s(0))?

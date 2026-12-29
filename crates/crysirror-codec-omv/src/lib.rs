@@ -499,6 +499,11 @@ impl<R: Read + Seek> VorbisStream<R> {
         let mut headers = Vec::with_capacity(3);
         while let Some(packet) = reader.read_packet().context("ogg packet read")? {
             let serial = packet.stream_serial();
+            // Per RFC 3533, all logical stream BOS packets appear before any non-BOS page.
+            // Stop immediately on video-only Ogg files instead of scanning the entire stream to EOF.
+            if audio_serial.is_none() && !packet.first_in_stream() {
+                return Ok(None);
+            }
             if audio_serial.is_none()
                 && packet.first_in_stream()
                 && packet.data.len() >= 7
@@ -795,5 +800,80 @@ mod omv_plane_parity_tests {
             pack_theorafile_frame(&[planes[0].as_ref(), planes[1].as_ref(), planes[2].as_ref()])
                 .unwrap();
         assert_eq!(packed, vec![1, 2, 3, 4, 10, 11, 12, 13, 20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn vorbis_open_stops_after_bos_pages_on_video_only_ogg() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+
+        fn ogg_crc(page: &[u8]) -> u32 {
+            let mut crc = 0u32;
+            for &b in page {
+                crc ^= (b as u32) << 24;
+                for _ in 0..8 {
+                    crc = if (crc & 0x8000_0000) != 0 {
+                        (crc << 1) ^ 0x04c1_1db7
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+
+        fn make_ogg_page(header_type: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() < 255);
+            let mut page = Vec::with_capacity(28 + payload.len());
+            page.extend_from_slice(b"OggS");
+            page.push(0); // version
+            page.push(header_type);
+            page.extend_from_slice(&0u64.to_le_bytes()); // granule
+            page.extend_from_slice(&serial.to_le_bytes());
+            page.extend_from_slice(&seq.to_le_bytes());
+            page.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+            page.push(1); // 1 segment
+            page.push(payload.len() as u8);
+            page.extend_from_slice(payload);
+            let crc = ogg_crc(&page);
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+            page
+        }
+
+        struct CountingCursor {
+            inner: Cursor<Vec<u8>>,
+            max_offset: u64,
+        }
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.max_offset = self.max_offset.max(self.inner.position());
+                Ok(n)
+            }
+        }
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // Video-only Ogg matching real Ogg Skeleton + Theora streams:
+        // BOS fishead + BOS theora + non-BOS fisbone + 1 MiB of trailing data.
+        let mut bytes = Vec::new();
+        bytes.extend(make_ogg_page(0x02, 1, 0, b"fishead\0"));
+        bytes.extend(make_ogg_page(0x02, 2, 0, b"\x80theora"));
+        bytes.extend(make_ogg_page(0x00, 1, 1, b"fisbone\0"));
+        bytes.resize(bytes.len() + 1024 * 1024, 0xaa);
+
+        let mut reader = CountingCursor {
+            inner: Cursor::new(bytes),
+            max_offset: 0,
+        };
+        let opened = super::VorbisStream::open(&mut reader).unwrap();
+        assert!(opened.is_none(), "video-only Ogg must not open Vorbis");
+        assert!(
+            reader.max_offset < 16384,
+            "VorbisStream::open must stop after BOS pages, read {} bytes",
+            reader.max_offset
+        );
     }
 }

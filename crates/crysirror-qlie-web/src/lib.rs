@@ -823,6 +823,54 @@ mod tests {
     }
 
     #[test]
+    fn non_fatal_corrupt_evb_exe_falls_back_to_valid_filepack() {
+        let data0 = make_fp10_pack(&[
+            ("startup.s", b"\\end\n"),
+            ("system/etc/game.txt", b"ScreenWidth=1280\r\nScreenHeight=720\r\n"),
+        ]);
+        // Starts with EVB\0 (>= 64 bytes) so EVB probe succeeds, but invalid main node size fails open().
+        let mut corrupt_evb = vec![0xffu8; 128];
+        corrupt_evb[..4].copy_from_slice(b"EVB\0");
+        let table = HostFileTable::new(vec![
+            host_file("GameData/Data0.pack", data0),
+            host_file("SPIRAL_cn.exe", corrupt_evb),
+        ]);
+        let detected = detect_and_mount(&table, &LaunchConfig::default(), vec![], None)
+            .expect("valid FilePack should still mount when third-party EVB wrapper fails");
+        assert_eq!(detected.canvas, [1280, 720]);
+        assert_eq!(detected.pack_count, 1);
+    }
+
+    #[test]
+    fn loose_movie_under_gamedata_movie_resolves_with_short_alias() {
+        let data0 = make_fp10_pack(&[
+            ("startup.s", b"\\end\n"),
+            ("system/etc/game.txt", b"ScreenWidth=1280\r\nScreenHeight=720\r\n"),
+        ]);
+        let table = HostFileTable::new(vec![
+            host_file("GameData/Data0.pack", data0),
+            host_file("GameData/movie/intro.ogv", b"OggS-fake-movie".to_vec()),
+        ]);
+        let detected = detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+        let assets = detected.project.clients[0].config["assets"]
+            .as_object()
+            .expect("assets map");
+        assert_eq!(
+            assets.get("gamedata/movie/intro.ogv").and_then(|v| v.as_str()),
+            Some("GameData/movie/intro.ogv")
+        );
+        assert_eq!(
+            assets.get("movie/intro.ogv").and_then(|v| v.as_str()),
+            Some("GameData/movie/intro.ogv")
+        );
+        let read = detected
+            .storage
+            .read(&VfsPath::new(Mount::Asset, "GameData/movie/intro.ogv").unwrap())
+            .unwrap();
+        assert_eq!(read, b"OggS-fake-movie");
+    }
+
+    #[test]
     fn mount_save_is_case_insensitive_and_emits_lowercase_callbacks() {
         let data0 = make_fp10_pack(&[
             ("startup.s", b"\\end\n"),

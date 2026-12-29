@@ -211,16 +211,21 @@ impl MediaInput {
     }
 }
 struct AssetCursor {
-    inner: crysirror_resource::AssetIo,
+    inner: io::BufReader<crysirror_resource::AssetIo>,
+    len: u64,
 }
 impl AssetCursor {
     fn new(source: Arc<dyn AssetReader>) -> Result<Self> {
         let inner = crysirror_resource::AssetIo::new(source)?;
+        let len = inner.len();
         ensure!(
-            inner.len() > 0 && inner.len() <= MAX_ENCODED_BYTES,
+            len > 0 && len <= MAX_ENCODED_BYTES,
             "media encoded stream budget (1 GiB)"
         );
-        Ok(Self { inner })
+        Ok(Self {
+            inner: io::BufReader::with_capacity(256 * 1024, inner),
+            len,
+        })
     }
 }
 impl Read for AssetCursor {
@@ -230,18 +235,27 @@ impl Read for AssetCursor {
 }
 impl Seek for AssetCursor {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let cur = self.inner.stream_position()?;
         let target = match position {
             SeekFrom::Start(v) => i128::from(v),
-            SeekFrom::Current(v) => i128::from(self.inner.stream_position()?) + i128::from(v),
-            SeekFrom::End(v) => i128::from(self.inner.len()) + i128::from(v),
+            SeekFrom::Current(v) => i128::from(cur) + i128::from(v),
+            SeekFrom::End(v) => i128::from(self.len) + i128::from(v),
         };
-        if !(0..=i128::from(self.inner.len())).contains(&target) {
+        if !(0..=i128::from(self.len)).contains(&target) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "media seek outside capability stream",
             ));
         }
-        self.inner.seek(SeekFrom::Start(target as u64))
+        let target_u64 = target as u64;
+        if target_u64 == cur {
+            return Ok(cur);
+        }
+        if let Ok(delta) = i64::try_from(target - i128::from(cur)) {
+            self.inner.seek(SeekFrom::Current(delta))
+        } else {
+            self.inner.seek(SeekFrom::Start(target_u64))
+        }
     }
 }
 
@@ -505,6 +519,35 @@ impl Drop for Workers {
 #[cfg(not(target_arch = "wasm32"))]
 impl Workers {
     fn begin_tick(&mut self) {}
+    fn has_streaming_audio(&self) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start_streaming_audio(
+        &mut self,
+        _client: ClientId,
+        _channel: u32,
+        _gain: f32,
+        _pcm16_gain: Option<AudioPcm16Gain>,
+        _voice_rate: f32,
+        _elapsed_ms: u64,
+        _first_video_pts_ms: Option<i64>,
+        _out: &mut Vec<MediaAudioUpdate>,
+    ) -> bool {
+        false
+    }
+    fn pump_streaming_audio(
+        &mut self,
+        _client: ClientId,
+        _channel: u32,
+        _elapsed_ms: u64,
+        _first_video_pts_ms: Option<i64>,
+        _out: &mut Vec<MediaAudioUpdate>,
+        _audio_sent: &mut bool,
+    ) {}
+    fn streaming_audio_end_ms(&self, _first_video_pts_ms: i64) -> u64 {
+        0
+    }
     fn try_recv_audio(&mut self) -> Option<std::result::Result<Option<AudioTrack>, TryRecvError>> {
         let result = self.audio.as_ref()?.try_recv();
         if !matches!(result, Err(TryRecvError::Empty)) {
@@ -943,17 +986,331 @@ enum WasmVideoDecoder {
     Empty,
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "video-theora"))]
+struct StreamingVorbis {
+    decoder: theora::AudioDecoder<AssetCursor>,
+    sample_rate: u32,
+    channels: usize,
+    first_pts_ms: Option<i64>,
+    ring_shadow: Vec<[f32; 2]>,
+    _reservation: Reservation,
+    stash: Vec<[f32; 2]>,
+    written_frames: u64,
+    lead_in_target: u64,
+    eof: bool,
+    tail_zeroed: bool,
+    stopped_at_eof: bool,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "video-theora"))]
+impl StreamingVorbis {
+    fn new(
+        decoder: theora::AudioDecoder<AssetCursor>,
+        seek_ms: u64,
+        audio_budget: &Arc<ByteBudget>,
+    ) -> Result<Self> {
+        let (sample_rate, channels) = decoder.info();
+        ensure!(
+            (8000..=192_000).contains(&sample_rate) && (1..=8).contains(&channels),
+            "streaming Vorbis PCM format"
+        );
+        // 6-second stereo ring (~2.1 MiB at 44.1 kHz): 0.5s lead-in, 2.5s
+        // lookahead target, >3s margin behind the play cursor.
+        let ring_len = (sample_rate as usize)
+            .saturating_mul(6)
+            .min(crysirror_core::service::MAX_PCM_FRAMES);
+        let reservation = audio_budget.reserve(ring_len.saturating_mul(8))?;
+        let seek_frames = seek_ms.saturating_mul(u64::from(sample_rate)) / 1000;
+        let lead_in = u64::from(sample_rate) / 2;
+        Ok(Self {
+            decoder,
+            sample_rate,
+            channels: channels as usize,
+            first_pts_ms: None,
+            ring_shadow: vec![[0.0; 2]; ring_len],
+            _reservation: reservation,
+            stash: Vec::new(),
+            written_frames: 0,
+            lead_in_target: seek_frames.saturating_add(lead_in),
+            eof: false,
+            tail_zeroed: false,
+            stopped_at_eof: false,
+        })
+    }
+
+    fn decode_into_stash(&mut self) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let Some(chunk) = self.decoder.next_chunk()? else {
+            self.eof = true;
+            return Ok(false);
+        };
+        ensure!(
+            chunk.sample_rate == self.sample_rate && chunk.channels as usize == self.channels,
+            "media audio format changed within a track"
+        );
+        ensure!(
+            chunk.samples.len() % self.channels == 0,
+            "media partial audio frame"
+        );
+        if self.first_pts_ms.is_none() {
+            self.first_pts_ms = Some(chunk.pts_ms);
+        }
+        let ch = self.channels;
+        self.stash.reserve(chunk.samples.len() / ch);
+        for frame in chunk.samples.chunks_exact(ch) {
+            let l = frame[0];
+            let r = frame[usize::from(ch > 1)];
+            self.stash.push([
+                if l.is_finite() { l.clamp(-16.0, 16.0) } else { 0.0 },
+                if r.is_finite() { r.clamp(-16.0, 16.0) } else { 0.0 },
+            ]);
+        }
+        Ok(true)
+    }
+
+    fn write_frames(&mut self, count: usize, mut collect: Option<&mut Vec<[f32; 2]>>) {
+        let take = count.min(self.stash.len());
+        if take == 0 {
+            return;
+        }
+        let ring_len = self.ring_shadow.len();
+        for frame in self.stash.drain(..take) {
+            self.ring_shadow[(self.written_frames as usize) % ring_len] = frame;
+            self.written_frames = self.written_frames.saturating_add(1);
+            if let Some(batch) = collect.as_deref_mut() {
+                batch.push(frame);
+            }
+        }
+    }
+
+    /// Decode only the initial lead-in (~0.5s past seek_ms) in small slices
+    /// so `Loading -> Playing` completes in milliseconds instead of decoding
+    /// an entire movie soundtrack upfront.
+    fn prepare_lead_in(&mut self) -> Result<bool> {
+        let start = web_time::Instant::now();
+        while !self.eof
+            && self.written_frames < self.lead_in_target
+            && start.elapsed() < std::time::Duration::from_millis(12)
+        {
+            if self.stash.is_empty() && !self.decode_into_stash()? {
+                break;
+            }
+            let remaining = (self.lead_in_target - self.written_frames) as usize;
+            self.write_frames(remaining, None);
+        }
+        Ok(self.eof || self.written_frames >= self.lead_in_target)
+    }
+
+    fn skip_frames(&self, elapsed_ms: u64, first_video_pts_ms: Option<i64>) -> Option<u64> {
+        let first_pts = self.first_pts_ms?;
+        let relative = first_pts.saturating_sub(first_video_pts_ms.unwrap_or(first_pts));
+        if relative > 0 && elapsed_ms < relative as u64 {
+            return None;
+        }
+        let skip_ms = if relative >= 0 {
+            elapsed_ms.saturating_sub(relative as u64)
+        } else {
+            elapsed_ms.saturating_add(relative.unsigned_abs())
+        };
+        Some(skip_ms.saturating_mul(u64::from(self.sample_rate)) / 1000)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_ring(
+        &mut self,
+        client: ClientId,
+        channel: u32,
+        gain: f32,
+        pcm16_gain: Option<AudioPcm16Gain>,
+        voice_rate: f32,
+        elapsed_ms: u64,
+        first_video_pts_ms: Option<i64>,
+        out: &mut Vec<MediaAudioUpdate>,
+        journal: &Mutex<Journal>,
+    ) -> bool {
+        if self.stopped_at_eof {
+            return false;
+        }
+        let Some(play_frame) = self.skip_frames(elapsed_ms, first_video_pts_ms) else {
+            return false;
+        };
+        if self.eof && play_frame >= self.written_frames {
+            self.stopped_at_eof = true;
+            return false;
+        }
+        let ring_len = self.ring_shadow.len() as u64;
+        // If playback resumed past what was buffered, decode ahead first.
+        if !self.eof && play_frame.saturating_add(u64::from(self.sample_rate) / 4) > self.written_frames {
+            let target = play_frame.saturating_add(u64::from(self.sample_rate));
+            let start = web_time::Instant::now();
+            while !self.eof
+                && self.written_frames < target
+                && start.elapsed() < std::time::Duration::from_millis(8)
+            {
+                match self.decode_into_stash() {
+                    Ok(true) => {
+                        let avail = self.stash.len();
+                        self.write_frames(avail, None);
+                    }
+                    Ok(false) => break,
+                    Err(err) => {
+                        record(journal, format!("{err:#}"));
+                        self.eof = true;
+                        break;
+                    }
+                }
+            }
+            if play_frame >= self.written_frames && !self.eof {
+                return false;
+            }
+        }
+        if self.eof && play_frame >= self.written_frames {
+            self.stopped_at_eof = true;
+            return false;
+        }
+        // Zero any ring slots outside `[play_frame, written_frames)` so no
+        // stale pre-seek or wrapped audio can ever play past `written_frames`.
+        let valid = self.written_frames.saturating_sub(play_frame).min(ring_len);
+        let clear_count = (ring_len - valid) as usize;
+        let ring_len_usize = self.ring_shadow.len();
+        for i in 0..clear_count {
+            let idx = (self.written_frames.wrapping_add(i as u64) as usize) % ring_len_usize;
+            self.ring_shadow[idx] = [0.0; 2];
+        }
+        let start_frame = (play_frame % ring_len) as u32;
+        out.push(MediaAudioUpdate {
+            client,
+            request: AudioRequest::PlayPcmRing {
+                channel,
+                rate: self.sample_rate,
+                frames: self.ring_shadow.clone(),
+                start_frame,
+                parameters: AudioParameters {
+                    gain,
+                    pcm16_gain,
+                    rate: voice_rate,
+                    looping: true,
+                    bus: PcmBus::Music,
+                    ..Default::default()
+                },
+            },
+        });
+        true
+    }
+
+    fn pump(
+        &mut self,
+        client: ClientId,
+        channel: u32,
+        elapsed_ms: u64,
+        first_video_pts_ms: Option<i64>,
+        out: &mut Vec<MediaAudioUpdate>,
+        audio_sent: &mut bool,
+        journal: &Mutex<Journal>,
+    ) {
+        let Some(play_frame) = self.skip_frames(elapsed_ms, first_video_pts_ms) else {
+            return;
+        };
+        let ring_len = self.ring_shadow.len() as u64;
+        // Keep a 1-second safety margin behind the play cursor so writes never
+        // race with samples the mixer is about to read.
+        let max_writable_end = play_frame.saturating_add(ring_len.saturating_sub(u64::from(self.sample_rate)));
+        let target_end = play_frame
+            .saturating_add(u64::from(self.sample_rate).saturating_mul(25) / 10)
+            .min(max_writable_end);
+        if !self.eof && self.written_frames < target_end {
+            let write_offset = (self.written_frames % ring_len) as u32;
+            let mut batch = Vec::new();
+            let start = web_time::Instant::now();
+            while !self.eof
+                && self.written_frames < target_end
+                && start.elapsed() < std::time::Duration::from_millis(4)
+            {
+                if self.stash.is_empty() {
+                    match self.decode_into_stash() {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => {
+                            record(journal, format!("{err:#}"));
+                            self.eof = true;
+                            break;
+                        }
+                    }
+                }
+                let room = (max_writable_end.saturating_sub(self.written_frames)) as usize;
+                if room == 0 {
+                    break;
+                }
+                self.write_frames(room, Some(&mut batch));
+            }
+            if !batch.is_empty() {
+                out.push(MediaAudioUpdate {
+                    client,
+                    request: AudioRequest::PcmRingWrite {
+                        channel,
+                        offset: write_offset,
+                        frames: batch,
+                    },
+                });
+            }
+        }
+        if self.eof {
+            if !self.tail_zeroed {
+                let tail_room = (max_writable_end.saturating_sub(self.written_frames) as usize)
+                    .min(self.sample_rate as usize);
+                if tail_room > 0 {
+                    let offset = (self.written_frames % ring_len) as u32;
+                    let ring_len_usize = self.ring_shadow.len();
+                    for i in 0..tail_room {
+                        self.ring_shadow[(offset as usize + i) % ring_len_usize] = [0.0; 2];
+                    }
+                    out.push(MediaAudioUpdate {
+                        client,
+                        request: AudioRequest::PcmRingWrite {
+                            channel,
+                            offset,
+                            frames: vec![[0.0; 2]; tail_room],
+                        },
+                    });
+                    self.tail_zeroed = true;
+                }
+            }
+            if play_frame >= self.written_frames {
+                out.push(MediaAudioUpdate {
+                    client,
+                    request: AudioRequest::Stop {
+                        channel,
+                        fade_ms: 0.,
+                    },
+                });
+                *audio_sent = false;
+                self.stopped_at_eof = true;
+            }
+        }
+    }
+
+    fn end_ms(&self, first_video_pts_ms: i64) -> u64 {
+        if !self.eof {
+            return u64::MAX;
+        }
+        let duration = self
+            .written_frames
+            .saturating_mul(1000)
+            .div_ceil(u64::from(self.sample_rate));
+        let delay = self
+            .first_pts_ms
+            .unwrap_or(first_video_pts_ms)
+            .saturating_sub(first_video_pts_ms);
+        duration.saturating_add_signed(delay)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 enum WasmAudioDecoder {
     #[cfg(feature = "video-theora")]
-    Vorbis {
-        decoder: theora::AudioDecoder<AssetCursor>,
-        builder: Option<crysirror_audio::pcm::PcmBuilder>,
-        input_samples: usize,
-        reservation: Reservation,
-        format: Option<(u32, u16)>,
-        first_pts_ms: i64,
-    },
+    Vorbis(StreamingVorbis),
     Ready(Option<AudioTrack>),
 }
 
@@ -962,9 +1319,12 @@ struct Workers {
     indexed: Option<cadence::Delivery>,
     video_decoder: Option<WasmVideoDecoder>,
     audio_decoder: Option<WasmAudioDecoder>,
+    #[cfg(feature = "video-theora")]
+    streaming_audio: Option<StreamingVorbis>,
     packed_alpha: bool,
     side_alpha: bool,
-    remaining_decodes: usize,
+    decoded_this_tick: usize,
+    decode_budget_spent: std::time::Duration,
     video_budget: Arc<ByteBudget>,
     _worker_leases: Vec<Reservation>,
     journal: Arc<Mutex<Journal>>,
@@ -979,7 +1339,7 @@ impl Workers {
         source: Arc<MediaInput>,
         audio: bool,
         audio_stream: u32,
-        _seek_ms: u64,
+        seek_ms: u64,
         packed_alpha: bool,
         side_alpha: bool,
         video_budget: Arc<ByteBudget>,
@@ -1084,14 +1444,11 @@ impl Workers {
                     if let Some((offset, length)) = mgv::Layout::read(&mut reader)?.audio {
                         let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
                         if let Some(decoder) = theora::AudioDecoder::open(AssetCursor::new(range)?)? {
-                            return Ok(WasmAudioDecoder::Vorbis {
+                            return Ok(WasmAudioDecoder::Vorbis(StreamingVorbis::new(
                                 decoder,
-                                builder: None,
-                                input_samples: 0,
-                                reservation: audio_budget.reserve(0)?,
-                                format: None,
-                                first_pts_ms: 0,
-                            });
+                                seek_ms,
+                                &audio_budget,
+                            )?));
                         }
                     }
                     return Ok(WasmAudioDecoder::Ready(None));
@@ -1099,14 +1456,11 @@ impl Workers {
                 #[cfg(feature = "video-theora")]
                 if theora::is_input(&mut reader)? {
                     if let Some(decoder) = theora::AudioDecoder::open(reader)? {
-                        return Ok(WasmAudioDecoder::Vorbis {
+                        return Ok(WasmAudioDecoder::Vorbis(StreamingVorbis::new(
                             decoder,
-                            builder: None,
-                            input_samples: 0,
-                            reservation: audio_budget.reserve(0)?,
-                            format: None,
-                            first_pts_ms: 0,
-                        });
+                            seek_ms,
+                            &audio_budget,
+                        )?));
                     }
                     return Ok(WasmAudioDecoder::Ready(None));
                 }
@@ -1124,9 +1478,12 @@ impl Workers {
             indexed: None,
             video_decoder,
             audio_decoder,
+            #[cfg(feature = "video-theora")]
+            streaming_audio: None,
             packed_alpha,
             side_alpha,
-            remaining_decodes: 2,
+            decoded_this_tick: 0,
+            decode_budget_spent: std::time::Duration::ZERO,
             video_budget,
             _worker_leases: worker_leases,
             journal,
@@ -1137,7 +1494,85 @@ impl Workers {
     }
 
     fn begin_tick(&mut self) {
-        self.remaining_decodes = 2;
+        self.decoded_this_tick = 0;
+        self.decode_budget_spent = std::time::Duration::ZERO;
+    }
+
+    fn has_streaming_audio(&self) -> bool {
+        #[cfg(feature = "video-theora")]
+        {
+            self.streaming_audio.is_some()
+        }
+        #[cfg(not(feature = "video-theora"))]
+        {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_streaming_audio(
+        &mut self,
+        client: ClientId,
+        channel: u32,
+        gain: f32,
+        pcm16_gain: Option<AudioPcm16Gain>,
+        voice_rate: f32,
+        elapsed_ms: u64,
+        first_video_pts_ms: Option<i64>,
+        out: &mut Vec<MediaAudioUpdate>,
+    ) -> bool {
+        #[cfg(feature = "video-theora")]
+        if let Some(stream) = &mut self.streaming_audio {
+            return stream.start_ring(
+                client,
+                channel,
+                gain,
+                pcm16_gain,
+                voice_rate,
+                elapsed_ms,
+                first_video_pts_ms,
+                out,
+                &self.journal,
+            );
+        }
+        #[cfg(not(feature = "video-theora"))]
+        let _ = (client, channel, gain, pcm16_gain, voice_rate, elapsed_ms, first_video_pts_ms, out);
+        false
+    }
+
+    fn pump_streaming_audio(
+        &mut self,
+        client: ClientId,
+        channel: u32,
+        elapsed_ms: u64,
+        first_video_pts_ms: Option<i64>,
+        out: &mut Vec<MediaAudioUpdate>,
+        audio_sent: &mut bool,
+    ) {
+        #[cfg(feature = "video-theora")]
+        if let Some(stream) = &mut self.streaming_audio {
+            stream.pump(
+                client,
+                channel,
+                elapsed_ms,
+                first_video_pts_ms,
+                out,
+                audio_sent,
+                &self.journal,
+            );
+        }
+        #[cfg(not(feature = "video-theora"))]
+        let _ = (client, channel, elapsed_ms, first_video_pts_ms, out, audio_sent);
+    }
+
+    fn streaming_audio_end_ms(&self, first_video_pts_ms: i64) -> u64 {
+        #[cfg(feature = "video-theora")]
+        if let Some(stream) = &self.streaming_audio {
+            return stream.end_ms(first_video_pts_ms);
+        }
+        #[cfg(not(feature = "video-theora"))]
+        let _ = first_video_pts_ms;
+        0
     }
 
     fn try_recv_audio(&mut self) -> Option<std::result::Result<Option<AudioTrack>, TryRecvError>> {
@@ -1151,86 +1586,23 @@ impl Workers {
                 }
             }
             #[cfg(feature = "video-theora")]
-            WasmAudioDecoder::Vorbis {
-                decoder,
-                builder,
-                input_samples,
-                reservation,
-                format,
-                first_pts_ms,
-            } => {
-                let start = web_time::Instant::now();
-                let mut reached_eof = false;
-                let step = (|| -> Result<()> {
-                    while start.elapsed() < std::time::Duration::from_millis(12) {
-                        let Some(chunk) = decoder.next_chunk()? else {
-                            reached_eof = true;
-                            break;
-                        };
-                        let channels = chunk.channels;
-                        let rate = chunk.sample_rate;
-                        if let Some(current) = *format {
-                            ensure!(
-                                current == (rate, channels),
-                                "media audio format changed within a track"
-                            );
-                        } else {
-                            *format = Some((rate, channels));
-                            *first_pts_ms = chunk.pts_ms;
-                            *builder = Some(crysirror_audio::pcm::PcmBuilder::new(
-                                rate,
-                                channels,
-                                crysirror_core::service::MAX_PCM_FRAMES,
-                            )?);
-                        }
-                        *input_samples = input_samples
-                            .checked_add(chunk.samples.len())
-                            .context("media audio sample counter")?;
-                        ensure!(
-                            *input_samples <= MAX_AUDIO_SAMPLES,
-                            "media full-track audio sample budget exceeded"
-                        );
-                        ensure!(
-                            chunk.samples.len() % channels as usize == 0,
-                            "media partial audio frame"
-                        );
-                        reservation.grow(chunk.samples.len() / channels as usize * 8)?;
-                        DecodedSamples::F32(chunk.samples).append(builder.as_mut().unwrap())?;
+            WasmAudioDecoder::Vorbis(stream) => match stream.prepare_lead_in() {
+                Ok(false) => Some(Err(TryRecvError::Empty)),
+                Ok(true) => {
+                    let Some(WasmAudioDecoder::Vorbis(stream)) = self.audio_decoder.take() else {
+                        return Some(Ok(None));
+                    };
+                    if stream.written_frames > 0 {
+                        self.streaming_audio = Some(stream);
                     }
-                    Ok(())
-                })();
-                if let Err(err) = step {
-                    record(&self.journal, format!("{err:#}"));
-                    self.audio_decoder = None;
-                    return Some(Err(TryRecvError::Disconnected));
-                }
-                if !reached_eof {
-                    return Some(Err(TryRecvError::Empty));
-                }
-                let Some(WasmAudioDecoder::Vorbis {
-                    builder,
-                    reservation,
-                    first_pts_ms,
-                    ..
-                }) = self.audio_decoder.take()
-                else {
-                    return Some(Ok(None));
-                };
-                if let Some(builder) = builder {
-                    match builder.finish() {
-                        Ok(mut pcm) => {
-                            pcm.retain_storage(Arc::new(reservation));
-                            Some(Ok(Some(AudioTrack { pcm, first_pts_ms })))
-                        }
-                        Err(err) => {
-                            record(&self.journal, format!("{err:#}"));
-                            Some(Err(TryRecvError::Disconnected))
-                        }
-                    }
-                } else {
                     Some(Ok(None))
                 }
-            }
+                Err(err) => {
+                    record(&self.journal, format!("{err:#}"));
+                    self.audio_decoder = None;
+                    Some(Err(TryRecvError::Disconnected))
+                }
+            },
         }
     }
 
@@ -1238,10 +1610,14 @@ impl Workers {
         if self.video_decoder.is_none() {
             return Err(TryRecvError::Disconnected);
         }
-        if self.remaining_decodes == 0 {
+        if self.decoded_this_tick >= 2
+            || (self.decoded_this_tick >= 1
+                && self.decode_budget_spent >= std::time::Duration::from_millis(10))
+        {
             return Err(TryRecvError::Empty);
         }
-        self.remaining_decodes -= 1;
+        self.decoded_this_tick += 1;
+        let decode_start = web_time::Instant::now();
         let next: Result<Option<VideoFrame>> = match self.video_decoder.as_mut().expect("checked") {
             #[cfg(feature = "video-theora")]
             WasmVideoDecoder::Theora(dec) => dec.next_frame(),
@@ -1253,6 +1629,7 @@ impl Workers {
             }
             WasmVideoDecoder::Empty => Ok(None),
         };
+        self.decode_budget_spent += decode_start.elapsed();
         let mut frame = match next {
             Ok(Some(frame)) => frame,
             Ok(None) => {
@@ -1772,7 +2149,10 @@ impl MediaManager {
     /// samples without touching position or manufacturing a decoder frame.
     pub fn set_clock(&mut self, client: ClientId, id: u32, now_ms: u64) -> Result<()> {
         let slot = self.slots.get_mut(&(client, id)).context("media handle not found in client scope")?;
-        ensure!(slot.track.is_none(), "external media clock with decoded audio requires audio-master clock mapping");
+        ensure!(
+            slot.track.is_none() && !slot.workers.as_ref().is_some_and(Workers::has_streaming_audio),
+            "external media clock with decoded audio requires audio-master clock mapping"
+        );
         match slot.options.clock {
             MediaClock::Engine => {
                 ensure!(slot.start_ms.is_none(), "select external media clock before first playback");
@@ -1804,7 +2184,8 @@ impl MediaManager {
     }
     pub(crate) fn track_channel(&self, client: ClientId, id: u32) -> Option<u32> {
         let slot = self.slots.get(&(client, id))?;
-        slot.track.as_ref().map(|_| slot.options.audio_channel)
+        (slot.track.is_some() || slot.workers.as_ref().is_some_and(Workers::has_streaming_audio))
+            .then_some(slot.options.audio_channel)
     }
 
     pub fn frame(&self, client: ClientId, id: u32) -> Option<crysirror_core::service::MediaFrame> {
@@ -1885,7 +2266,9 @@ impl MediaManager {
                     }
                 }
             }
-            if matches!(slot.options.clock, MediaClock::External { .. }) && slot.track.is_some() {
+            if matches!(slot.options.clock, MediaClock::External { .. })
+                && (slot.track.is_some() || workers.has_streaming_audio())
+            {
                 return Err(slot.fail("external media clock with decoded audio requires audio-master clock mapping".into()));
             }
             if slot.start_ms.is_none() && slot.audio_ready && slot.pending.is_some() {
@@ -1962,7 +2345,31 @@ impl MediaManager {
                         slot.audio_sent = true;
                         slot.status.audio_started = true;
                     }
+                } else if workers.has_streaming_audio()
+                    && workers.start_streaming_audio(
+                        *client,
+                        slot.options.audio_channel,
+                        slot.options.gain,
+                        slot.pcm16_gain,
+                        slot.rate as f32,
+                        elapsed,
+                        slot.first_pts_ms,
+                        &mut updates.audio,
+                    )
+                {
+                    slot.audio_sent = true;
+                    slot.status.audio_started = true;
                 }
+            }
+            if slot.audio_sent && slot.paused_at.is_none() && workers.has_streaming_audio() {
+                workers.pump_streaming_audio(
+                    *client,
+                    slot.options.audio_channel,
+                    elapsed,
+                    slot.first_pts_ms,
+                    &mut updates.audio,
+                    &mut slot.audio_sent,
+                );
             }
             let mut indexed_end = false;
             let mut due_ms = elapsed;
@@ -2074,12 +2481,15 @@ impl MediaManager {
                     // terminal granule includes held pictures. Vorbis may
                     // continue after the last picture on the same timeline.
                     let video_end = slot.status.duration_ms.unwrap_or(end).max(pts);
-                    let audio_end = slot.track.as_ref().map_or(0, |track| {
-                        let duration = (track.pcm.frame_count() as u64 * 1000)
-                            .div_ceil(u64::from(track.pcm.sample_rate()));
-                        let delay = track.first_pts_ms.saturating_sub(slot.first_pts_ms.unwrap_or_default());
-                        duration.saturating_add_signed(delay)
-                    });
+                    let audio_end = slot.track.as_ref().map_or_else(
+                        || workers.streaming_audio_end_ms(slot.first_pts_ms.unwrap_or_default()),
+                        |track| {
+                            let duration = (track.pcm.frame_count() as u64 * 1000)
+                                .div_ceil(u64::from(track.pcm.sample_rate()));
+                            let delay = track.first_pts_ms.saturating_sub(slot.first_pts_ms.unwrap_or_default());
+                            duration.saturating_add_signed(delay)
+                        },
+                    );
                     elapsed >= video_end.max(audio_end)
                 })
             {

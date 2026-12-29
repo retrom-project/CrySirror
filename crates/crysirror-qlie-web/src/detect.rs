@@ -263,6 +263,9 @@ pub fn detect_and_mount(
     )?;
 
     // Probe EVB containers (base .exe/.evb).
+    // Third-party wrapper EXEs (e.g. fan-CN Enigma launchers) may have non-standard EVB
+    // headers; treat EVB failures as non-fatal whenever base FilePack archives opened cleanly.
+    let mut evb_error: Option<anyhow::Error> = None;
     if let Some(evb) = &evb_format {
         let mut evb_candidates: Vec<(&HostFile, String)> = base_files
             .iter()
@@ -280,11 +283,30 @@ pub fn detect_and_mount(
             .collect();
         evb_candidates.sort_by_key(|(_, n)| n.to_ascii_lowercase());
         for (host, rel_source) in evb_candidates {
-            if evb.probe(host.reader.as_ref())?.confidence == 0 {
+            let probe = match evb.probe(host.reader.as_ref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    log::warn!("QLIE skipping unprobable EVB candidate {rel_source}: {err:#}");
+                    if evb_error.is_none() {
+                        evb_error = Some(err);
+                    }
+                    continue;
+                }
+            };
+            if probe.confidence == 0 {
                 continue;
             }
             cx.source_name = Some(rel_source.clone());
-            let archive = evb.open(host.reader.clone(), &cx)?;
+            let archive = match evb.open(host.reader.clone(), &cx) {
+                Ok(a) => a,
+                Err(err) => {
+                    log::warn!("QLIE skipping unreadable EVB container {rel_source}: {err:#}");
+                    if evb_error.is_none() {
+                        evb_error = Some(err);
+                    }
+                    continue;
+                }
+            };
             opened_evbs += 1;
             for entry in archive.entries() {
                 let path = entry.path.replace('\\', "/");
@@ -352,9 +374,17 @@ pub fn detect_and_mount(
                     assets.len() < MAX_CATALOG_ASSETS,
                     "QLIE resource catalog limit"
                 );
-                assets.entry(logical).or_insert_with(|| norm.clone());
+                insert_asset_with_encoding_aliases(&mut assets, logical.clone(), norm.clone());
+                if let Some(stripped) = logical.strip_prefix("gamedata/") {
+                    if !assets.contains_key(stripped) {
+                        insert_asset_with_encoding_aliases(
+                            &mut assets,
+                            stripped.to_owned(),
+                            norm.clone(),
+                        );
+                    }
+                }
             }
-            base_loose_entries.push((norm, (*file).clone()));
         }
     }
 
@@ -471,6 +501,11 @@ pub fn detect_and_mount(
                  but found no startup.s script or game configuration. \
                  This package likely uses an unsupported DRM wrapper or custom encrypted dummy pack."
             );
+        }
+        if opened_packs == 0 && opened_evbs == 0 {
+            if let Some(err) = evb_error {
+                return Err(err);
+            }
         }
         if opened_packs == 0 && encrypted_open_failures > 0 {
             bail!(
@@ -858,6 +893,11 @@ fn is_evb_file(file: &HostFile, evb_format: Option<&dyn ArchiveFormat>) -> bool 
         .is_ok_and(|probe| probe.confidence > 0)
 }
 
+fn is_mz_file(file: &HostFile) -> bool {
+    let mut magic = [0u8; 2];
+    file.reader.read_at(0, &mut magic).ok() == Some(2) && &magic == b"MZ"
+}
+
 fn select_main_exe(
     exes: &[&HostFile],
     base_by_lower: &BTreeMap<String, &HostFile>,
@@ -866,18 +906,27 @@ fn select_main_exe(
     if exes.is_empty() {
         return None;
     }
-    if let Some(f) = exes.iter().find(|e| {
+    let pe_exes: Vec<&HostFile> = exes.iter().copied().filter(|e| is_mz_file(e)).collect();
+    if pe_exes.is_empty() {
+        return None;
+    }
+    if let Some(f) = pe_exes.iter().find(|e| {
         let lower = normalize_rel(&e.path).to_ascii_lowercase();
         base_by_lower.contains_key(&format!("{lower}.sig"))
             || base_by_lower.contains_key(&format!("{lower}.emb"))
     }) {
         return Some(normalize_rel(&f.path));
     }
-    if exes.len() == 1 {
-        return Some(normalize_rel(&exes[0].path));
+    if pe_exes.len() == 1 {
+        let only = pe_exes[0];
+        let max_pe = crysirror_resource::pe::MAX_PE_BYTES as u64;
+        if only.size > max_pe || read_pe_bytes(only).is_some() {
+            return Some(normalize_rel(&only.path));
+        }
+        return None;
     }
     let max_pe = crysirror_resource::pe::MAX_PE_BYTES as u64;
-    let in_budget: Vec<(&HostFile, Option<Vec<u8>>)> = exes
+    let in_budget: Vec<(&HostFile, Option<Vec<u8>>)> = pe_exes
         .iter()
         .copied()
         .filter(|e| e.size <= max_pe && !is_evb_file(e, evb_format))
@@ -897,16 +946,17 @@ fn select_main_exe(
     {
         return Some(normalize_rel(&best.path));
     }
-    if let Some(best) = exes
+    if let Some((best, _)) = in_budget
         .iter()
-        .copied()
-        .filter(|e| e.size <= max_pe)
-        .max_by_key(|e| e.size)
+        .filter(|(_, bytes)| bytes.is_some())
+        .max_by_key(|(e, _)| e.size)
     {
         return Some(normalize_rel(&best.path));
     }
-    exes.iter()
+    pe_exes
+        .iter()
         .copied()
+        .filter(|e| e.size > max_pe || read_pe_bytes(e).is_some())
         .max_by_key(|e| e.size)
         .map(|e| normalize_rel(&e.path))
 }
