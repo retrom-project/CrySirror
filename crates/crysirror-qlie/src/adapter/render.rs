@@ -2202,11 +2202,77 @@ fn object_frame_inputs(
     values
 }
 
+fn sys_flags_for(vm: &QlieVm, thread: ThreadKind) -> [i32; 4] {
+    let sys = vm.objects.get(&QlieVm::builtin("sys", thread));
+    let get = |key: &str| {
+        sys.and_then(|s| s.properties.get(key))
+            .and_then(|v| v.first())
+            .and_then(|v| v.integer().ok())
+            .unwrap_or(0)
+    };
+    [get("lk"), get("lkc"), get("ckc"), get("p")]
+}
+
+fn button_effective_flags(o: &Object, sys: [i32; 4]) -> (bool, bool) {
+    let [sys_lk, sys_lkc, sys_ckc, sys_p] = sys;
+    if o.kind != "sbtn" {
+        return (o.locked, !o.locked && property_int(o, "ck", 0) != 0);
+    }
+    let action = o
+        .properties
+        .get("us")
+        .and_then(|v| v.first())
+        .map(Value::text)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ui0 = o
+        .properties
+        .get("ui")
+        .and_then(|v| v.first())
+        .and_then(|v| v.integer().ok())
+        .unwrap_or(0);
+    let ui1 = o
+        .properties
+        .get("ui")
+        .and_then(|v| v.get(1))
+        .and_then(|v| v.integer().ok())
+        .unwrap_or(0);
+    let sys_locked = if action == "custom" {
+        ui0 != 0 && (sys_lkc & ui0) != 0
+    } else {
+        let mask = thread::Callback::lock_mask_for(&action);
+        mask != 0 && (sys_lk & mask) != 0
+    };
+    let effective_locked = o.locked || sys_locked;
+    let sys_checked = if effective_locked {
+        false
+    } else if action == "custom" {
+        ui1 != 0 && (sys_ckc & ui1) != 0
+    } else {
+        match action.as_str() {
+            "view" => sys_p == 1,
+            "auto" => sys_p == 2,
+            "skip" => sys_p == 3,
+            "logskip" => sys_p == 4,
+            _ => false,
+        }
+    };
+    let effective_checked = !effective_locked && (property_int(o, "ck", 0) != 0 || sys_checked);
+    (effective_locked, effective_checked)
+}
+
 /// One fingerprint over every input the per-frame rebuild reads: the object
 /// table (identity, flags, pose, layer state), the property value domain, the
-/// sampled clock of time-dependent objects and the input frame.
-fn sample_frame_inputs(vm: &QlieVm, host_now: u64, channels: &BTreeMap<u32, u32>) -> u64 {
-    let mut values = Vec::with_capacity(16 + vm.objects.len() * 26);
+/// sampled clock of time-dependent objects, engine UI revision, and input frame.
+fn sample_frame_inputs(
+    vm: &QlieVm,
+    host_now: u64,
+    channels: &BTreeMap<u32, u32>,
+    ui_revision: u64,
+) -> u64 {
+    let game_sys = sys_flags_for(vm, ThreadKind::Game);
+    let system_sys = sys_flags_for(vm, ThreadKind::System);
+    let mut values = Vec::with_capacity(28 + vm.objects.len() * 26);
     values.extend([
         i64::from(vm.host_thread == ThreadKind::System),
         i64::from(vm.system_input_active),
@@ -2215,6 +2281,15 @@ fn sample_frame_inputs(vm: &QlieVm, host_now: u64, channels: &BTreeMap<u32, u32>
         vm.input.buttons_pressed as i64,
         i64::from(vm.input.pointer_x),
         i64::from(vm.input.pointer_y),
+        ui_revision as i64,
+        i64::from(game_sys[0]),
+        i64::from(game_sys[1]),
+        i64::from(game_sys[2]),
+        i64::from(game_sys[3]),
+        i64::from(system_sys[0]),
+        i64::from(system_sys[1]),
+        i64::from(system_sys[2]),
+        i64::from(system_sys[3]),
         i64::from(vm.output_mask_for(ThreadKind::Game)),
         i64::from(vm.output_mask_for(ThreadKind::System)),
         match vm.effective_display_space_pointer() {
@@ -3704,7 +3779,12 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     // media, wave/audio tickets, `tmp`/`ost`, generators, bar tweens, running
     // animation clocks) also carry the host clock, so engine-side motion those
     // objects drive cannot go stale behind an idle frame.
-    let fingerprint = sample_frame_inputs(vm, host_now, &channels);
+    let ui_revision: u64 = h
+        .query_engine(vm.client, EngineQuery::UiRevision)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or(0);
+    let fingerprint = sample_frame_inputs(vm, host_now, &channels, ui_revision);
     let rebuild = vm
         .frame_inputs
         .is_none_or(|previous| should_rebuild(previous, fingerprint));
@@ -3751,6 +3831,9 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     });
     let output_masks: [i32; 2] =
         [ThreadKind::Game, ThreadKind::System].map(|thread| vm.output_mask_for(thread));
+    let sys_flags: [[i32; 4]; 2] =
+        [ThreadKind::Game, ThreadKind::System].map(|thread| sys_flags_for(vm, thread));
+    let game_view_mode = sys_flags[0][3] == 1;
     let ds_pointer = vm.effective_display_space_pointer();
     let ds_suppress_widgets = vm.display_space.suppress_left_until_release;
     // 6B1E04 updates objects with pri > 0, then 0, then < 0, each in list order.
@@ -3804,7 +3887,10 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             && o.properties
                 .keys()
                 .any(|key| key.starts_with("load/slot/"));
+        let hidden_by_view =
+            o.thread == ThreadKind::Game && game_view_mode && o.position[2] >= 1000;
         let effective_visible = o.visible
+            && !hidden_by_view
             && QlieVm::output_mask_allows_with(
                 o,
                 output_masks[usize::from(o.thread == ThreadKind::System)],
@@ -3848,81 +3934,97 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 );
             }
         }
+        let thread_sys = sys_flags[usize::from(o.thread == ThreadKind::System)];
+        let (effective_locked, effective_checked) = if matches!(o.kind.as_str(), "btn" | "sbtn") {
+            button_effective_flags(o, thread_sys)
+        } else {
+            (o.locked, false)
+        };
         if matches!(o.kind.as_str(), "btn" | "sbtn") {
             let interaction: Option<crysirror_scene::ui::WidgetInteraction> =
                 serde_json::from_slice(
                     &h.query_engine(vm.client, EngineQuery::UiInteraction(o.layer))?,
                 )?;
-            if let Some(input) = interaction {
-                let state = (input.hovered, input.pressed, input.activation_serial);
-                if state != o.button_state {
-                    // A re-registered widget restarts its activation serial
-                    // at 0 (config close re-puts the in-game buttons). That
-                    // reset is not a click; only a new nonzero serial is.
-                    let activated = state.2 != o.button_state.2 && state.2 != 0;
-                    // 6A1xxx counts clicks at button +3844 for ?bc.
-                    if activated {
-                        let count = property_int(o, "native/bc", 0).saturating_add(1);
-                        o.properties.insert("native/bc".into(), vec![Value::Int(count)]);
-                        // Drain this button's queued subtree activation event now
-                        // that `activation_serial` has routed it, preventing stale
-                        // events from replaying on later `inp\gbc` polls or filling
-                        // the shared UI event ring buffer.
-                        let _ = h.query_engine(vm.client, EngineQuery::UiSubtreeEvents(o.layer))?;
+            let state = interaction
+                .map(|input| (input.hovered, input.pressed, input.activation_serial))
+                .unwrap_or(o.button_state);
+            let cur_flags = (effective_locked, effective_checked);
+            let flags_changed = match o.button_flags {
+                None => effective_locked || effective_checked,
+                Some(prev) => prev != cur_flags,
+            };
+            o.button_flags = Some(cur_flags);
+            let state_changed = interaction.is_some() && state != o.button_state;
+            if state_changed || flags_changed {
+                // A re-registered widget restarts its activation serial
+                // at 0 (config close re-puts the in-game buttons). That
+                // reset is not a click; only a new nonzero serial is.
+                let activated =
+                    state_changed && state.2 != o.button_state.2 && state.2 != 0 && !effective_locked;
+                // 6A1xxx counts clicks at button +3844 for ?bc.
+                if activated {
+                    let count = property_int(o, "native/bc", 0).saturating_add(1);
+                    o.properties.insert("native/bc".into(), vec![Value::Int(count)]);
+                    // Drain this button's queued subtree activation event now
+                    // that `activation_serial` has routed it, preventing stale
+                    // events from replaying on later `inp\gbc` polls or filling
+                    // the shared UI event ring buffer.
+                    let _ = h.query_engine(vm.client, EngineQuery::UiSubtreeEvents(o.layer))?;
+                }
+                // 6D474C mode 9: a btn wait takes the click (no callback).
+                let button_wait = matches!(vm.wait, Some(Wait::Button { .. }))
+                    && o.thread == vm.host_thread;
+                if button_wait && activated && vm.button_clicked.is_none() {
+                    vm.button_clicked = Some(object_id.clone());
+                } else if activated {
+                    if o.kind == "btn" {
+                        o.properties
+                            .insert("input/pending_click".into(), vec![Value::Int(1)]);
+                    } else if o.kind == "sbtn" {
+                        ensure!(
+                            vm.button_callbacks.len() < 256,
+                            "QLIE pending button callback budget"
+                        );
+                        vm.button_callbacks.push_back(object_id.clone());
                     }
-                    // 6D474C mode 9: a btn wait takes the click (no callback).
-                    let button_wait = matches!(vm.wait, Some(Wait::Button { .. }))
-                        && o.thread == vm.host_thread;
-                    if button_wait && activated && vm.button_clicked.is_none() {
-                        vm.button_clicked = Some(object_id.clone());
-                    } else if activated {
-                        if o.kind == "btn" {
-                            o.properties
-                                .insert("input/pending_click".into(), vec![Value::Int(1)]);
-                        } else if o.kind == "sbtn" {
-                            ensure!(
-                                vm.button_callbacks.len() < 256,
-                                "QLIE pending button callback budget"
-                            );
-                            vm.button_callbacks.push_back(object_id.clone());
-                        }
-                    }
-                    let name = if activated {
-                        "*OnClick"
-                    } else if state.1 {
-                        "*OnMouseDown"
-                    } else if state.0 {
-                        "*OnMouse"
-                    } else {
-                        "*OffMouse"
-                    };
-                    let family = if o.locked {
-                        Some("*OnLock")
-                    } else if property_int(o, "ck", 0) != 0 {
-                        Some("*OnCheck")
-                    } else {
-                        None
-                    };
-                    let mut names = Vec::new();
-                    if let Some(prefix) = family {
-                        names.push(format!("{prefix}{}", name.trim_start_matches('*')));
-                        names.push(prefix.to_owned());
-                    }
-                    names.push(name.to_owned());
-                    if let Some(index) = o.bundle.as_ref().and_then(|b| {
-                        names.iter().find_map(|name| {
-                            b.animation
-                                .motions
-                                .iter()
-                                .position(|m| m.name.eq_ignore_ascii_case(name))
-                        })
-                    }) {
-                        o.motion = index;
-                        o.started = now;
-                        o.offset = 0;
-                        o.events.clear();
-                        o.animation_clocks.clear();
-                    }
+                }
+                let name = if activated {
+                    "*OnClick"
+                } else if state.1 && !effective_locked {
+                    "*OnMouseDown"
+                } else if state.0 && !effective_locked {
+                    "*OnMouse"
+                } else {
+                    "*OffMouse"
+                };
+                let family = if effective_locked {
+                    Some("*OnLock")
+                } else if effective_checked {
+                    Some("*OnCheck")
+                } else {
+                    None
+                };
+                let mut names = Vec::new();
+                if let Some(prefix) = family {
+                    names.push(format!("{prefix}{}", name.trim_start_matches('*')));
+                    names.push(prefix.to_owned());
+                }
+                names.push(name.to_owned());
+                if let Some(index) = o.bundle.as_ref().and_then(|b| {
+                    names.iter().find_map(|name| {
+                        b.animation
+                            .motions
+                            .iter()
+                            .position(|m| m.name.eq_ignore_ascii_case(name))
+                    })
+                }) {
+                    o.motion = index;
+                    o.started = now;
+                    o.offset = 0;
+                    o.events.clear();
+                    o.animation_clocks.clear();
+                }
+                if state_changed {
                     o.button_state = state;
                 }
             }
@@ -4204,7 +4306,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 .and_then(|v| v.integer().ok())
                 .unwrap_or(255);
             let enabled = o.thread == input_thread
-                && !o.locked
+                && !effective_locked
                 && !(ds_suppress_widgets && QlieVm::object_display_space_rect(o).is_some())
                 && group & input_masks[usize::from(o.thread == ThreadKind::System)] != 0;
             if o.ui_registered {
@@ -4967,5 +5069,68 @@ mod frame_dirty_tests {
             object_frame_inputs(&muted, 500, 1, &channels),
             "an lv override must move the fingerprint"
         );
+    }
+
+    #[test]
+    fn ui_revision_and_sbtn_sys_flags_move_fingerprint_and_button_state() {
+        use super::{button_effective_flags, sample_frame_inputs};
+        use crate::{
+            adapter::{Config, QlieVm, ThreadKind},
+            expression::Value,
+        };
+        use crysirror_core::state::ClientId;
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "startup.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        let channels = BTreeMap::new();
+        let fp0 = sample_frame_inputs(&vm, 1_000, &channels, 10);
+        let fp1 = sample_frame_inputs(&vm, 1_000, &channels, 11);
+        assert_ne!(
+            fp0, fp1,
+            "engine UI revision change must wake idle render::update"
+        );
+
+        let skip_btn = Object {
+            kind: "sbtn".into(),
+            properties: BTreeMap::from([("us".into(), vec![Value::Text("skip".into())])]),
+            ..Default::default()
+        };
+        assert_eq!(button_effective_flags(&skip_btn, [256, 0, 0, 0]), (true, false));
+        assert_eq!(button_effective_flags(&skip_btn, [0, 0, 0, 3]), (false, true));
+        assert_eq!(button_effective_flags(&skip_btn, [256, 0, 0, 3]), (true, false));
+
+        let voice_btn = Object {
+            kind: "sbtn".into(),
+            properties: BTreeMap::from([
+                ("us".into(), vec![Value::Text("custom".into())]),
+                ("ui".into(), vec![Value::Int(1), Value::Int(2)]),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(button_effective_flags(&voice_btn, [0, 1, 0, 0]), (true, false));
+        assert_eq!(button_effective_flags(&voice_btn, [0, 0, 2, 0]), (false, true));
+        assert_eq!(button_effective_flags(&voice_btn, [0, 0, 0, 0]), (false, false));
+
+        vm.objects.insert(
+            "sys".into(),
+            Object {
+                kind: "sys".into(),
+                thread: ThreadKind::Game,
+                properties: BTreeMap::from([("lk".into(), vec![Value::Int(256)])]),
+                ..Default::default()
+            },
+        );
+        let fp_locked = sample_frame_inputs(&vm, 1_000, &channels, 11);
+        assert_ne!(fp1, fp_locked, "sys \\lk change must move frame fingerprint");
     }
 }

@@ -155,6 +155,9 @@ struct Object {
     hit_mask_rebuild: Vec<String>,
     draw_images: BTreeMap<(usize, usize, usize), render::DrawImage>,
     button_state: (bool, bool, u32),
+    /// Last applied `(effective_locked, effective_checked)` flags for `btn`/`sbtn`
+    /// motion selection (`*OnLock` / `*OnCheck`) across `sys \lk`/`\lkc`/`\ckc`/`\p`.
+    button_flags: Option<(bool, bool)>,
     ui_registered: bool,
     layer_visible: Option<bool>,
     ui_visible: Option<bool>,
@@ -352,6 +355,8 @@ pub struct QlieVm {
     mosaic: Option<i32>,
     rule_preparation: rule_prepare::RulePreparation,
     colour_flash: bool,
+    /// Active when a label-less `"view"` host action toggled GameThread `sys \p` to `1`.
+    native_view_mode: bool,
 }
 fn valid_asset_catalog_mapping(logical: &str, actual: &str) -> Result<bool> {
     let canonical_actual = crate::program::canonical(actual)?;
@@ -513,6 +518,7 @@ impl QlieVm {
             mosaic: None,
             rule_preparation: Default::default(),
             colour_flash: false,
+            native_view_mode: false,
         })
     }
     fn submit(&mut self, h: &mut dyn HostServices, batch: serde_json::Value) -> Result<()> {
@@ -766,6 +772,32 @@ impl QlieVm {
                 self.collect_objects(h, &mut m)?;
                 self.next_object_collection = m.executed.saturating_add(16384);
             }
+            // Native Delphi 6D52B0..6D5370: while label-less "view" mode holds
+            // GameThread `sys \p == 1`, hide z>=1000 UI objects and suppress
+            // script/dialogue progression until the next click or key exits view.
+            if self.native_view_mode
+                && self.host_thread == ThreadKind::Game
+                && self.sys_int(&Self::builtin("sys", ThreadKind::Game), "p", 0) == 1
+            {
+                use crysirror_core::service::buttons as B;
+                const EXIT_VIEW: u64 = B::MOUSE_LEFT
+                    | B::MOUSE_RIGHT
+                    | B::SPACE
+                    | B::ENTER
+                    | B::ESCAPE
+                    | B::ALT;
+                if self.input.buttons_pressed & EXIT_VIEW != 0 {
+                    if let Some(sys) =
+                        self.objects.get_mut(&Self::builtin("sys", ThreadKind::Game))
+                    {
+                        sys.properties.insert("p".into(), vec![Value::Int(0)]);
+                    }
+                    self.native_view_mode = false;
+                    self.block_input(h.now_ms(), 500);
+                    self.update_visuals(h)?;
+                }
+                return Ok(VmYield::WaitUntil(h.now_ms() + 1));
+            }
             let system_button_pending = self.pending_system_button();
             let system_request_pending = self.system_request.is_some();
             // A queued button callback or scripted system request must not wait
@@ -820,18 +852,29 @@ impl QlieVm {
                                     .map(Value::text)
                                     .unwrap_or_default()
                             });
+                        let action = strings
+                            .first()
+                            .map(Value::text)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let custom_lock_mask = if action == "custom" {
+                            o.properties
+                                .get("ui")
+                                .and_then(|v| v.first())
+                                .and_then(|v| v.integer().ok())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         Some(thread::Callback {
-                            action: strings
-                                .first()
-                                .map(Value::text)
-                                .unwrap_or_default()
-                                .to_ascii_lowercase(),
+                            action,
                             label,
                             file,
                             same_reader: strings
                                 .get(2)
                                 .map(Value::text)
                                 .is_some_and(|v| v.eq_ignore_ascii_case("self")),
+                            custom_lock_mask,
                         })
                     } else {
                         None
@@ -854,6 +897,7 @@ impl QlieVm {
                             label: event.first().map(Value::text).unwrap_or_default(),
                             file: event.get(1).map(Value::text).unwrap_or_default(),
                             same_reader: true,
+                            custom_lock_mask: 0,
                         })
                 };
                 if let Some(callback) = callback.filter(thread::Callback::has_entry) {
@@ -1077,6 +1121,7 @@ impl QlieVm {
             label,
             file,
             same_reader: true,
+            custom_lock_mask: 0,
         })
     }
     fn key_callback(&self, m: &Machine) -> Result<Option<thread::Callback>> {
@@ -1105,19 +1150,7 @@ impl QlieVm {
                 .map(Value::text)
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let lock = match action.as_str() {
-                "save" => 4,
-                "load" => 8,
-                "config" => 16,
-                "log" => 32,
-                "view" => 64,
-                "auto" => 128,
-                "skip" => 256,
-                "jump" => 512,
-                "menu" => 1024,
-                "reset" => 2048,
-                _ => 0,
-            };
+            let lock = thread::Callback::lock_mask_for(&action);
             if locks & lock != 0 {
                 continue;
             }
@@ -1149,6 +1182,7 @@ impl QlieVm {
                 label,
                 file,
                 same_reader,
+                custom_lock_mask: 0,
             };
             if callback.has_entry() {
                 return Ok(Some(callback));

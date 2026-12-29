@@ -1422,6 +1422,9 @@ pub enum EngineQuery {
     UiWidget(u32),
     /// Owner-scoped retained button pointer/focus/press state.
     UiInteraction(u32),
+    /// Monotonic engine UI interaction revision; advances whenever widget
+    /// registration, hover, press, focus, activation, or queued events change.
+    UiRevision,
     /// Retained last text-control action for one owned widget; does not drain UI events.
     UiTextAction(u32),
     /// Whether an owned interactive widget is enabled, visible and admitted

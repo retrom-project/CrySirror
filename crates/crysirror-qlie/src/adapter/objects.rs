@@ -53,12 +53,16 @@ use crysirror_core::service::{
     MediaRequest, PcmBus,
 };
 fn reindex(o: &mut Object) {
-    o.table = o
-        .lines
-        .iter()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.to_owned()))
-        .collect();
+    // Native Delphi TStringList.Values[] (IndexOfName) returns the first
+    // occurrence when a table/INI file repeats a key (e.g. Default.txt).
+    o.table.clear();
+    for l in &o.lines {
+        if let Some((k, v)) = l.split_once('=') {
+            o.table
+                .entry(k.trim().to_ascii_lowercase())
+                .or_insert_with(|| v.to_owned());
+        }
+    }
 }
 fn set_name_value(o: &mut Object, name: &str, value: &str) {
     // Native fast-table Add ignores an empty name (572EA4); placeholders
@@ -1860,6 +1864,9 @@ impl QlieVm {
                 }
                 "lk" | "lkc" | "p" | "tz" => {
                     o.properties.insert(op.into(), a);
+                    if op == "p" && id == Self::builtin("sys", ThreadKind::Game) {
+                        self.native_view_mode = false;
+                    }
                 }
                 // 6D9434: sr stores a raw @@label (6E9000) at system+28;
                 // fcs stores the form-close save filename at system+32.

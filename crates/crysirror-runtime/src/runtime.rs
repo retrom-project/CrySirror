@@ -1422,6 +1422,7 @@ impl HostServices for SharedHost {
             ),
             Q::UiWidget(id) => serde_json::to_value(self.engine.ui.get(client.0, id)),
             Q::UiInteraction(id) => serde_json::to_value(self.engine.ui.interaction(client.0, id)),
+            Q::UiRevision => serde_json::to_value(self.engine.ui.revision()),
             Q::UiTextAction(id) => serde_json::to_value(self.engine.ui.text_action(client.0, id)),
             Q::UiInputEligible(id) => serde_json::to_value(
                 self.engine

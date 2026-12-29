@@ -19,7 +19,7 @@ const MODULES: &[&str] = &[
 const EVENTS: &[&str] = &["onframe", "onscreen", "onclose", "onminimize", "onunminimize"];
 
 impl QlieVm {
-    fn sys_int(&self, id: &str, key: &str, default: i32) -> i32 {
+    pub(super) fn sys_int(&self, id: &str, key: &str, default: i32) -> i32 {
         self.objects[id]
             .properties
             .get(key)
@@ -74,6 +74,7 @@ impl QlieVm {
                 label: s(0),
                 file: String::new(),
                 same_reader: false,
+                custom_lock_mask: 0,
             });
             return Ok(true);
         }
@@ -88,6 +89,7 @@ impl QlieVm {
                     label: s(0),
                     file: s(1),
                     same_reader: false,
+                    custom_lock_mask: 0,
                 });
             }
             "e" => {

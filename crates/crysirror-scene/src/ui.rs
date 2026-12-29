@@ -382,6 +382,8 @@ pub struct UiSystem {
     text_action_serial: u32,
     #[serde(skip)]
     focus_suppressed: BTreeSet<(u32, u32)>,
+    #[serde(skip)]
+    revision: u64,
 }
 struct Layout {
     id: WidgetId,
@@ -946,8 +948,16 @@ impl UiSystem {
         staged.activated = staged.activated.filter(|id| exists(*id));
         staged.validate()?;
         staged.tooltips.clear_prepared();
+        if !commands.is_empty() {
+            staged.revision = staged.revision.wrapping_add(1);
+        }
         *self = staged;
         Ok(())
+    }
+    /// Monotonic interaction revision that advances whenever widget state,
+    /// hover, press, focus, activation, or queued UI events change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     /// Inspect engine-owned state using a client-local handle.
     /// Inspect interaction only for a widget belonging to this client.
@@ -1469,6 +1479,12 @@ impl UiSystem {
         frame: InputFrame,
         canvas: [u32; 2],
     ) -> Result<(Vec<(u32, Vec<WorldCommand>)>, bool)> {
+        let prev_hover = self.hover;
+        let prev_pressed = self.pressed;
+        let prev_focus = self.focus;
+        let prev_activated = self.activated;
+        let prev_serial = self.activation_serial;
+        let prev_events = self.events.len();
         let layouts = self.layout(canvas)?;
         let pointer_moved=self.input.mouse_x!=frame.pointer_x||self.input.mouse_y!=frame.pointer_y;
         self.input.next_frame();
@@ -1815,6 +1831,16 @@ impl UiSystem {
                 .into(),
                 value: w.value,
             });
+        }
+        if self.hover != prev_hover
+            || self.pressed != prev_pressed
+            || self.focus != prev_focus
+            || self.activated != prev_activated
+            || self.activation_serial != prev_serial
+            || self.events.len() != prev_events
+            || activate.is_some()
+        {
+            self.revision = self.revision.wrapping_add(1);
         }
         let keyboard = (frame.buttons_pressed
             & (127
