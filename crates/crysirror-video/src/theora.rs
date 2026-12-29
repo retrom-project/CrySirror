@@ -219,3 +219,140 @@ pub fn decode_audio<R: Read + Seek>(
     }
     Ok(stats)
 }
+
+/// Incremental single-frame Ogg/OMV Theora decoder for cooperative single-threaded hosts.
+pub struct FrameDecoder<R: Read + Seek> {
+    decoder: siglus_omv_decoder::TheoraVideoStream<Source<R>>,
+    header: Option<omv::OmvHeader>,
+    origin: [i32; 2],
+    size: [u32; 2],
+    kind: u32,
+    frame_ms: f64,
+    metadata: crate::VideoMetadata,
+    outputs: u64,
+}
+
+impl<R: Read + Seek> FrameDecoder<R> {
+    pub fn open(reader: R) -> Result<Self> {
+        let (mut reader, header) = source(reader)?;
+        let duration_ms = siglus_omv_decoder::theora_duration_ms(&mut reader, &mut || false)?;
+        let decoder = siglus_omv_decoder::TheoraVideoStream::open(reader)?;
+        let info = decoder.info();
+        let origin = if header.is_none() {
+            [info.pic_x, info.pic_y]
+        } else {
+            [0, 0]
+        };
+        let size = header
+            .as_ref()
+            .map(|h| [h.display_width, h.display_height])
+            .unwrap_or([u32::try_from(info.width)?, u32::try_from(info.height)?]);
+        crysirror_image::rgba_len(size[0], size[1])?;
+        let kind = header
+            .as_ref()
+            .map_or(omv::OMV_THEORA_TYPE_YUV, |h| h.theora_type);
+        let frame_ms = header
+            .as_ref()
+            .filter(|h| h.frame_time_us > 0)
+            .map_or(1000.0 / info.fps, |h| f64::from(h.frame_time_us) / 1000.0);
+        ensure!(
+            frame_ms.is_finite() && frame_ms > 0. && frame_ms <= 10000.,
+            "Theora frame clock"
+        );
+        let metadata = crate::VideoMetadata {
+            size,
+            duration_ms,
+            frame_ms: Some(frame_ms),
+        };
+        Ok(Self {
+            decoder,
+            header,
+            origin,
+            size,
+            kind,
+            frame_ms,
+            metadata,
+            outputs: 0,
+        })
+    }
+
+    pub fn metadata(&self) -> crate::VideoMetadata {
+        self.metadata
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        let Some(planes) = self.decoder.read_video_frame()? else {
+            return Ok(None);
+        };
+        let info = self.decoder.info();
+        let rgba = omv::to_rgba_window(
+            &planes,
+            info.frame_width,
+            info.frame_height,
+            info.fmt,
+            self.size[0] as i32,
+            self.size[1] as i32,
+            self.kind,
+            self.origin,
+        )?;
+        let tick = if self.header.is_some() {
+            self.outputs
+        } else {
+            self.decoder
+                .picture_tick()
+                .context("Ogg picture without a presentation tick")?
+        };
+        self.outputs += 1;
+        Ok(Some(VideoFrame {
+            pts_ms: (tick as f64 * self.frame_ms).round() as i64,
+            width: self.size[0],
+            height: self.size[1],
+            rgba,
+        }))
+    }
+}
+
+/// Incremental Ogg Vorbis audio-track decoder for cooperative single-threaded hosts.
+pub struct AudioDecoder<R: Read + Seek> {
+    decoder: siglus_omv_decoder::VorbisStream<Source<R>>,
+    rate: u32,
+    channels: u16,
+    offset: u64,
+    scratch: Vec<f32>,
+}
+
+impl<R: Read + Seek> AudioDecoder<R> {
+    pub fn open(reader: R) -> Result<Option<Self>> {
+        let (reader, _) = source(reader)?;
+        let Some(decoder) = siglus_omv_decoder::VorbisStream::open(reader)? else {
+            return Ok(None);
+        };
+        let (rate, channels) = decoder.info();
+        Ok(Some(Self {
+            decoder,
+            rate,
+            channels,
+            offset: 0,
+            scratch: vec![0f32; 4096 * usize::from(channels)],
+        }))
+    }
+
+    pub fn next_chunk(&mut self) -> Result<Option<crate::asf::AudioChunk>> {
+        let n = self
+            .decoder
+            .read_samples(&mut self.scratch)
+            .context("decode engine Vorbis block")?;
+        if n == 0 {
+            return Ok(None);
+        }
+        ensure!(n % usize::from(self.channels) == 0, "Vorbis partial frame");
+        let pts_ms = (self.offset * 1000 / u64::from(self.rate)) as i64;
+        self.offset += n as u64 / u64::from(self.channels);
+        Ok(Some(crate::asf::AudioChunk {
+            pts_ms,
+            sample_rate: self.rate,
+            channels: self.channels,
+            samples: self.scratch[..n].to_vec(),
+        }))
+    }
+}

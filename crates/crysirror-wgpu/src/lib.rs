@@ -2,6 +2,8 @@
 //! wgpu backend, independent of winit and native VM instruction sets.
 #![deny(unsafe_code)]
 mod backdrop_mips;
+#[cfg(target_arch = "wasm32")]
+mod browser_readback;
 mod composite;
 mod texture_cache;
 mod clip_sampling;
@@ -102,6 +104,10 @@ fn experimental_ray_query_token() -> wgpu::ExperimentalFeatures {
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 impl Gpu {
+    /// WebGL2 (`Backend::Gl`) does not allow distinct sRGB/non-sRGB view formats on a texture.
+    pub fn supports_distinct_srgb_views(&self) -> bool {
+        self.adapter.get_info().backend != wgpu::Backend::Gl
+    }
     pub fn capabilities(&self) -> GraphicsCapabilities {
         #[cfg(feature = "full-renderer")]
         {
@@ -201,6 +207,13 @@ impl Gpu {
         #[cfg(feature = "full-renderer")]
         let mut limits = if rt {
             rt_capabilities::negotiate_limits(&adapter.limits())?
+        } else if adapter.get_info().backend == wgpu::Backend::Gl
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
         } else {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
@@ -416,6 +429,7 @@ struct DrawPipelines {
     ray_composite_pipeline: wgpu::RenderPipeline,
     coverage_layout: wgpu::BindGroupLayout,
     filter_layout: wgpu::BindGroupLayout,
+    filter_uses_storage: bool,
     texture_layout: wgpu::BindGroupLayout,
     coverage_white: wgpu::BindGroup,
     _coverage_white_texture: wgpu::Texture,
@@ -498,6 +512,8 @@ pub struct Renderer {
     /// Puppet layer targets and pipelines (ADR 0029).
     #[cfg(feature = "full-renderer")]
     puppets: puppet::PuppetRenderer,
+    #[cfg(target_arch = "wasm32")]
+    browser_readbacks: browser_readback::BrowserReadbackActor,
 }
 impl Renderer {
     /// Raises or lowers the admissible GPU texture bytes.
@@ -675,10 +691,22 @@ impl DrawPipelines {
             bind_group_layouts: &[Some(&camera_layout)],
             immediate_size: 0,
         });
+        let filter_uses_storage = d.limits().max_storage_buffers_per_shader_stage > 0;
         let shaders = timings.span(0, "draw_pipelines.shader_modules");
+        let quad_wgsl: std::borrow::Cow<'static, str> = if filter_uses_storage {
+            crysirror_shaders::wgsl::QUAD_V2.into()
+        } else {
+            crysirror_shaders::wgsl::QUAD_V2
+                .replace(
+                    "@group(1) @binding(0) var<storage, read> filters: array<LayerFilter>;",
+                    "@group(1) @binding(0) var<uniform> filters: array<LayerFilter, 112>;",
+                )
+                .replace("filters[in.filter_index]", "filters[min(in.filter_index, 111u)]")
+                .into()
+        };
         let quad_shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quad shader"),
-            source: wgpu::ShaderSource::Wgsl(crysirror_shaders::wgsl::QUAD_V2.into()),
+            source: wgpu::ShaderSource::Wgsl(quad_wgsl),
         });
         let mesh_shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh shader"),
@@ -689,6 +717,11 @@ impl DrawPipelines {
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32];
         const LAYER_ATTR: [wgpu::VertexAttribute; 6] =
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32,4=>Float32x4,5=>Float32x4];
+        let filter_buffer_ty = if filter_uses_storage {
+            wgpu::BufferBindingType::Storage { read_only: true }
+        } else {
+            wgpu::BufferBindingType::Uniform
+        };
         let filter_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer filter layout"),
             entries: &[
@@ -696,7 +729,7 @@ impl DrawPipelines {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        ty: filter_buffer_ty,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -824,8 +857,13 @@ impl DrawPipelines {
             composite: composite::CompositePipeline::new(d, format),
             #[cfg(feature = "full-renderer")]
             puppet,
-            transition: Arc::new(transition::TransitionPipelines::new(d, &gpu.queue, format)),
-            camera_layout, texture_layout, filter_layout, coverage_layout,
+            transition: Arc::new(transition::TransitionPipelines::new(
+                d,
+                &gpu.queue,
+                format,
+                gpu.supports_distinct_srgb_views(),
+            )),
+            camera_layout, texture_layout, filter_layout, filter_uses_storage, coverage_layout,
             quads: quad::Quads::new(d, format, quad_shader, quad_layout, filtered_layout, timings.clone()),
             timings,
             mesh_pipeline,
@@ -931,8 +969,15 @@ impl Renderer {
             pbr: None,
             transitions,
             transition: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_readbacks: Default::default(),
             gpu,
         }
+    }
+    /// Drive any in-flight asynchronous browser GPU readbacks without blocking.
+    #[cfg(target_arch = "wasm32")]
+    pub fn poll_readbacks(&mut self) {
+        self.browser_readbacks.poll(&self.gpu);
     }
     /// The PBR renderer once a PBR scene was set (statistics accessors).
     #[cfg(feature = "full-renderer")]
@@ -1264,15 +1309,18 @@ impl Renderer {
         if self.textures.get(BACKDROP_KEY).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && s.width > 1 }) {
             return Ok(());
         }
+        let distinct = self.gpu.supports_distinct_srgb_views() && raw != format;
+        let tex_format = if distinct { raw } else { format };
+        let view_formats: &[wgpu::TextureFormat] = if distinct { &[format] } else { &[] };
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(BACKDROP_KEY),
             size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: raw,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[format],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
         let bind = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1295,11 +1343,14 @@ impl Renderer {
         let max = self.gpu.device.limits().max_texture_dimension_2d;
         let size = [0, 1].map(|i| ((frame[i].max(1) as f32 * scale[i]).ceil() as u32).clamp(1, max));
         let key = backdrop_mips::key(scale);
-        if self.textures.get(&key).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && t.texture.format() == raw }) {
+        let distinct = self.gpu.supports_distinct_srgb_views() && raw != format;
+        let tex_format = if distinct { raw } else { format };
+        let view_formats: &[wgpu::TextureFormat] = if distinct { &[format] } else { &[] };
+        if self.textures.get(&key).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && t.texture.format() == tex_format }) {
             return Ok(());
         }
-        if self.backdrop_mips.as_ref().is_none_or(|g| g.format() != raw) {
-            self.backdrop_mips = Some(backdrop_mips::Generator::new(&self.gpu.device, raw));
+        if self.backdrop_mips.as_ref().is_none_or(|g| g.format() != tex_format) {
+            self.backdrop_mips = Some(backdrop_mips::Generator::new(&self.gpu.device, tex_format));
         }
         let levels = 32 - size[0].max(size[1]).leading_zeros();
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1308,9 +1359,9 @@ impl Renderer {
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: raw,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[format],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
         let sampler = self.gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2129,16 +2180,32 @@ impl Renderer {
         // Upload this frame's filter records and (re)build mask/curve bind groups.
         self.filter_binds.clear();
         if records.len() > 1 {
-            let bytes: &[u8] = bytemuck::cast_slice(&records);
+            const WEBGL2_MAX_FILTERS: usize = 112;
+            let upload_records = if self.draw_pipelines.filter_uses_storage {
+                &records[..]
+            } else {
+                &records[..records.len().min(WEBGL2_MAX_FILTERS)]
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(upload_records);
+            let required_size = if self.draw_pipelines.filter_uses_storage {
+                (bytes.len() as u64).next_power_of_two()
+            } else {
+                (WEBGL2_MAX_FILTERS * std::mem::size_of::<FilterGpu>()) as u64
+            };
             if self
                 .filter_buffer
                 .as_ref()
-                .map_or(true, |b| b.size() < bytes.len() as u64)
+                .map_or(true, |b| b.size() < required_size)
             {
+                let usage = if self.draw_pipelines.filter_uses_storage {
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                } else {
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+                };
                 self.filter_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("layer filters"),
-                    size: (bytes.len() as u64).next_power_of_two(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    size: required_size,
+                    usage,
                     mapped_at_creation: false,
                 }));
             }

@@ -23,6 +23,7 @@ struct Frames {
 pub(super) struct TransitionPipelines {
     format: wgpu::TextureFormat,
     raw_format: wgpu::TextureFormat,
+    distinct_srgb_views: bool,
     present_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::RenderPipeline,
     /// The copy into an 8-bit UNORM display that needs explicit sRGB encoding.
@@ -98,8 +99,13 @@ impl TransitionPipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
+        distinct_srgb_views: bool,
     ) -> Self {
-        let raw_format = format.remove_srgb_suffix();
+        let raw_format = if distinct_srgb_views {
+            format.remove_srgb_suffix()
+        } else {
+            format
+        };
         let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present layout"),
             entries: &[texture_entry(0)],
@@ -231,6 +237,7 @@ impl TransitionPipelines {
         Self {
             format,
             raw_format,
+            distinct_srgb_views,
             present_layout,
             copy_pipeline,
             encode_pipeline,
@@ -244,6 +251,8 @@ impl TransitionPipelines {
         }
     }
     fn frame_tex(&self, device: &wgpu::Device, size: [u32; 2]) -> FrameTex {
+        let distinct = self.distinct_srgb_views && self.format != self.raw_format;
+        let view_formats: &[wgpu::TextureFormat] = if distinct { &[self.format] } else { &[] };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("composed frame"),
             size: wgpu::Extent3d {
@@ -256,7 +265,7 @@ impl TransitionPipelines {
             dimension: wgpu::TextureDimension::D2,
             format: self.raw_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[self.format],
+            view_formats,
         });
         let render = texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format),
