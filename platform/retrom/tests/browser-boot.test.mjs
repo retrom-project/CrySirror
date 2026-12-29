@@ -208,7 +208,7 @@ after(async () => {
 
 test("boots built QLIE WebGPU/WebGL2 worker on synthetic FilePackVer1.0 fixture", async () => {
   const pack = buildSyntheticPack([
-    ["startup.s", "@loop\r\n\\w,100\r\n\\jmp,@loop\r\n"],
+    ["startup.s", "@@loop\r\n\\clk,100\r\n\\jmp,@@loop\r\n"],
     ["system/etc/game.txt", "ScreenWidth=640\r\nScreenHeight=480\r\n"],
   ]);
   const fixtureFiles = [
