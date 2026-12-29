@@ -29,6 +29,7 @@ pub(super) struct TransitionPipelines {
     /// The copy into an 8-bit UNORM display that needs explicit sRGB encoding.
     encode_pipeline: wgpu::RenderPipeline,
     decode_pipeline: wgpu::RenderPipeline,
+    decode_internal_pipeline: wgpu::RenderPipeline,
     wipe_layout: wgpu::BindGroupLayout,
     wipe_pipeline: wgpu::RenderPipeline,
     ordered_dither_pipeline: wgpu::RenderPipeline,
@@ -120,7 +121,7 @@ impl TransitionPipelines {
             bind_group_layouts: &[Some(&present_layout)],
             immediate_size: 0,
         });
-        let present = |entry: &str| {
+        let present = |entry: &str, target_format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
                 label: Some("present"),
                 layout: Some(&present_pl),
@@ -134,7 +135,7 @@ impl TransitionPipelines {
                     module: &present_shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(present_format.into())],
+                    targets: &[Some(target_format.into())],
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
@@ -142,15 +143,30 @@ impl TransitionPipelines {
                 multiview_mask: None,
             })
         };
-        let copy_pipeline = present("fs_copy");
-        let encode_pipeline = present("fs_encode");
-        let decode_pipeline = present(if present_format.is_srgb() && !raw_format.is_srgb() {
-            "fs_decode"
-        } else if !present_format.is_srgb() && raw_format.is_srgb() {
-            "fs_encode"
-        } else {
-            "fs_copy"
-        });
+        // `copy_pipeline` and `decode_internal_pipeline` target internal `format`
+        // (e.g. Rgba8UnormSrgb for child compositors, snapshots, and sRGB surfaces),
+        // while `encode_pipeline` and `decode_pipeline` target `present_format`
+        // (e.g. WebGL2 Rgba8Unorm swapchain).
+        let copy_pipeline = present("fs_copy", format);
+        let encode_pipeline = present("fs_encode", present_format);
+        let decode_pipeline = present(
+            if present_format.is_srgb() && !raw_format.is_srgb() {
+                "fs_decode"
+            } else if !present_format.is_srgb() && raw_format.is_srgb() {
+                "fs_encode"
+            } else {
+                "fs_copy"
+            },
+            present_format,
+        );
+        let decode_internal_pipeline = present(
+            if format.is_srgb() && !raw_format.is_srgb() {
+                "fs_decode"
+            } else {
+                "fs_copy"
+            },
+            format,
+        );
         let wipe_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wipe layout"),
             entries: &[
@@ -245,6 +261,7 @@ impl TransitionPipelines {
             copy_pipeline,
             encode_pipeline,
             decode_pipeline,
+            decode_internal_pipeline,
             wipe_layout,
             wipe_pipeline,
             ordered_dither_pipeline,
@@ -460,7 +477,11 @@ impl Transitions {
                 pass.draw(0..3, 0..1);
                 drop(pass);
                 present_src = &out.raw;
-                pipeline = &self.pipelines.decode_pipeline;
+                pipeline = if self.encode {
+                    &self.pipelines.decode_pipeline
+                } else {
+                    &self.pipelines.decode_internal_pipeline
+                };
             }
             None => {
                 present_src = &f.tex[cur].render;
