@@ -1,0 +1,91 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  abi,
+  isRuntimeMetadataPath,
+  normalizeOverlayRoots,
+  openDirectSyncGroups,
+  syncPriority,
+} from "./bridge.mjs";
+import { BUTTON_BITS, bitToPair, mapKeyCodeToBit } from "./input.mjs";
+import { readDirectChunked } from "./direct-read.mjs";
+
+test("qlie-host-v1 ABI registration and global freeze", () => {
+  assert.equal(abi, "qlie-host-v1");
+  assert.equal(globalThis.retromQlie.abi, "qlie-host-v1");
+  assert.equal(Object.isFrozen(globalThis.retromQlie), true);
+});
+
+test("syncPriority orders packs/exes/fkey first, active overlays second, excludes UnInstallData.pack", async () => {
+  const overlays = normalizeOverlayRoots([".retrom/patches/cn"]);
+  assert.equal(syncPriority("GameData/data0.pack", overlays), 0);
+  assert.equal(syncPriority("DLL/key.fkey", overlays), 0);
+  assert.equal(syncPriority("game.exe", overlays), 0);
+  assert.equal(syncPriority(".retrom/patches/cn/scenario/01.s", overlays), 1);
+  assert.equal(syncPriority("startup.s", overlays), 2);
+  assert.equal(syncPriority("Movie/op.ogv", overlays), 3);
+  assert.equal(syncPriority("GameData/UnInstallData.pack", overlays), 5);
+  assert.equal(isRuntimeMetadataPath(".retrom/metadata.json"), true);
+
+  const opened = [];
+  const files = [
+    { path: ".retrom/internal.json", sizeBytes: 10 },
+    { path: ".retrom/patches/cn/script.s", sizeBytes: 50 },
+    { path: "GameData/data0.pack", sizeBytes: 1000 },
+    { path: "GameData/UnInstallData.pack", sizeBytes: 500 },
+  ];
+  await openDirectSyncGroups(
+    {
+      syncClientURL: "https://example.test/sync.mjs",
+      openSyncGroup: async (paths) => {
+        opened.push(paths);
+        return { files: [] };
+      },
+    },
+    files,
+    overlays,
+  );
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0], [
+    "GameData/data0.pack",
+    ".retrom/patches/cn/script.s",
+    "GameData/UnInstallData.pack",
+  ]);
+});
+
+test("64-bit input mask preserves high bits (WHEEL_UP, WHEEL_DOWN, MOUSE_MIDDLE, F1..F12, ALT, DELETE)", () => {
+  assert.deepEqual(bitToPair(BUTTON_BITS.MOUSE_LEFT), [1 << 16, 0]);
+  assert.deepEqual(bitToPair(BUTTON_BITS.WHEEL_UP), [0, (1 << (47 - 32)) >>> 0]);
+  assert.deepEqual(bitToPair(BUTTON_BITS.WHEEL_DOWN), [0, (1 << (48 - 32)) >>> 0]);
+  assert.deepEqual(bitToPair(BUTTON_BITS.MOUSE_MIDDLE), [0, (1 << (51 - 32)) >>> 0]);
+  assert.deepEqual(bitToPair(BUTTON_BITS.ALT), [0, (1 << (54 - 32)) >>> 0]);
+  assert.deepEqual(bitToPair(BUTTON_BITS.DELETE), [0, (1 << (55 - 32)) >>> 0]);
+  assert.equal(mapKeyCodeToBit("F12"), BUTTON_BITS.F12);
+  assert.equal(mapKeyCodeToBit("Delete"), BUTTON_BITS.DELETE);
+  assert.equal(mapKeyCodeToBit("AltLeft"), BUTTON_BITS.ALT);
+});
+
+test("readDirectChunked splits large reads cleanly", () => {
+  const source = new Uint8Array(25);
+  for (let i = 0; i < source.length; i += 1) source[i] = i + 1;
+  const calls = [];
+  const direct = {
+    fileId: 7,
+    reader: {
+      readInto(fileId, offset, buf) {
+        calls.push([fileId, offset, buf.length]);
+        buf.set(source.subarray(offset, offset + buf.length));
+        return buf.length;
+      },
+    },
+  };
+  const out = new Uint8Array(25);
+  const n = readDirectChunked(direct, 0, out, 10);
+  assert.equal(n, 25);
+  assert.deepEqual(out, source);
+  assert.deepEqual(calls, [
+    [7, 0, 10],
+    [7, 10, 10],
+    [7, 20, 5],
+  ]);
+});

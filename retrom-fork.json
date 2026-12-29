@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/CrySirror",
+  "defaultBranch": "retrom/g673bb4977612",
+  "upstreamMirrorBranch": "main",
+  "upstreams": [
+    {
+      "role": "engine",
+      "repository": "https://github.com/xyb0921/CrySirror",
+      "refType": "COMMIT",
+      "ref": "673bb4977612b3da4fb4f4c6055700b96e8900dc",
+      "commit": "673bb4977612b3da4fb4f4c6055700b96e8900dc"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-g673bb4977612-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "qlie-host-v1",
+  "releaseAssets": [
+    "qlie.mjs",
+    "qlie-worker.mjs",
+    "qlie_bg.wasm",
+    "audio-worklet.mjs",
+    "font.ttf",
+    "LICENSE",
+    "FONT-OFL.txt",
+    "THIRD-PARTY-NOTICES.md",
+    "crysirror-source.tar.gz",
+    "rpg-runtime-release.json"
+  ]
+}

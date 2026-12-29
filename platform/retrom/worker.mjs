@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MPL-2.0
+// Retrom QLIE Web Worker: drives `QlieWebEngine` cooperatively on OffscreenCanvas,
+// serves bounded on-demand Range reads via SYNC_WORKER or SAB fallback,
+// bridges stereo 48 kHz PCM to AudioWorklet, and manages SaveStore checkpoints.
+
+import init, { QlieWebEngine } from "../../build/retrom/pkg/crysirror_qlie_web.js";
+import { SaveStore } from "./save-store.mjs";
+import { readDirectChunked, readViaSharedBuffer } from "./direct-read.mjs";
+
+const FRAME_MS = 1000 / 60;
+
+let engine = null;
+let canvas = null;
+let store = null;
+let state = null;
+let data = null;
+let audioPort = null;
+let stopped = false;
+let paused = false;
+let frames = 0;
+let hasUserInput = false;
+let tickTimer = 0;
+let lastTickMs = 0;
+let lastImeActive = false;
+let syncReaders = [];
+const syncByFile = new Map();
+
+let inputState = {
+  downLo: 0,
+  downHi: 0,
+  pressedLo: 0,
+  pressedHi: 0,
+  x: 0,
+  y: 0,
+  pointerMoved: false,
+};
+
+const pendingScreenshots = [];
+
+const post = (value, transfer) =>
+  transfer ? globalThis.postMessage(value, transfer) : globalThis.postMessage(value);
+
+function closeSyncReaders() {
+  for (const reader of syncReaders) {
+    try {
+      reader.close();
+    } catch {}
+  }
+  syncReaders = [];
+  syncByFile.clear();
+}
+
+globalThis.qlieReadAt = (fileId, offset, out) => {
+  const direct = syncByFile.get(fileId);
+  if (direct) {
+    return readDirectChunked(direct, offset, out);
+  }
+  return readViaSharedBuffer(state, data, post, fileId, offset, out);
+};
+
+globalThis.qlieSaveWrite = (path, bytes) => {
+  if (!store) return;
+  store.write(path, bytes, { allowProgress: hasUserInput });
+  post({ type: "status", ...store.status(), frames });
+};
+
+globalThis.qlieSaveRemove = (path) => {
+  if (!store) return;
+  store.remove(path);
+  post({ type: "status", ...store.status(), frames });
+};
+
+globalThis.qlieOpenFileDialog = (id, requestJson) => {
+  let request;
+  try {
+    request = JSON.parse(requestJson);
+  } catch {
+    request = { id, kind: "open", title: "File", default_name: "", filters: [] };
+  }
+  post({
+    type: "file-dialog",
+    id,
+    request,
+    saveFiles: store ? store.listFiles() : [],
+  });
+};
+
+async function attachSyncReaders(message) {
+  if (
+    !message.syncClientURL ||
+    !Array.isArray(message.syncGroups) ||
+    !message.syncGroups.length
+  ) {
+    return;
+  }
+  const { createSyncGroupContentReader } = await import(/* @vite-ignore */ message.syncClientURL);
+  const indexByPath = new Map(message.files.map((file, index) => [file.path, index]));
+  for (const group of message.syncGroups) {
+    const reader = createSyncGroupContentReader({
+      files: group.files.map(({ fileId, objectKey, sizeBytes }) => ({
+        fileId,
+        objectKey,
+        sizeBytes,
+      })),
+      port: group.port,
+      buffer: group.buffer,
+      sessionId: group.sessionId,
+      channelId: group.channelId,
+      epoch: group.epoch,
+      l1BudgetBytes: group.l1BudgetBytes,
+    });
+    syncReaders.push(reader);
+    for (const entry of group.files) {
+      const idx = indexByPath.get(entry.path);
+      if (idx !== undefined) {
+        syncByFile.set(idx, { reader, fileId: entry.fileId });
+      }
+    }
+  }
+}
+
+function flushAudio() {
+  if (!engine || !audioPort) return;
+  const pcm = engine.takeAudio();
+  if (pcm && pcm.length > 0) {
+    audioPort.postMessage(pcm, [pcm.buffer]);
+  }
+}
+
+function flushPendingScreenshots() {
+  if (!pendingScreenshots.length || !canvas) return;
+  const batch = pendingScreenshots.splice(0, pendingScreenshots.length);
+  canvas
+    .convertToBlob({ type: "image/png" })
+    .then((blob) => {
+      for (const id of batch) {
+        post({ type: "result", id, value: blob });
+      }
+    })
+    .catch((error) => {
+      for (const id of batch) {
+        post({ type: "error", id, error: String(error?.stack || error) });
+      }
+    });
+}
+
+function scheduleTick(elapsedMs = 0) {
+  if (stopped || paused) return;
+  const delay = Math.max(1, Math.round(FRAME_MS - elapsedMs));
+  tickTimer = setTimeout(tick, delay);
+}
+
+function fail(error) {
+  if (stopped) return;
+  stopped = true;
+  clearTimeout(tickTimer);
+  closeSyncReaders();
+  while (pendingScreenshots.length) {
+    const id = pendingScreenshots.shift();
+    post({ type: "error", id, error: String(error?.stack || error) });
+  }
+  post({ type: "failure", error: String(error?.stack || error) });
+}
+
+function tick() {
+  if (stopped || paused || !engine) return;
+  const now = performance.now();
+  const delta = lastTickMs > 0 ? Math.max(1, Math.min(100, Math.round(now - lastTickMs))) : 16;
+  lastTickMs = now;
+
+  const pressedLo = inputState.pressedLo;
+  const pressedHi = inputState.pressedHi;
+  const pointerMoved = inputState.pointerMoved;
+  inputState.pressedLo = 0;
+  inputState.pressedHi = 0;
+  inputState.pointerMoved = false;
+
+  try {
+    const presented = engine.frame(
+      delta,
+      inputState.downLo,
+      inputState.downHi,
+      pressedLo,
+      pressedHi,
+      inputState.x,
+      inputState.y,
+      pointerMoved,
+      canvas.width,
+      canvas.height,
+    );
+    flushAudio();
+    if (presented) {
+      frames = Math.max(frames + 1, engine.presentedFrames());
+      flushPendingScreenshots();
+    }
+    const imeActive = engine.hasFocusedTextField();
+    if (imeActive !== lastImeActive) {
+      lastImeActive = imeActive;
+      post({ type: "ime", active: imeActive });
+    }
+    if (engine.isExiting()) {
+      stopped = true;
+      clearTimeout(tickTimer);
+      store.flushPendingGlobal();
+      post({ type: "status", ...store.status(), frames });
+      closeSyncReaders();
+      post({ type: "exit" });
+      return;
+    }
+    if (presented) {
+      post({ type: "status", ...store.status(), frames });
+    }
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  scheduleTick(performance.now() - now);
+}
+
+async function start(message) {
+  state = new Int32Array(message.shared, 0, 4);
+  data = new Uint8Array(message.shared, 16);
+  audioPort = message.audioPort || null;
+  canvas = message.canvas;
+
+  await Promise.all([
+    init({ module_or_path: message.wasmURL }),
+    attachSyncReaders(message),
+  ]);
+
+  store = new SaveStore(message.identity, message.restore);
+  const initialSaves = [...store.files.entries()];
+  const configJson = JSON.stringify({
+    textEncoding: message.textEncoding ?? "auto",
+    overlayRoots: Array.isArray(message.overlayRoots) ? message.overlayRoots : [],
+    gbkWrappers: message.gbkWrappers,
+    relaxedRuby: message.relaxedRuby,
+    preferWebgl2: Boolean(message.preferWebgl2),
+    videoMode: message.videoMode ?? "smooth",
+  });
+
+  engine = await QlieWebEngine.create(
+    canvas,
+    configJson,
+    message.files.map((file) => [file.path, file.sizeBytes]),
+    initialSaves,
+    new Uint8Array(message.font),
+    message.overlayFont ? new Uint8Array(message.overlayFont) : null,
+  );
+
+  const dims = engine.canvasSize();
+  const width = dims[0] || 1280;
+  const height = dims[1] || 720;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  post({ type: "size", width, height });
+
+  lastTickMs = performance.now();
+  const presented = engine.frame(16, 0, 0, 0, 0, 0, 0, false, canvas.width, canvas.height);
+  flushAudio();
+  if (presented) {
+    frames = Math.max(frames + 1, engine.presentedFrames());
+  }
+  post({
+    type: "started",
+    ...store.status(),
+    frames,
+    width,
+    height,
+    diagnostics: safeDiagnostics(),
+  });
+  scheduleTick();
+}
+
+function safeDiagnostics() {
+  if (!engine) return null;
+  try {
+    return JSON.parse(engine.diagnosticSnapshot());
+  } catch {
+    return null;
+  }
+}
+
+const RPC_TYPES = new Set(["pause", "resume", "export", "screenshot", "diagnostics"]);
+
+globalThis.onmessage = async (event) => {
+  const message = event.data;
+  const isRpc = typeof message?.id === "number" && RPC_TYPES.has(message?.type);
+  try {
+    if (message.type === "start") {
+      await start(message);
+      return;
+    }
+    let value;
+    switch (message.type) {
+      case "input":
+        if (!stopped && engine) {
+          if (message.pressedLo || message.pressedHi) hasUserInput = true;
+          inputState.downLo = message.downLo >>> 0;
+          inputState.downHi = message.downHi >>> 0;
+          inputState.pressedLo = (inputState.pressedLo | (message.pressedLo >>> 0)) >>> 0;
+          inputState.pressedHi = (inputState.pressedHi | (message.pressedHi >>> 0)) >>> 0;
+          inputState.x = message.x | 0;
+          inputState.y = message.y | 0;
+          if (message.pointerMoved) inputState.pointerMoved = true;
+        }
+        break;
+      case "commit-text":
+        if (!stopped && engine) {
+          hasUserInput = true;
+          engine.commitText(String(message.text || ""));
+        }
+        break;
+      case "preedit-text":
+        if (!stopped && engine) {
+          engine.preeditText(String(message.text || ""));
+        }
+        break;
+      case "editor-key":
+        if (!stopped && engine) {
+          hasUserInput = true;
+          engine.editorKey(
+            message.keyLo >>> 0,
+            message.keyHi >>> 0,
+            message.modsLo >>> 0,
+            message.modsHi >>> 0,
+          );
+        }
+        break;
+      case "resolve-file-dialog":
+        if (!stopped && engine) {
+          engine.resolveFileDialog(
+            message.dialogId >>> 0,
+            message.path == null ? null : String(message.path),
+          );
+        }
+        break;
+      case "video-mode":
+        if (!stopped && engine) {
+          engine.setVideoMode(String(message.mode || "smooth"));
+        }
+        break;
+      case "pause":
+        paused = true;
+        clearTimeout(tickTimer);
+        if (engine) engine.releaseAllInputs();
+        inputState.downLo = 0;
+        inputState.downHi = 0;
+        inputState.pressedLo = 0;
+        inputState.pressedHi = 0;
+        break;
+      case "resume":
+        if (!stopped && paused) {
+          paused = false;
+          lastTickMs = performance.now();
+          scheduleTick();
+        }
+        break;
+      case "export":
+        value = store.export();
+        post({ type: "status", ...store.status(), frames });
+        break;
+      case "acknowledge":
+        store.acknowledge(message.revision);
+        post({ type: "status", ...store.status(), frames });
+        break;
+      case "screenshot":
+        if (!canvas) throw new Error("QLIE_SCREENSHOT_UNAVAILABLE");
+        if (paused || frames > 0) {
+          // If already paused or presented, capture right away if paused, else on next present.
+          if (paused) {
+            value = await canvas.convertToBlob({ type: "image/png" });
+          } else {
+            pendingScreenshots.push(message.id);
+            return;
+          }
+        } else {
+          pendingScreenshots.push(message.id);
+          return;
+        }
+        break;
+      case "diagnostics":
+        value = safeDiagnostics();
+        break;
+      case "close":
+        stopped = true;
+        clearTimeout(tickTimer);
+        closeSyncReaders();
+        if (engine) {
+          try {
+            engine.requestClose();
+          } catch {}
+          engine.free();
+          engine = null;
+        }
+        break;
+      default:
+        break;
+    }
+    if (isRpc) {
+      post({ type: "result", id: message.id, value });
+    }
+  } catch (error) {
+    if (isRpc) {
+      post({ type: "error", id: message.id, error: String(error?.stack || error) });
+    } else {
+      fail(error);
+    }
+  }
+};
