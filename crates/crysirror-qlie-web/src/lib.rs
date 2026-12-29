@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn loose_movie_under_gamedata_movie_resolves_with_short_alias() {
+    fn loose_movie_under_gamedata_movie_passes_qlie_catalog_validation() {
         let data0 = make_fp10_pack(&[
             ("startup.s", b"\\end\n"),
             ("system/etc/game.txt", b"ScreenWidth=1280\r\nScreenHeight=720\r\n"),
@@ -860,10 +860,10 @@ mod tests {
             assets.get("gamedata/movie/intro.ogv").and_then(|v| v.as_str()),
             Some("GameData/movie/intro.ogv")
         );
-        assert_eq!(
-            assets.get("movie/intro.ogv").and_then(|v| v.as_str()),
-            Some("GameData/movie/intro.ogv")
-        );
+        // Must pass QlieVm::new's valid_asset_catalog_mapping validation cleanly.
+        let cfg: crysirror_qlie::adapter::Config =
+            serde_json::from_value(detected.project.clients[0].config.clone()).unwrap();
+        crysirror_qlie::adapter::QlieVm::new(ClientId(1), cfg).expect("QlieVm catalog validation");
         let read = detected
             .storage
             .read(&VfsPath::new(Mount::Asset, "GameData/movie/intro.ogv").unwrap())

@@ -364,6 +364,9 @@ pub fn detect_and_mount(
     )?;
 
     // Catalog base loose movies (Movie/* and GameData/Movie/*).
+    // QlieVm::resolve_movie_catalog checks both `GameData/Movie/` and `Movie/`
+    // plus CP932/GBK encodings, so keep the canonical full path in `assets`
+    // to satisfy `valid_asset_catalog_mapping`.
     let mut base_loose_entries: Vec<(String, HostFile)> = Vec::new();
     for file in &base_files {
         let norm = normalize_rel(&file.path);
@@ -374,16 +377,7 @@ pub fn detect_and_mount(
                     assets.len() < MAX_CATALOG_ASSETS,
                     "QLIE resource catalog limit"
                 );
-                insert_asset_with_encoding_aliases(&mut assets, logical.clone(), norm.clone());
-                if let Some(stripped) = logical.strip_prefix("gamedata/") {
-                    if !assets.contains_key(stripped) {
-                        insert_asset_with_encoding_aliases(
-                            &mut assets,
-                            stripped.to_owned(),
-                            norm.clone(),
-                        );
-                    }
-                }
+                insert_asset_with_encoding_aliases(&mut assets, logical, norm);
             }
         }
     }
