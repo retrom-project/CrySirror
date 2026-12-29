@@ -677,6 +677,10 @@ impl QlieVm {
         Ok(true)
     }
     fn run(&mut self, h: &mut dyn HostServices, budget: u32) -> Result<VmYield> {
+        #[cfg(target_arch = "wasm32")]
+        let step_start = web_time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        const BROWSER_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
         if self.random.is_none() {
             use crysirror_core::service::{SessionSeedSource, SessionSeedState};
             if self.random_seed.is_none() {
@@ -756,7 +760,16 @@ impl QlieVm {
             // original `dat\l` instruction. Drive the rebuild queue here before
             // dispatching events or executing the resumed continuation.
             if self.rebuild.is_some() && m.thread_kind() == ThreadKind::Game {
-                if !self.poll_load_rebuild(h, &mut m)? {
+                loop {
+                    if self.poll_load_rebuild(h, &mut m)? {
+                        break;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if step_start.elapsed() < BROWSER_PUMP_BUDGET
+                        && crysirror_tasks::pump_browser_one()
+                    {
+                        continue;
+                    }
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
                 self.update_visuals(h)?;
@@ -969,6 +982,27 @@ impl QlieVm {
                     .native(h, &mut m, &ins)
                     .with_context(|| context.clone())?;
                 if !done {
+                    // On single-threaded cooperative wasm32, sequential asset
+                    // loads (`\l`, `\li`, `\flt`, rule/slot batches) otherwise
+                    // stall 2–3 rAF frames per file (2.5–4.5s for 50–98 loads on
+                    // config/save screens). Drain `self.pool` cooperatively
+                    // within an 8ms per-frame slice so screens open in ~100ms
+                    // without starving rAF or input.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let pool_wait = self.load.is_some()
+                            || self.image_job.is_some()
+                            || !self.image_batch.is_empty()
+                            || !self.slot_override_batch.is_empty()
+                            || self.filter_job.is_some()
+                            || self.rule_preparation.is_pending();
+                        if pool_wait
+                            && step_start.elapsed() < BROWSER_PUMP_BUDGET
+                            && crysirror_tasks::pump_browser_one()
+                        {
+                            continue;
+                        }
+                    }
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
                 if m.frame.path == before.0 && m.frame.pc == before.1 {

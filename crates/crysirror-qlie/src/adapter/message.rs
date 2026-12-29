@@ -817,6 +817,16 @@ fn markup_with_patch(
                     .get(before_len)
                     .map(|g| g.baseline[0].round() as i32)
                     .unwrap_or(start.position[0]);
+                let base_wrapped_before_start = after.position[1] != start.position[1]
+                    && message
+                        .glyphs
+                        .get(before_len)
+                        .is_some_and(|g| g.baseline[0].round() as i32 <= after.position[0]);
+                let base_start_y = if base_wrapped_before_start {
+                    after.position[1]
+                } else {
+                    start.position[1]
+                };
                 let base_width = after.position[0] - base_start_x;
                 let ruby_width = reading.chars().count() as i32 * style.ruby_size[0];
                 message.cursor = start;
@@ -825,7 +835,11 @@ fn markup_with_patch(
                 // 69FDFC: a ruby run starting left of the line origin is
                 // shifted right to start at zero, keeping its width.
                 message.cursor.position[0] = message.cursor.position[0].max(0);
-                message.cursor.position[1] += style.ruby_position[1] - style.ruby_size[1];
+                // Native `[rp,x,y]` is already the signed Y offset from the base
+                // line top (e.g. `[pi,0,18][rp,0,-18][rs,18,18]` places an 18px
+                // ruby inside `[base_y - 18 .. base_y]`, without double-subtracting
+                // `ruby_size[1]`).
+                message.cursor.position[1] = base_start_y + style.ruby_position[1];
                 // Shared cell layout retains signed origins, including ruby
                 // and inline pictures above the message's top edge.
                 message.style.size = style.ruby_size;
@@ -1599,5 +1613,73 @@ mod tests {
         .unwrap();
         assert!((msg.glyphs[0].size.unwrap() - 33.6).abs() < 0.01);
         assert!((msg.glyphs[0].baseline[1] - 24.0 * 0.88).abs() < 0.01);
+    }
+
+    #[test]
+    fn ruby_vertical_offset_uses_rp_directly_without_double_subtracting_ruby_size() {
+        struct RubyHost;
+        impl FileSystem for RubyHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> CoreResult<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for RubyHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> CoreResult<()> {
+                Ok(())
+            }
+            fn font_metrics(
+                &self,
+                _: &str,
+                size: f32,
+                _: char,
+            ) -> CoreResult<crysirror_core::service::FontMetrics> {
+                Ok(crysirror_core::service::FontMetrics {
+                    advance: size,
+                    ascent: size * 0.85,
+                    descent: size * 0.15,
+                })
+            }
+        }
+        // Reproduces Tayutama Zero (`[s,42,42][pi,0,18][rp,0,-18][rs,18,18]`):
+        // Line 1 occupies y=[0..42], inter-line pitch gap is y=[42..60],
+        // Line 2 occupies y=[60..102]. Line 2's 18px ruby must sit cleanly in
+        // y=[42..60] without overlapping Line 1.
+        let mut msg = Message::new(1, [1200, 300]);
+        let host = RubyHost;
+        markup(
+            &host,
+            &mut msg,
+            "[s,42,42][pi,0,18][rp,0,-18][rs,18,18][rb,景玄,けいげん][n][rb,綺久羅美守毘売,きくらみかみのひめ]",
+            &BTreeMap::new(),
+            "ruby-test",
+        )
+        .unwrap();
+        let line1_base = msg.glyphs.iter().find(|g| g.character == '景').unwrap();
+        let line1_ruby = msg.glyphs.iter().find(|g| g.character == 'け').unwrap();
+        let line2_base = msg.glyphs.iter().find(|g| g.character == '綺').unwrap();
+        let line2_ruby = msg.glyphs.iter().find(|g| g.character == 'き').unwrap();
+
+        let base_ascent = host.font_metrics("default", 42.0, '景').unwrap().ascent;
+        let ruby_ascent = host.font_metrics("default", 18.0, 'き').unwrap().ascent;
+        let line1_top = (line1_base.baseline[1] - base_ascent).round() as i32;
+        let line1_ruby_top = (line1_ruby.baseline[1] - ruby_ascent).round() as i32;
+        let line2_top = (line2_base.baseline[1] - base_ascent).round() as i32;
+        let line2_ruby_top = (line2_ruby.baseline[1] - ruby_ascent).round() as i32;
+
+        assert_eq!(line1_top, 0);
+        assert_eq!(line1_ruby_top, -18, "line-1 ruby top must be base_y + rp_y (-18), not -36");
+        assert_eq!(line2_top, 60);
+        assert_eq!(
+            line2_ruby_top, 42,
+            "line-2 ruby top must start right at line1 bottom (42), fitting inside the 18px gap"
+        );
+        assert!(line2_ruby_top >= line1_top + 42);
+        assert!(line2_ruby_top + 18 <= line2_top);
     }
 }

@@ -145,6 +145,16 @@ mod browser_pump {
         })
     }
 
+    pub(super) fn run_one() -> bool {
+        let Some((pool, job)) = pop_next() else {
+            return false;
+        };
+        let previous = WORKER.with(|v| v.replace(pool));
+        job();
+        WORKER.with(|v| v.set(previous));
+        true
+    }
+
     fn schedule_turn() {
         wasm_bindgen_futures::spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(0).await;
@@ -379,6 +389,20 @@ impl TaskPool {
             panicked: c.panicked.load(Ordering::Relaxed),
             rejected: c.rejected.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Execute at most one queued cooperative browser task synchronously on the
+/// calling thread. Returns `false` on native or threaded builds, or when the
+/// cooperative queue is empty.
+pub fn pump_browser_one() -> bool {
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
+    {
+        browser_pump::run_one()
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "web-threads"))))]
+    {
+        false
     }
 }
 /// One admitted slot, owned by the submitter until consumed or dropped.

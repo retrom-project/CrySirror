@@ -2383,13 +2383,19 @@ impl QlieVm {
                         );
                         return Ok(true);
                     }
-                    if !self.objects[&id].preparing {
+                    let resuming_slots = self.objects[&id]
+                        .properties
+                        .keys()
+                        .any(|k| k.starts_with("load/slot/"));
+                    if !self.objects[&id].preparing && !resuming_slots {
                         self.objects
                             .get_mut(&id)
                             .unwrap()
                             .properties
                             .retain(|k, _| {
-                                !k.starts_with("save/replace/") && !k.starts_with("empty_slot/")
+                                !k.starts_with("save/replace/")
+                                    && !k.starts_with("empty_slot/")
+                                    && k != "load/slot-set"
                             });
                     }
                     if super::visual::is_game_thread_image_path(&s(0)) {
@@ -2787,6 +2793,10 @@ impl QlieVm {
                         self.media_ids.insert(value);
                         self.objects.get_mut(&id).unwrap().media = Some(value);
                     }
+                    let looping = a
+                        .first()
+                        .and_then(|v| v.integer().ok())
+                        .is_some_and(|v| v == 1);
                     let o = &self.objects[&id];
                     let asset = o.asset.clone().context("QLIE movie not loaded")?;
                     let layer = o.media.unwrap();
@@ -2795,7 +2805,7 @@ impl QlieVm {
                         MediaRequest::Play {
                             id: layer,
                             asset,
-                            looping: false,
+                            looping,
                             audio: true,
                             gain: o.gain,
                         },
@@ -2804,6 +2814,7 @@ impl QlieVm {
                         "media_image".into(),
                         vec![Value::Text(image.relative().into())],
                     );
+                    self.frame_inputs = None;
                     self.put_parent(h, &id)?;
                 }
                 "?tt" | "tt" if kind == "theora" => {
@@ -6699,5 +6710,218 @@ mod optional_argument_tests {
         assert_eq!(vm.objects["cur"].motion, 0, "numeric string \"0\" must select motion 0");
         assert!(vm.object_method(&mut host, &mut machine, &program.code[4]).unwrap());
         assert_eq!(vm.objects["cur"].motion, 2, "integer 2 must select motion 2");
+    }
+
+    #[test]
+    fn multi_slot_inline_load_preserves_save_replace_across_async_ticks() {
+        // Simulates `\l,"Button.b","slot0.png","slot1.png"` resuming on a later
+        // tick after slot 0 has already installed `save/replace/0` while slot 1
+        // is still pending in `load/slot/1` (and `o.preparing == false`).
+        let program = Arc::new(
+            crate::program::Program::parse(
+                "layout.s",
+                b"@@top\n\t\\l,\"button.b\",\"slot0.png\",\"slot1.png\"\n",
+            )
+            .unwrap(),
+        );
+        let mut machine =
+            Machine::new(BTreeMap::from([("layout.s".into(), program.clone())]), "layout.s")
+                .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "layout.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::from([
+                    ("button.b".into(), "button.b".into()),
+                    ("slot0.png".into(), "slot0.png".into()),
+                    ("slot1.png".into(), "slot1.png".into()),
+                ]),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        let anim = Arc::new(animation::Animation {
+            size: [64, 32],
+            depth: 0,
+            motions: vec![],
+            capture_both: false,
+            external: [0.; 32],
+            external_scale: [1.; 32],
+            external_aliases: vec![],
+            memo: String::new(),
+        });
+        let cached0 = UploadedImage {
+            path: VfsPath::new(Mount::Asset, "published/slot0.rgba").unwrap(),
+            size: [64, 32],
+            opaque: false,
+        };
+        let cached1 = UploadedImage {
+            path: VfsPath::new(Mount::Asset, "published/slot1.rgba").unwrap(),
+            size: [64, 32],
+            opaque: false,
+        };
+        vm.image_cache.insert(
+            ("slot0.png".into(), usize::MAX),
+            super::visual::CachedImage {
+                uploaded: cached0.clone(),
+                bytes: 64 * 32 * 4,
+            },
+        );
+        vm.image_cache.insert(
+            ("slot1.png".into(), usize::MAX),
+            super::visual::CachedImage {
+                uploaded: cached1,
+                bytes: 64 * 32 * 4,
+            },
+        );
+        let mut obj = Object {
+            kind: "sbtn".into(),
+            asset: Some("button.b".into()),
+            preparing: false,
+            bundle: Some(resources::Bundle {
+                id: 1,
+                animation: anim,
+                images: vec![],
+                sounds: vec![],
+            }),
+            images: vec![Some(cached0)],
+            ..Default::default()
+        };
+        // State midway through multi-tick `\l`: slot 0 already committed, slot 1 pending.
+        obj.properties.insert(
+            "load/slot-set".into(),
+            vec![Value::Text("0:slot0.png\n1:slot1.png".into())],
+        );
+        obj.properties
+            .insert("save/replace/0".into(), vec![Value::Text("slot0.png".into())]);
+        obj.properties
+            .insert("load/slot/1".into(), vec![Value::Text("slot1.png".into())]);
+        vm.objects.insert("sysbtn".into(), obj);
+        machine.object_types.insert("sysbtn".into(), "sbtn".into());
+        machine.frame.selection = vec!["sysbtn".into()];
+        machine.scope = "sysbtn".into();
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn release_image_resource(&mut self, _: ClientId, _: &str) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        let mut host = NoopHost;
+
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        let props = &vm.objects["sysbtn"].properties;
+        assert_eq!(
+            props.get("save/replace/0"),
+            Some(&vec![Value::Text("slot0.png".into())]),
+            "previously installed slot 0 must survive resuming pending slot 1"
+        );
+        assert_eq!(
+            props.get("save/replace/1"),
+            Some(&vec![Value::Text("slot1.png".into())]),
+            "slot 1 must also be recorded for save/load rebuild"
+        );
+        assert!(!props.keys().any(|k| k.starts_with("load/slot/")));
+
+        // Re-running the exact same `\l` later must also keep both slots intact.
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        let props = &vm.objects["sysbtn"].properties;
+        assert_eq!(
+            props.get("save/replace/0"),
+            Some(&vec![Value::Text("slot0.png".into())]),
+        );
+        assert_eq!(
+            props.get("save/replace/1"),
+            Some(&vec![Value::Text("slot1.png".into())]),
+        );
+    }
+
+    #[test]
+    fn theora_play_honors_loop_argument() {
+        use std::sync::Mutex;
+        struct MediaCaptureHost(Mutex<Vec<bool>>);
+        impl FileSystem for MediaCaptureHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for MediaCaptureHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn media_request(
+                &mut self,
+                _: ClientId,
+                request: MediaRequest,
+            ) -> crysirror_core::Result<VfsPath> {
+                if let MediaRequest::Play { looping, .. } = request {
+                    self.0.lock().unwrap().push(looping);
+                }
+                VfsPath::new(Mount::Asset, "media/frame.rgba")
+            }
+        }
+        let program = Arc::new(
+            crate::program::Program::parse("movie.s", b"@@top\n\t\\p,1\n\t\\p,0\n\t\\p\n").unwrap(),
+        );
+        let mut machine =
+            Machine::new(BTreeMap::from([("movie.s".into(), program.clone())]), "movie.s").unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "movie.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        vm.objects.insert(
+            "th".into(),
+            Object {
+                kind: "theora".into(),
+                asset: Some("gamedata/movie/kaleido.ogv".into()),
+                ..Default::default()
+            },
+        );
+        machine.object_types.insert("th".into(), "theora".into());
+        machine.frame.selection = vec!["th".into()];
+        machine.scope = "th".into();
+        let mut host = MediaCaptureHost(Mutex::new(Vec::new()));
+        for ins in &program.code {
+            assert!(vm.object_method(&mut host, &mut machine, ins).unwrap());
+        }
+        assert_eq!(*host.0.lock().unwrap(), vec![true, false, false]);
     }
 }

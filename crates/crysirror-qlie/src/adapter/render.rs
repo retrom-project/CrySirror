@@ -4345,8 +4345,9 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                         .and_then(|v| v.first())
                         .context("QLIE movie image resource missing")?
                         .text();
+                    let rect_size = media_display_size(o, size);
                     Some(
-                        json!({"parent":o.layer,"rect":[0,0,size[0],size[1]],"paint":{"kind":"image","asset":asset}}),
+                        json!({"parent":o.layer,"rect":[0,0,rect_size[0],rect_size[1]],"paint":{"kind":"image","asset":asset}}),
                     )
                 } else {
                     None
@@ -4526,6 +4527,19 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
         vm.submit(h, json!({"layers":commands,"ui":ui}))?;
     }
     Ok(())
+}
+
+/// Resolve the layer rectangle size for a `theora` movie object, honoring an
+/// explicit positive `\ss,w,h` scale override over the decoded video size.
+fn media_display_size(o: &Object, decoded: [u32; 2]) -> [u32; 2] {
+    o.properties
+        .get("movie/ss")
+        .and_then(|v| {
+            let w = v.first()?.integer().ok()?;
+            let h = v.get(1)?.integer().ok()?;
+            (w > 0 && h > 0).then_some([w as u32, h as u32])
+        })
+        .unwrap_or(decoded)
 }
 
 /// Native TBar progress geometry: the fill member's image is cropped by UV to
@@ -5318,5 +5332,24 @@ mod frame_dirty_tests {
         );
         let fp_locked = sample_frame_inputs(&vm, 1_000, &channels, 11);
         assert_ne!(fp1, fp_locked, "sys \\lk change must move frame fingerprint");
+    }
+
+    #[test]
+    fn media_display_size_honors_positive_movie_ss_override() {
+        use super::media_display_size;
+        use crate::expression::Value;
+        let mut movie = Object {
+            kind: "theora".into(),
+            ..Default::default()
+        };
+        assert_eq!(media_display_size(&movie, [1280, 720]), [1280, 720]);
+        movie
+            .properties
+            .insert("movie/ss".into(), vec![Value::Int(1920), Value::Int(1080)]);
+        assert_eq!(media_display_size(&movie, [1280, 720]), [1920, 1080]);
+        movie
+            .properties
+            .insert("movie/ss".into(), vec![Value::Int(0), Value::Int(0)]);
+        assert_eq!(media_display_size(&movie, [1280, 720]), [1280, 720]);
     }
 }

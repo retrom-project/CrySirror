@@ -48,6 +48,16 @@ impl QlieVm {
                     values[0] = Value::Int(i32::from(a[0].integer()? == 1));
                 }
                 self.objects.get_mut(id).unwrap().properties.insert(format!("movie/{op}"), values);
+                if op == "pp" {
+                    let pos = [a[0].integer()?, a[1].integer()?, a[2].integer()?];
+                    self.objects.get_mut(id).unwrap().position = pos;
+                    self.frame_inputs = None;
+                    self.position(h, id, 0)?;
+                } else if op == "ss" {
+                    // Validate integer width/height and force layer rect refresh.
+                    let _ = (a[0].integer()?, a[1].integer()?);
+                    self.frame_inputs = None;
+                }
             }
             "?ss" | "?pp" | "?ost" => {
                 let key = format!("movie/{}", &op[1..]);
@@ -119,6 +129,9 @@ mod tests {
         fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
             Ok(())
         }
+        fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> crysirror_core::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -154,6 +167,64 @@ mod tests {
         assert_eq!(
             vm.objects["movie"].properties.get("movie/ost"),
             Some(&vec![Value::Int(1), Value::Int(0), Value::Int(0)])
+        );
+    }
+
+    #[test]
+    fn pp_updates_object_position_and_ss_stores_scaled_size() {
+        let program = Arc::new(crate::program::Program::parse("startup.s", b"@@top\n").unwrap());
+        let mut machine = Machine::new(
+            BTreeMap::from([("startup.s".into(), program)]),
+            "startup.s",
+        )
+        .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "startup.s".into(),
+                canvas: [1920, 1080],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        vm.objects.insert(
+            "th".into(),
+            Object {
+                kind: "theora".into(),
+                layer: 55,
+                ..Default::default()
+            },
+        );
+        let mut host = Host;
+        assert!(
+            vm.theora_native_method(
+                &mut host,
+                &mut machine,
+                "th",
+                "pp",
+                &[Value::Int(12), Value::Int(34), Value::Int(10)],
+            )
+            .unwrap()
+        );
+        assert_eq!(vm.objects["th"].position, [12, 34, 10]);
+        assert!(vm.objects["th"].created);
+        assert!(
+            vm.theora_native_method(
+                &mut host,
+                &mut machine,
+                "th",
+                "ss",
+                &[Value::Int(1920), Value::Int(1080)],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            vm.objects["th"].properties.get("movie/ss"),
+            Some(&vec![Value::Int(1920), Value::Int(1080)])
         );
     }
 }
