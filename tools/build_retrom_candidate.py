@@ -43,7 +43,13 @@ def build_env() -> dict[str, str]:
         if node_bin.is_dir():
             env["PATH"] = f"{node_bin}:{env.get('PATH', '')}"
     cargo_home = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo"))).resolve()
-    env["RUSTFLAGS"] = f"--remap-path-prefix={ROOT}=. --remap-path-prefix={cargo_home}=/cargo"
+    remap = f"--remap-path-prefix={ROOT}=. --remap-path-prefix={cargo_home}=/cargo"
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    # Match native 8 MiB stack depth on wasm32 so deep QLIE VM + Theora decoder frames never overflow the default 1 MiB stack.
+    env["CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS"] = (
+        f"{remap} -C link-arg=-zstack-size=8388608"
+    )
     return env
 
 

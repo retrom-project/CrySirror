@@ -138,8 +138,9 @@ function flushPendingScreenshots() {
       }
     })
     .catch((error) => {
+      const message = formatError(error);
       for (const id of batch) {
-        post({ type: "error", id, error: String(error?.stack || error) });
+        post({ type: "error", id, error: message });
       }
     });
 }
@@ -150,16 +151,25 @@ function scheduleTick(elapsedMs = 0) {
   tickTimer = setTimeout(tick, delay);
 }
 
+function formatError(error) {
+  if (error instanceof Error && error.message) return error.message;
+  if (error && typeof error === "object" && typeof error.message === "string" && error.message) {
+    return error.message;
+  }
+  return String(error);
+}
+
 function fail(error) {
   if (stopped) return;
   stopped = true;
   clearTimeout(tickTimer);
   closeSyncReaders();
+  const message = formatError(error);
   while (pendingScreenshots.length) {
     const id = pendingScreenshots.shift();
-    post({ type: "error", id, error: String(error?.stack || error) });
+    post({ type: "error", id, error: message });
   }
-  post({ type: "failure", error: String(error?.stack || error) });
+  post({ type: "failure", error: message });
 }
 
 function tick() {
@@ -404,7 +414,7 @@ globalThis.onmessage = async (event) => {
     }
   } catch (error) {
     if (isRpc) {
-      post({ type: "error", id: message.id, error: String(error?.stack || error) });
+      post({ type: "error", id: message.id, error: formatError(error) });
     } else {
       fail(error);
     }
