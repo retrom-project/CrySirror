@@ -5,11 +5,134 @@
 // presentation, screenshot, pause/resume, save error semantics, and clean close.
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TEST_DIR, "../../..");
+
+const WEBGPU_ERROR_RE =
+  /Error while parsing WGSL|Invalid ShaderModule|Invalid RenderPipeline|Invalid CommandBuffer/i;
+
+async function attachCdpWebGpuErrorMonitor(page) {
+  const errors = [];
+  const cdp = await page.context().newCDPSession(page);
+  const attachSession = async (sessionId) => {
+    const send = (method, params = {}) =>
+      sessionId ? cdp.send(method, params, sessionId) : cdp.send(method, params);
+    try {
+      await send("Log.enable");
+    } catch {
+      // Some target types do not expose the Log domain.
+    }
+    try {
+      await send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      });
+    } catch {
+      // Ignore targets that do not support nested auto-attach.
+    }
+  };
+  cdp.on("Log.entryAdded", (evt) => {
+    const text = String(evt?.entry?.text ?? "");
+    if (WEBGPU_ERROR_RE.test(text)) {
+      errors.push(text);
+    }
+  });
+  cdp.on("Target.attachedToTarget", (evt) => {
+    if (evt?.sessionId) {
+      void attachSession(evt.sessionId);
+    }
+  });
+  await attachSession(null);
+  return {
+    errors,
+    close: async () => {
+      try {
+        await cdp.detach();
+      } catch {
+        // Ignore already-closed sessions.
+      }
+    },
+  };
+}
+
+async function loadQlie2dShaderCases() {
+  const shadersDir = path.join(REPO_ROOT, "crates/crysirror-shaders/wgsl");
+  const wgpuSrcDir = path.join(REPO_ROOT, "crates/crysirror-wgpu/src");
+  const readUtf8 = (p) => readFile(p, "utf8");
+  const [
+    compositeWgsl,
+    wipeWgsl,
+    compositeFilterWgsl,
+    meshWgsl,
+    orderedDitherWgsl,
+    presentWgsl,
+    quadV2Wgsl,
+    backdropMipsRs,
+    compositeFilterRs,
+    wgpuLibRs,
+  ] = await Promise.all([
+    readUtf8(path.join(shadersDir, "composite.wgsl")),
+    readUtf8(path.join(shadersDir, "wipe.wgsl")),
+    readUtf8(path.join(shadersDir, "composite_filter.wgsl")),
+    readUtf8(path.join(shadersDir, "mesh.wgsl")),
+    readUtf8(path.join(shadersDir, "ordered_dither.wgsl")),
+    readUtf8(path.join(shadersDir, "present.wgsl")),
+    readUtf8(path.join(shadersDir, "quad_v2.wgsl")),
+    readUtf8(path.join(wgpuSrcDir, "backdrop_mips.rs")),
+    readUtf8(path.join(wgpuSrcDir, "composite_filter.rs")),
+    readUtf8(path.join(wgpuSrcDir, "lib.rs")),
+  ]);
+  const backdropShader = backdropMipsRs.match(/const SHADER:\s*&str\s*=\s*"([\s\S]*?)";/)?.[1];
+  const fragFilterShader = compositeFilterRs.match(
+    /const FRAGMENT_FILTER_WGSL:\s*&str\s*=\s*r#"([\s\S]*?)"#;/,
+  )?.[1];
+  const filterLutDecl = wgpuLibRs
+    .match(/const FILTER_LUT_DECL:\s*&str\s*=\s*"([\s\S]*?)";/)?.[1]
+    ?.replace(/^\\\r?\n/, "");
+  assert.ok(backdropShader, "failed to extract backdrop_mips.rs::SHADER");
+  assert.ok(fragFilterShader, "failed to extract composite_filter.rs::FRAGMENT_FILTER_WGSL");
+  assert.ok(filterLutDecl, "failed to extract crysirror-wgpu/src/lib.rs::FILTER_LUT_DECL");
+
+  const quadV2Lut = quadV2Wgsl
+    .replace(
+      "@group(1) @binding(0) var<storage, read> filters: array<LayerFilter>;",
+      filterLutDecl,
+    )
+    .replaceAll("filters[in.filter_index]", "load_filter(in.filter_index)");
+
+  return [
+    { name: "composite.wgsl", code: compositeWgsl },
+    { name: "wipe.wgsl", code: wipeWgsl },
+    {
+      name: "composite_filter.wgsl (rgba32float)",
+      code: compositeFilterWgsl.replaceAll("__OUTPUT_FORMAT__", "rgba32float"),
+    },
+    {
+      name: "composite_filter.wgsl (rgba16float)",
+      code: compositeFilterWgsl.replaceAll("__OUTPUT_FORMAT__", "rgba16float"),
+    },
+    {
+      name: "composite_filter.wgsl (rgba8unorm)",
+      code: compositeFilterWgsl.replaceAll("__OUTPUT_FORMAT__", "rgba8unorm"),
+    },
+    { name: "mesh.wgsl", code: meshWgsl },
+    { name: "ordered_dither.wgsl", code: orderedDitherWgsl },
+    { name: "present.wgsl", code: presentWgsl },
+    { name: "quad_v2.wgsl (storage)", code: quadV2Wgsl },
+    { name: "quad_v2.wgsl (texture-lut)", code: quadV2Lut },
+    { name: "inline: backdrop_mips.rs::SHADER", code: backdropShader },
+    { name: "inline: composite_filter.rs::FRAGMENT_FILTER_WGSL", code: fragFilterShader },
+  ];
+}
 
 const releaseDir = process.env.QLIE_RELEASE_DIR
   ? path.resolve(process.env.QLIE_RELEASE_DIR)
@@ -292,6 +415,7 @@ test("boots built QLIE WebGPU/WebGL2 worker on synthetic FilePackVer1.0 fixture"
   const page = await browser.newPage();
   const pageErrors = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const cdpMonitor = await attachCdpWebGpuErrorMonitor(page);
   try {
     await page.goto(baseUrl, { waitUntil: "networkidle" });
     const result = await page.evaluate((files) => globalThis.__bootTest(files), fixtureFiles);
@@ -299,6 +423,7 @@ test("boots built QLIE WebGPU/WebGL2 worker on synthetic FilePackVer1.0 fixture"
     assert.equal(result.crossOriginIsolated, true);
     assert.deepEqual(result.errors, []);
     assert.deepEqual(pageErrors, []);
+    assert.deepEqual(cdpMonitor.errors, []);
     assert.ok(result.frames >= 2, `expected >= 2 rendered frames, got ${result.frames}`);
     assert.deepEqual(result.size, { width: 640, height: 480 });
     assert.ok(result.shotSize > 0, `expected non-empty PNG screenshot, got ${result.shotSize}`);
@@ -311,7 +436,97 @@ test("boots built QLIE WebGPU/WebGL2 worker on synthetic FilePackVer1.0 fixture"
     assert.equal(result.diagnostics?.textHookLoaded, false);
     assert.equal(result.diagnostics?.textHookHits, 0);
   } finally {
+    await cdpMonitor.close();
     await page.close();
+  }
+});
+
+test("compiles all QLIE-2D WGSL shaders cleanly under WebGPU Tint when navigator.gpu is available", async () => {
+  const shaderCases = await loadQlie2dShaderCases();
+  let hasDri = false;
+  try {
+    await access("/dev/dri/renderD128", fsConstants.R_OK | fsConstants.W_OK);
+    hasDri = true;
+  } catch {
+    hasDri = false;
+  }
+
+  let gpuBrowser = null;
+  try {
+    if (hasDri) {
+      try {
+        gpuBrowser = await chromium.launch({
+          headless: true,
+          ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}),
+          args: [
+            "--ignore-gpu-blocklist",
+            "--use-gl=angle",
+            "--use-angle=vulkan",
+            "--enable-features=Vulkan",
+            "--enable-webgl",
+            "--autoplay-policy=no-user-gesture-required",
+          ],
+        });
+      } catch {
+        gpuBrowser = null;
+      }
+    }
+    const targetBrowser = gpuBrowser ?? browser;
+    const page = await targetBrowser.newPage();
+    try {
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      const report = await page.evaluate(async (cases) => {
+        if (!navigator.gpu) {
+          return { available: false, reason: "navigator.gpu unavailable", results: [] };
+        }
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) {
+          return { available: false, reason: "no WebGPU adapter", results: [] };
+        }
+        const device = await adapter.requestDevice();
+        const results = [];
+        try {
+          for (const c of cases) {
+            device.pushErrorScope("validation");
+            const mod = device.createShaderModule({ label: c.name, code: c.code });
+            const info = await mod.getCompilationInfo();
+            const validationError = await device.popErrorScope();
+            const errors = info.messages
+              .filter((m) => m.type === "error")
+              .map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`);
+            results.push({
+              name: c.name,
+              errors,
+              validationError: validationError ? validationError.message : null,
+            });
+          }
+        } finally {
+          device.destroy();
+        }
+        return { available: true, reason: null, results };
+      }, shaderCases);
+
+      if (!report.available) {
+        return;
+      }
+      assert.equal(report.results.length, shaderCases.length);
+      for (const r of report.results) {
+        assert.deepEqual(
+          r.errors,
+          [],
+          `WebGPU Tint compilation error(s) in ${r.name}: ${r.errors.join("; ")}`,
+        );
+        assert.equal(
+          r.validationError,
+          null,
+          `WebGPU validation error in ${r.name}: ${r.validationError}`,
+        );
+      }
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await gpuBrowser?.close();
   }
 });
 
