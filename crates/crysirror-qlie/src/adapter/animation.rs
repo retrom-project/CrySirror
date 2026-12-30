@@ -769,22 +769,45 @@ pub(super) fn sample(
     ensure!(selected.is_finite()&&selected>=i32::MIN as f64&&selected<=i32::MAX as f64,"QLIE object selector overflow");
     let selected_object=selected as i32;
     let sample_selector = |field: usize| -> Result<i32> {
+        // Native 0x4ef70c / 0x4f090c clamps resolved bank lookups and
+        // interpolated selector values to 0..=199 while preserving sentinel 255.
+        let clamp_selector = |v: i32| {
+            let v = v.max(0);
+            if v > 199 && v != 255 { 199 } else { v }
+        };
+        let resolve_point = |raw: i32| -> Result<f32> {
+            let v = number(raw)?;
+            if raw >= 0x1000_0000 {
+                Ok(clamp_selector(v.round() as i32) as f32)
+            } else {
+                Ok(v)
+            }
+        };
         let m = a[7];
         if m == 0 || m == 11 || !(0..=21).contains(&m) || a[0] == b[0] {
-            return Ok(number(a[field])?.round() as i32);
+            return Ok(resolve_point(a[field])?.round() as i32);
+        }
+        let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
+        let following = track.frames.get(index + 1).unwrap_or(b);
+        let p0 = resolve_point(previous[field])?;
+        let p1 = resolve_point(a[field])?;
+        let p2 = resolve_point(b[field])?;
+        let p3 = resolve_point(following[field])?;
+        // Preserve uninterpolated constant selectors (e.g. V25 mask == -1 while
+        // `image` animates under mode a[7]). Only active interpolation applies
+        // 0x4f090c's _TRUNC + overshoot clamp.
+        let constant =
+            (p0 == p1 && p1 == p2 && p2 == p3) || (!matches!(m, 2 | 5 | 6 | 9 | 10) && p1 == p2);
+        if constant {
+            return Ok(p1.round() as i32);
         }
         // Native 0x4f1e20 -> 0x4f090c interpolates image (+0x06) and mask
         // (+0x07) indices with mode a[7] / strength a[8], truncates via
         // _TRUNC, clamps < 0 to 0, and clamps > 199 (except sentinel 255)
         // to 199.
-        let value = scalar(field, 7)?;
+        let value = interpolate([p0, p1, p2, p3], m, number(a[8])?.round() as i32)?;
         ensure!(value.is_finite(), "QLIE image selector non-finite");
-        let truncated = (value.trunc() as i32).max(0);
-        Ok(if truncated > 199 && truncated != 255 {
-            199
-        } else {
-            truncated
-        })
+        Ok(clamp_selector(value.trunc() as i32))
     };
     let mut sample = Sample {
         kind: a[1] as u8,
@@ -855,6 +878,9 @@ pub(super) fn sample(
                 (p[0], p[1])
             }
         };
+        // Native 0x4f2870 / 0x4f2a20 / 0x4f2b30 embed literal 3.14159265.
+        #[allow(clippy::approx_constant)]
+        const NATIVE_PI: f64 = 3.14159265;
         let delta = match fn_kind {
             // 0x4f2710: per-frame uniform random in [p0, p1]
             1 => {
@@ -862,9 +888,9 @@ pub(super) fn sample(
                 (f64::from(p[0]) + f64::from(p[1] - p[0]) * noise) as f32
             }
             // 0x4f2830: sin(p0 deg) * p1
-            2 => ((f64::from(p[0]) * (3.14159265 / 180.0)).sin() * f64::from(p[1])) as f32,
+            2 => ((f64::from(p[0]) * (NATIVE_PI / 180.0)).sin() * f64::from(p[1])) as f32,
             // 0x4f287c: cos(p0 deg) * p1
-            3 => ((f64::from(p[0]) * (3.14159265 / 180.0)).cos() * f64::from(p[1])) as f32,
+            3 => ((f64::from(p[0]) * (NATIVE_PI / 180.0)).cos() * f64::from(p[1])) as f32,
             // 0x4f28c8: direct value p0
             4 => p[0],
             // 0x4f2738: stepped deterministic random held for period p2 ms
@@ -887,7 +913,7 @@ pub(super) fn sample(
                 }
             }
             // 0x4f291c / 0x4f2a2c / 0x4f2b3c / 0x4f2c38: periodic waveforms over p2 ms
-            7 | 8 | 9 | 10 => {
+            7..=10 => {
                 let (lo, hi) = range();
                 let period = p[2].round() as i64;
                 let phase = if period > 1 {
@@ -901,12 +927,12 @@ pub(super) fn sample(
                     7 => {
                         let mid = (f64::from(hi) + f64::from(lo)) * 0.5;
                         let half = (f64::from(hi) - f64::from(lo)) * 0.5;
-                        (mid + (phase * 2.0 * 3.14159265).sin() * half) as f32
+                        (mid + (phase * 2.0 * NATIVE_PI).sin() * half) as f32
                     }
                     8 => {
                         let mid = (f64::from(hi) + f64::from(lo)) * 0.5;
                         let half = (f64::from(hi) - f64::from(lo)) * 0.5;
-                        (mid + (phase * 2.0 * 3.14159265).cos() * half) as f32
+                        (mid + (phase * 2.0 * NATIVE_PI).cos() * half) as f32
                     }
                     9 => {
                         let mut u = phase * 2.0;
@@ -1473,6 +1499,78 @@ mod tests {
         let ov = sample(&over_track, 50, &values, &mut rng).unwrap().unwrap();
         assert_eq!(ov.image, 199); // trunc(210) -> clamped to 199
         assert_eq!(ov.mask, 255); // sentinel 255 preserved
+
+        // A constant V25 mask == -1 must stay -1 even while `image` animates
+        // under a[7] != 0 (including after an earlier span with a real mask).
+        let mut v25_prev = [0i32; 115];
+        v25_prev[0] = 0;
+        v25_prev[1] = 10;
+        v25_prev[7] = 1;
+        v25_prev[8] = 100;
+        v25_prev[9] = 0;
+        v25_prev[10] = 2;
+        let mut v25_a = [0i32; 115];
+        v25_a[0] = 100;
+        v25_a[1] = 10;
+        v25_a[7] = 1;
+        v25_a[8] = 100;
+        v25_a[9] = 0;
+        v25_a[10] = -1;
+        let mut v25_b = [0i32; 115];
+        v25_b[0] = 200;
+        v25_b[1] = 10;
+        v25_b[9] = 4;
+        v25_b[10] = -1;
+        let v25_track = Track {
+            name: "V25MaskSentinel".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![v25_prev, v25_a, v25_b],
+        };
+        let v25 = sample(&v25_track, 150, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(v25.image, 2);
+        assert_eq!(v25.mask, -1);
+
+        // Native 0x4ef70c clamps bank-resolved selector lookups (< 0 -> 0,
+        // > 199 && != 255 -> 199, preserving 255) even when a[7] == 0.
+        let mut bank_ext = [0.; 32];
+        bank_ext[0] = 230.0;
+        bank_ext[1] = -5.0;
+        bank_ext[2] = 255.0;
+        let bank_values = Values {
+            external: bank_ext,
+            elapsed: 0,
+            size: [82, 82],
+            canvas: [1280, 720],
+        };
+        let mut bank_key = [0i32; 115];
+        bank_key[1] = 4;
+        bank_key[7] = 0;
+        bank_key[9] = 0x1000_0000; // ext[0] = 230 -> 199
+        bank_key[10] = 0x1000_0001; // ext[1] = -5 -> 0
+        let bank_track = Track {
+            name: "BankClamp".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![bank_key],
+        };
+        let bk = sample(&bank_track, 0, &bank_values, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bk.image, 199);
+        assert_eq!(bk.mask, 0);
+        let mut bank_sentinel = bank_key;
+        bank_sentinel[9] = 0x1000_0002; // ext[2] = 255 -> preserved
+        let bank_sentinel_track = Track {
+            name: "BankSentinel".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![bank_sentinel],
+        };
+        let bs = sample(&bank_sentinel_track, 0, &bank_values, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bs.image, 255);
     }
 
     #[test]
@@ -1599,7 +1697,9 @@ mod tests {
             channel: 0,
             frames: vec![ext_key],
         };
-        let se = sample(&ext_track, 0, &values_hi, &mut rng).unwrap().unwrap();
+        let se = sample(&ext_track, 0, &values_hi, &mut rng)
+            .unwrap()
+            .unwrap();
         assert_eq!(se.position[0], 10.0);
     }
 }

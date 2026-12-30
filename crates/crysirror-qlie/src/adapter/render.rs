@@ -2686,48 +2686,132 @@ fn object_samples_time(o: &Object, now: u64) -> bool {
             }
         }
     }
-    fn motion_has_live_modifier(motion: &animation::Motion) -> bool {
-        motion.layers.iter().any(|track| {
-            track.enabled
-                && track.frames.iter().any(|key| {
-                    (0..4).any(|slot| {
-                        let base = 57 + 8 * slot;
-                        matches!(key[base], 1 | 5 | 7 | 8 | 9 | 10) && key[base + 1] != 0
-                    })
-                })
+    fn track_has_live_modifier(track: &animation::Track) -> bool {
+        track.frames.iter().any(|key| {
+            (0..4).any(|slot| {
+                let base = 57 + 8 * slot;
+                matches!(key[base], 1 | 5 | 7 | 8 | 9 | 10) && key[base + 1] != 0
+            })
         })
+    }
+    fn track_field_dynamic(
+        track: &animation::Track,
+        key: &[i32; 115],
+        field: usize,
+        mod_target: i32,
+    ) -> bool {
+        let mode = key[7];
+        let interpolates = mode != 0
+            && mode != 11
+            && (0..=21).contains(&mode)
+            && track.frames.iter().any(|other| other[field] != key[field]);
+        key[field] >= 0x1000_0000
+            || interpolates
+            || (0..4).any(|slot| {
+                let base = 57 + 8 * slot;
+                key[base] != 0 && key[base + 1] == mod_target
+            })
+    }
+    fn motion_has_live_modifier(
+        bundle: &resources::Bundle,
+        motion_idx: usize,
+        motion: &animation::Motion,
+        clocks: &BTreeMap<usize, animation_clock::Clock>,
+        depth: usize,
+    ) -> bool {
+        let clock = clocks
+            .get(&bundle.id)
+            .filter(|c| (depth == 0 || bundle.id != 0) && c.current_motion() == motion_idx);
+        for (track_idx, track) in motion.layers.iter().enumerate() {
+            let is_common = matches!(track.channel, 1 | 3);
+            let enabled = is_common
+                || clock
+                    .and_then(|c| c.track_enabled(track_idx))
+                    .unwrap_or(track.enabled);
+            if !enabled {
+                continue;
+            }
+            if track_has_live_modifier(track) {
+                return true;
+            }
+            if is_common {
+                continue;
+            }
+            for key in &track.frames {
+                let kind = key[1] as u8;
+                if !matches!(kind, 3 | 4 | 7 | 13 | 20 | 21) {
+                    continue;
+                }
+                if track_field_dynamic(track, key, 9, 1) {
+                    if bundle.images.iter().any(|member| {
+                        member.nested.as_deref().is_some_and(|child| {
+                            bundle_has_live_modifier(child, None, clocks, depth + 1)
+                        })
+                    }) {
+                        return true;
+                    }
+                    continue;
+                }
+                let Some(child) = usize::try_from(key[9])
+                    .ok()
+                    .and_then(|i| bundle.images.get(i))
+                    .and_then(|m| m.nested.as_deref())
+                else {
+                    continue;
+                };
+                let child_motion =
+                    if matches!(kind, 20 | 21) || track_field_dynamic(track, key, 97, 2) {
+                        None
+                    } else {
+                        let requested = usize::try_from(key[97]).unwrap_or(0);
+                        let child_clock = (child.id != bundle.id)
+                            .then(|| clocks.get(&child.id))
+                            .flatten();
+                        Some(child_clock.map_or(requested, |c| c.current_motion()))
+                    };
+                if bundle_has_live_modifier(child, child_motion, clocks, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
     }
     fn bundle_has_live_modifier(
         bundle: &resources::Bundle,
         motion_index: Option<usize>,
+        clocks: &BTreeMap<usize, animation_clock::Clock>,
         depth: usize,
     ) -> bool {
-        if depth >= 8 {
+        if depth >= 8 || bundle.animation.motions.is_empty() {
             return false;
         }
-        let own = match motion_index {
-            Some(idx) => bundle
-                .animation
-                .motions
-                .get(idx)
-                .is_some_and(motion_has_live_modifier),
+        match motion_index {
+            Some(idx) => {
+                let resolved = if idx < bundle.animation.motions.len() {
+                    idx
+                } else {
+                    0
+                };
+                motion_has_live_modifier(
+                    bundle,
+                    resolved,
+                    &bundle.animation.motions[resolved],
+                    clocks,
+                    depth,
+                )
+            }
             None => bundle
                 .animation
                 .motions
                 .iter()
-                .any(motion_has_live_modifier),
-        };
-        own || bundle.images.iter().any(|member| {
-            member
-                .nested
-                .as_deref()
-                .is_some_and(|child| bundle_has_live_modifier(child, None, depth + 1))
-        })
+                .enumerate()
+                .any(|(idx, motion)| motion_has_live_modifier(bundle, idx, motion, clocks, depth)),
+        }
     }
     let has_live_modifier = || {
         o.bundle
             .as_ref()
-            .is_some_and(|b| bundle_has_live_modifier(b, Some(o.motion), 0))
+            .is_some_and(|b| bundle_has_live_modifier(b, Some(o.motion), &o.animation_clocks, 0))
     };
     // An established clock answers for itself: it samples the reader clock only
     // while some track still has a key ahead (or carries a live time-varying
@@ -5952,20 +6036,92 @@ mod frame_dirty_tests {
             object_samples_time(&waving, 1_000),
             "a periodic key modifier must keep sampling the reader clock"
         );
-        // A nested bundle carrying a periodic modifier must also keep sampling
-        // the reader clock even when the parent bundle has stopped at its last key.
-        let mut parent_with_nested = bundle(&[key(0, 0)]);
+        // A nested bundle carrying a periodic modifier must keep sampling the
+        // reader clock when referenced by the active motion, while an idle
+        // motion that does not reference the nested bundle (or selects a static
+        // nested motion) must stay idle.
+        let mut draw_nested_key = key(0, 0);
+        draw_nested_key[1] = 4; // image / nested draw kind
+        draw_nested_key[9] = 1; // nested member at images[1]
+        draw_nested_key[97] = 1; // child motion 1 (waving)
+        let mut draw_plain_key = key(0, 0);
+        draw_plain_key[1] = 4;
+        draw_plain_key[9] = 0; // plain bitmap at images[0]
+        let mut draw_static_nested_key = draw_nested_key;
+        draw_static_nested_key[97] = 0; // child motion 0 (static)
+
+        let mut child_two_motions = bundle(&[key(0, 0)]);
+        child_two_motions.id = 1;
+        Arc::make_mut(&mut child_two_motions.animation)
+            .motions
+            .push(Motion {
+                name: "wave".into(),
+                duration_ms: 1_000,
+                layers: vec![Track {
+                    name: "t".into(),
+                    enabled: true,
+                    channel: 0,
+                    frames: vec![wave_key],
+                }],
+            });
+
+        let mut parent_with_nested = bundle(&[draw_plain_key]);
+        Arc::make_mut(&mut parent_with_nested.animation)
+            .motions
+            .push(Motion {
+                name: "hover_wave".into(),
+                duration_ms: 1_000,
+                layers: vec![Track {
+                    name: "t".into(),
+                    enabled: true,
+                    channel: 0,
+                    frames: vec![draw_nested_key],
+                }],
+            });
+        Arc::make_mut(&mut parent_with_nested.animation)
+            .motions
+            .push(Motion {
+                name: "hover_static".into(),
+                duration_ms: 1_000,
+                layers: vec![Track {
+                    name: "t".into(),
+                    enabled: true,
+                    channel: 0,
+                    frames: vec![draw_static_nested_key],
+                }],
+            });
+        parent_with_nested.images.push(super::resources::Member {
+            name: "plain_base".into(),
+            bytes: Arc::from([]),
+            metadata: serde_json::Value::Null,
+            slot: 0,
+            nested: None,
+            model: None,
+            scene_model: None,
+        });
         parent_with_nested.images.push(super::resources::Member {
             name: "nested_wave".into(),
             bytes: Arc::from([]),
             metadata: serde_json::Value::Null,
-            slot: 0,
-            nested: Some(Box::new(bundle(&[wave_key]))),
+            slot: 1,
+            nested: Some(Box::new(child_two_motions)),
             model: None,
             scene_model: None,
         });
+        let idle_parent = Object {
+            kind: "img".into(),
+            motion: 0,
+            bundle: Some(parent_with_nested.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&parent_with_nested, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            !object_samples_time(&idle_parent, 1_000),
+            "an idle motion not referencing a nested waving bundle must stay idle"
+        );
         let nested_waving = Object {
             kind: "img".into(),
+            motion: 1,
             bundle: Some(parent_with_nested.clone()),
             animation_clocks: BTreeMap::from([(0, played(&parent_with_nested, 1_000, 3))]),
             ..Default::default()
@@ -5973,6 +6129,71 @@ mod frame_dirty_tests {
         assert!(
             object_samples_time(&nested_waving, 1_000),
             "a nested bundle periodic key modifier must keep sampling the reader clock"
+        );
+        let nested_static_motion = Object {
+            kind: "img".into(),
+            motion: 2,
+            bundle: Some(parent_with_nested.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&parent_with_nested, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            !object_samples_time(&nested_static_motion, 1_000),
+            "a nested bundle on an inactive waving motion must stay idle when its active motion is static"
+        );
+        // Common-key tracks (channel 1) sample even with track.enabled == false,
+        // and `lv` overrides on normal tracks must govern modifier sampling.
+        let mut common_wave_bundle = bundle(&[wave_key]);
+        {
+            let track = &mut Arc::make_mut(&mut common_wave_bundle.animation).motions[0].layers[0];
+            track.enabled = false;
+            track.channel = 1;
+        }
+        let common_waving = Object {
+            kind: "img".into(),
+            bundle: Some(common_wave_bundle.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&common_wave_bundle, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            object_samples_time(&common_waving, 1_000),
+            "a channel-1 common-key modifier must sample even when track.enabled is false"
+        );
+        let mut lv_muted_waving = Object {
+            kind: "img".into(),
+            bundle: Some(waving_bundle.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&waving_bundle, 1_000, 3))]),
+            ..Default::default()
+        };
+        lv_muted_waving
+            .animation_clocks
+            .get_mut(&0)
+            .unwrap()
+            .set_track_enabled(Some(0), false);
+        assert!(
+            !object_samples_time(&lv_muted_waving, 1_000),
+            "an lv-disabled waving track must stop sampling"
+        );
+        let mut disabled_wave_bundle = bundle(&[wave_key]);
+        Arc::make_mut(&mut disabled_wave_bundle.animation).motions[0].layers[0].enabled = false;
+        let mut lv_enabled_waving = Object {
+            kind: "img".into(),
+            bundle: Some(disabled_wave_bundle.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&disabled_wave_bundle, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            !object_samples_time(&lv_enabled_waving, 1_000),
+            "a disabled waving track must stay idle before lv enables it"
+        );
+        lv_enabled_waving
+            .animation_clocks
+            .get_mut(&0)
+            .unwrap()
+            .set_track_enabled(Some(0), true);
+        assert!(
+            object_samples_time(&lv_enabled_waving, 1_000),
+            "an lv-enabled waving track must sample the reader clock"
         );
         // `lv` writes only the clock; the fingerprint must still see it.
         let mut muted = Object {
