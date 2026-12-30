@@ -263,89 +263,94 @@ pub fn detect_and_mount(
         false,
     )?;
 
-    // Probe EVB containers (base .exe/.evb).
-    // Third-party wrapper EXEs (e.g. fan-CN Enigma launchers) may have non-standard EVB
-    // headers; treat EVB failures as non-fatal whenever base FilePack archives opened cleanly.
+    // Probe base EVB containers ONLY when base FilePack archives did not already
+    // supply `startup.s` (standalone EVB-only distributions). When base `.pack`
+    // archives already provide a complete installation, sibling EVB wrapper EXEs
+    // are third-party patch launchers isolated by Retrom under `.retrom/patches/`
+    // and must never leak into `original` (`overlayRoots = []`) or cross-leak
+    // across launch schemes.
     let mut evb_error: Option<anyhow::Error> = None;
-    if let Some(evb) = &evb_format {
-        let mut evb_candidates: Vec<(&HostFile, String)> = base_files
-            .iter()
-            .copied()
-            .filter_map(|f| {
-                let norm = normalize_rel(&f.path);
-                if norm.contains('/') {
-                    return None;
-                }
-                let lower = norm.to_ascii_lowercase();
-                let is_evb_ext = lower.ends_with(".evb")
-                    || (lower.ends_with(".exe") && !is_tool_exe(&norm));
-                is_evb_ext.then_some((f, norm))
-            })
-            .collect();
-        evb_candidates.sort_by_key(|(_, n)| n.to_ascii_lowercase());
-        for (host, rel_source) in evb_candidates {
-            let probe = match evb.probe(host.reader.as_ref()) {
-                Ok(p) => p,
-                Err(err) => {
-                    log::warn!("QLIE skipping unprobable EVB candidate {rel_source}: {err:#}");
-                    if evb_error.is_none() {
-                        evb_error = Some(err);
+    if !assets.contains_key("startup.s") {
+        if let Some(evb) = &evb_format {
+            let mut evb_candidates: Vec<(&HostFile, String)> = base_files
+                .iter()
+                .copied()
+                .filter_map(|f| {
+                    let norm = normalize_rel(&f.path);
+                    if norm.contains('/') {
+                        return None;
                     }
-                    continue;
-                }
-            };
-            if probe.confidence == 0 {
-                continue;
-            }
-            cx.source_name = Some(rel_source.clone());
-            let archive = match evb.open(host.reader.clone(), &cx) {
-                Ok(a) => a,
-                Err(err) => {
-                    log::warn!("QLIE skipping unreadable EVB container {rel_source}: {err:#}");
-                    if evb_error.is_none() {
-                        evb_error = Some(err);
+                    let lower = norm.to_ascii_lowercase();
+                    let is_evb_ext = lower.ends_with(".evb")
+                        || (lower.ends_with(".exe") && !is_tool_exe(&norm));
+                    is_evb_ext.then_some((f, norm))
+                })
+                .collect();
+            evb_candidates.sort_by_key(|(_, n)| n.to_ascii_lowercase());
+            for (host, rel_source) in evb_candidates {
+                let probe = match evb.probe(host.reader.as_ref()) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        log::warn!("QLIE skipping unprobable EVB candidate {rel_source}: {err:#}");
+                        if evb_error.is_none() {
+                            evb_error = Some(err);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            opened_evbs += 1;
-            for entry in archive.entries() {
-                let path = entry.path.replace('\\', "/");
-                let lower = path.to_ascii_lowercase();
-                if [".exe", ".dll", ".bat", ".cmd", ".pdb", ".rar", ".zip", ".7z"]
-                    .iter()
-                    .any(|ext| lower.ends_with(ext))
-                {
-                    continue;
-                }
-                let Ok(logical) = crysirror_qlie::program::canonical(&path) else {
-                    continue;
                 };
-                ensure!(
-                    assets.len() < MAX_CATALOG_ASSETS,
-                    "QLIE resource catalog limit"
-                );
-                insert_asset_with_encoding_aliases(&mut assets, logical.clone(), path);
-                if logical == "system/etc/game.txt" {
-                    if let Ok(reader) = archive.open(entry.id, &cx) {
-                        if let Ok(raw) = crysirror_resource::read_all(reader.as_ref(), 65536) {
-                            if let Ok(decoded) = crysirror_qlie::program::decode_text(&raw) {
-                                settings = Some(decoded);
+                if probe.confidence == 0 {
+                    continue;
+                }
+                cx.source_name = Some(rel_source.clone());
+                let archive = match evb.open(host.reader.clone(), &cx) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        log::warn!("QLIE skipping unreadable EVB container {rel_source}: {err:#}");
+                        if evb_error.is_none() {
+                            evb_error = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                opened_evbs += 1;
+                for entry in archive.entries() {
+                    let path = entry.path.replace('\\', "/");
+                    let lower = path.to_ascii_lowercase();
+                    if [".exe", ".dll", ".bat", ".cmd", ".pdb", ".rar", ".zip", ".7z"]
+                        .iter()
+                        .any(|ext| lower.ends_with(ext))
+                    {
+                        continue;
+                    }
+                    let Ok(logical) = crysirror_qlie::program::canonical(&path) else {
+                        continue;
+                    };
+                    ensure!(
+                        assets.len() < MAX_CATALOG_ASSETS,
+                        "QLIE resource catalog limit"
+                    );
+                    insert_asset_with_encoding_aliases(&mut assets, logical.clone(), path);
+                    if logical == "system/etc/game.txt" {
+                        if let Ok(reader) = archive.open(entry.id, &cx) {
+                            if let Ok(raw) = crysirror_resource::read_all(reader.as_ref(), 65536) {
+                                if let Ok(decoded) = crysirror_qlie::program::decode_text(&raw) {
+                                    settings = Some(decoded);
+                                }
                             }
                         }
-                    }
-                } else if logical == "system/etc/game.dat" {
-                    if let Ok(reader) = archive.open(entry.id, &cx) {
-                        if let Ok(raw) = crysirror_resource::read_all(reader.as_ref(), 65536) {
-                            if let Ok(decoded) = crysirror_qlie::program::decode_text(&raw) {
-                                legacy_settings = Some(decoded);
+                    } else if logical == "system/etc/game.dat" {
+                        if let Ok(reader) = archive.open(entry.id, &cx) {
+                            if let Ok(raw) = crysirror_resource::read_all(reader.as_ref(), 65536) {
+                                if let Ok(decoded) = crysirror_qlie::program::decode_text(&raw) {
+                                    legacy_settings = Some(decoded);
+                                }
                             }
                         }
                     }
                 }
+                let mount = Arc::new(ArchiveMount::new(archive, cx.clone())?);
+                base_archive_layers.push(AssetLayer::archive(rel_source, mount));
             }
-            let mount = Arc::new(ArchiveMount::new(archive, cx.clone())?);
-            base_archive_layers.push(AssetLayer::archive(rel_source, mount));
         }
     }
 

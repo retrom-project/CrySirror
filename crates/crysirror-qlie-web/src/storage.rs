@@ -653,12 +653,18 @@ impl ClientStorage for WebClientStorage {
         match mount {
             Mount::Asset => {
                 let norm = normalize_rel(relative);
+                let mut dir_meta = None;
                 for layer in &self.layers {
                     if let Some(meta) = layer.metadata(&norm)? {
-                        return Ok(Some(meta));
+                        if !meta.is_directory {
+                            return Ok(Some(meta));
+                        }
+                        if dir_meta.is_none() {
+                            dir_meta = Some(meta);
+                        }
                     }
                 }
-                Ok(None)
+                Ok(dir_meta)
             }
             Mount::Save | Mount::Cache => {
                 let store = self

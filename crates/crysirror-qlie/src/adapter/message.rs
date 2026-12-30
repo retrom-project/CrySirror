@@ -362,6 +362,22 @@ fn glyphs(
         .as_ref()
         .map(|m| m.line_height.clamp(1.0, 512.0))
         .unwrap_or(em);
+    // Per-glyph CJK fallback chain: when an overlay or game-bundled font lacks a
+    // glyph (glyph_id == 0), fall back to `"default"` / `"crysirror-fallback"`
+    // per character instead of rendering tofu (`□`).
+    let mut fallback_fonts: Vec<(String, Option<crysirror_core::service::OutlineEmMetrics>)> =
+        Vec::new();
+    if let Some(lib) = library {
+        for cand in ["default", "crysirror-fallback"] {
+            if cand != message.style.font
+                && !fallback_fonts.iter().any(|(a, _)| a == cand)
+                && lib.resolve_alias(cand).ok().flatten().as_deref() == Some(cand)
+            {
+                let metrics = lib.outline_em_metrics(cand, em).ok();
+                fallback_fonts.push((cand.to_owned(), metrics));
+            }
+        }
+    }
     let mut remaining = text;
     while !remaining.is_empty() {
         let cursor = message.cursor.clone();
@@ -384,16 +400,36 @@ fn glyphs(
             {
                 return Ok(());
             }
-            let ascent = match &em_metrics {
-                Some(m) => m.typographic_ascent,
-                None => h.font_metrics(&message.style.font, em, glyph.character)?.ascent,
-            };
             let image = message.pictures.image(
                 glyph.character,
                 glyph.position,
                 message.style.size,
                 message.style.color,
             );
+            let mut chosen_font = message.style.font.as_str();
+            let mut chosen_em = em_metrics.as_ref();
+            if image.is_none()
+                && !fallback_fonts.is_empty()
+                && !glyph.character.is_whitespace()
+                && !glyph.character.is_control()
+                && let Some(lib) = library
+                && lib.glyph_id(chosen_font, glyph.character).is_ok_and(|id| id == 0)
+            {
+                for (fb_alias, fb_em) in &fallback_fonts {
+                    if lib.glyph_id(fb_alias, glyph.character).is_ok_and(|id| id != 0) {
+                        chosen_font = fb_alias.as_str();
+                        chosen_em = fb_em.as_ref();
+                        break;
+                    }
+                }
+            }
+            let glyph_raster_size = chosen_em
+                .map(|m| m.line_height.clamp(1.0, 512.0))
+                .unwrap_or(raster_size);
+            let ascent = match chosen_em {
+                Some(m) => m.typographic_ascent,
+                None => h.font_metrics(chosen_font, em, glyph.character)?.ascent,
+            };
             let style = if let Some(mut style) = message.style.glyph_style {
                 style.bold = effective_bold;
                 style.underline = underline;
@@ -411,10 +447,10 @@ fn glyphs(
             message.glyphs.push(PositionedGlyph {
                 image,
                 style,
-                font: Some(message.style.font.clone()),
+                font: Some(chosen_font.to_owned()),
                 character: glyph.character,
                 baseline: [glyph.position[0] as f32, glyph.position[1] as f32 + ascent],
-                size: Some(raster_size),
+                size: Some(glyph_raster_size),
                 color: Some(message.style.color),
                 bold: Some(effective_bold),
                 horizontal_scale: Some(cell_w as f32 / em),
@@ -1646,6 +1682,91 @@ mod tests {
         .unwrap();
         assert!((msg.glyphs[0].size.unwrap() - 33.6).abs() < 0.01);
         assert!((msg.glyphs[0].baseline[1] - 24.0 * 0.88).abs() < 0.01);
+    }
+
+    #[test]
+    fn per_glyph_cjk_fallback_selects_crysirror_fallback_for_missing_glyphs() {
+        struct FallbackFontLib;
+        impl crysirror_core::service::FontLibrary for FallbackFontLib {
+            fn begin(
+                &self,
+                _: crysirror_core::service::FontLoadSpec,
+            ) -> CoreResult<crysirror_core::service::FontJob> {
+                Err(Error::Unsupported("test"))
+            }
+            fn status(
+                &self,
+                _: crysirror_core::service::FontJob,
+            ) -> CoreResult<crysirror_core::service::FontLoadState> {
+                Err(Error::Unsupported("test"))
+            }
+            fn resolve(&self, _: &str) -> CoreResult<Option<crysirror_core::service::FontInfo>> {
+                Ok(None)
+            }
+            fn resolve_alias(&self, name: &str) -> CoreResult<Option<String>> {
+                Ok(matches!(name, "default" | "crysirror-fallback").then(|| name.to_owned()))
+            }
+            fn glyph_id(&self, alias: &str, ch: char) -> CoreResult<u32> {
+                Ok(match (alias, ch) {
+                    ("default", '中') => 42,
+                    ("default", _) => 0,
+                    ("crysirror-fallback", _) => 99,
+                    _ => 0,
+                })
+            }
+            fn is_loaded(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+            fn release_job(&self, _: crysirror_core::service::FontJob) -> CoreResult<()> {
+                Ok(())
+            }
+            fn release_font(&self, _: crysirror_core::service::FontHandle) -> CoreResult<()> {
+                Ok(())
+            }
+            fn outline_em_metrics(
+                &self,
+                alias: &str,
+                em: f32,
+            ) -> CoreResult<crysirror_core::service::OutlineEmMetrics> {
+                let scale = if alias == "crysirror-fallback" { 1.25 } else { 1.4 };
+                Ok(crysirror_core::service::OutlineEmMetrics {
+                    line_height: em * scale,
+                    ascent: em,
+                    typographic_ascent: em * 0.85,
+                    typographic_descent: em * 0.15,
+                    cell_ascent: em,
+                    cell_descent: em * 0.2,
+                })
+            }
+        }
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> CoreResult<Vec<u8>> { Err(Error::NotFound) }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> CoreResult<()> { Ok(()) }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 { 0 }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> CoreResult<()> { Ok(()) }
+        }
+
+        let mut msg = Message::new(1, [400, 100]);
+        msg.style.size = [24, 24];
+        let lib = FallbackFontLib;
+        markup_with_patch(
+            Default::default(),
+            &NoopHost,
+            Some(&lib),
+            &mut msg,
+            "中あ",
+            &BTreeMap::new(),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(msg.glyphs.len(), 2);
+        assert_eq!(msg.glyphs[0].font.as_deref(), Some("default"));
+        assert!((msg.glyphs[0].size.unwrap() - 33.6).abs() < 0.01);
+        assert_eq!(msg.glyphs[1].font.as_deref(), Some("crysirror-fallback"));
+        assert!((msg.glyphs[1].size.unwrap() - 30.0).abs() < 0.01);
     }
 
     #[test]

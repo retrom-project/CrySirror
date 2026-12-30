@@ -841,16 +841,16 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
-    fn make_fp10_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn make_fp10_pack_raw(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut payload = Vec::new();
         let mut table = Vec::new();
-        for (name, plain) in entries {
+        for &(encoded_name, plain) in entries {
             let mut data = plain.to_vec();
             crysirror_resource::lane_feedback::encrypt(&mut data, 0);
             let n = data.len() as u32;
-            let seed = (0xc4u8 ^ 0x3e).wrapping_add(name.len() as u8);
-            table.extend((name.len() as u16).to_le_bytes());
-            table.extend(name.bytes().enumerate().map(|(index, byte)| {
+            let seed = (0xc4u8 ^ 0x3e).wrapping_add(encoded_name.len() as u8);
+            table.extend((encoded_name.len() as u16).to_le_bytes());
+            table.extend(encoded_name.iter().copied().enumerate().map(|(index, byte)| {
                 let i = (index + 1) as u8;
                 byte ^ (i ^ seed).wrapping_add(i)
             }));
@@ -866,6 +866,11 @@ mod tests {
         payload.extend((entries.len() as u32).to_le_bytes());
         payload.extend(offset.to_le_bytes());
         payload
+    }
+
+    fn make_fp10_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let raw: Vec<(&[u8], &[u8])> = entries.iter().map(|&(n, d)| (n.as_bytes(), d)).collect();
+        make_fp10_pack_raw(&raw)
     }
 
     fn host_file(path: &str, bytes: Vec<u8>) -> HostFile {
@@ -1170,5 +1175,131 @@ mod tests {
             .expect("valid text hook");
         assert!(parsed.font_priority());
         assert!(parsed.needs_ext_cjk());
+    }
+
+    fn make_uncompressed_evb(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn encode_node(name: &str, kind: u8, children: u32, meta: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+            body.extend_from_slice(&0u32.to_le_bytes()); // level
+            body.extend_from_slice(&children.to_le_bytes());
+            for u in name.encode_utf16() {
+                body.extend_from_slice(&u.to_le_bytes());
+            }
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.push(kind);
+            body.extend_from_slice(meta);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"EVB\0");
+        out.extend_from_slice(&64u32.to_le_bytes());
+        out.resize(64, 0);
+        // Main root node (kind 0, 1 child: %DEFAULT FOLDER%)
+        out.extend_from_slice(&encode_node("", 0, 1, &[]));
+        // %DEFAULT FOLDER% directory node (kind 3, N children, 29-byte dir meta)
+        out.extend_from_slice(&encode_node("%DEFAULT FOLDER%", 3, entries.len() as u32, &[0u8; 29]));
+        for &(name, data) in entries {
+            let mut meta = vec![0u8; 49];
+            meta[2..10].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            let mlen = meta.len();
+            meta[mlen - 8..].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(&encode_node(name, 2, 0, &meta));
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[test]
+    fn base_evb_wrapper_exe_does_not_leak_when_base_filepack_has_startup() {
+        let data0 = make_fp10_pack_raw(&[
+            (b"startup.s", b"\\end\n"),
+            (b"system/etc/game.txt", b"ScreenWidth=1280\r\nScreenHeight=720\r\n"),
+            // CP932 bytes for "scenario/本編/w01.s" (0x96 0x7b 0x95 0xd2).
+            (b"scenario/\x96\x7b\x95\xd2/w01.s", b"; original jp\n"),
+            (b"avg/uppermenu/button_s.b", b"ABMP-BASE"),
+        ]);
+        let sibling_evb = make_uncompressed_evb(&[("startup.s", b"; leaked evb\n")]);
+        let table = HostFileTable::new(vec![
+            host_file("GameData/Data0.pack", data0),
+            host_file("patch_cn.exe", sibling_evb),
+            host_file(
+                ".retrom/patches/patch_cn.exe/scenario/杮曇/w01.s",
+                b"; overlay cn gbk path\n".to_vec(),
+            ),
+            host_file(
+                ".retrom/patches/patch_cn.exe/Movie/tum_ed.ogv",
+                b"OggS-overlay-ed".to_vec(),
+            ),
+            host_file(
+                ".retrom/patches/patch_cn.exe/avg/uppermenu/button_s.b/button_s#0.dat",
+                b"unpacked-part".to_vec(),
+            ),
+        ]);
+
+        // 1. Original launch (`overlay_roots = []`): ZERO leak from sibling EVB or `.retrom/`.
+        let orig = detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+        assert_eq!(orig.evb_count, 0);
+        assert_eq!(
+            orig.storage
+                .read(&VfsPath::new(Mount::Asset, "startup.s").unwrap())
+                .unwrap(),
+            b"\\end\n"
+        );
+        assert_eq!(
+            orig.storage
+                .read(&VfsPath::new(Mount::Asset, "scenario/本編/w01.s").unwrap())
+                .unwrap(),
+            b"; original jp\n"
+        );
+
+        // 2. Patched launch: GBK-mojibake overlay path shadows base CP932 script,
+        // Movie/tum_ed.ogv is mounted, unpacked `button_s.b/` dir does not mask base
+        // file `button_s.b` in `metadata()`, and QlieVm catalog validation passes.
+        let cfg = LaunchConfig {
+            overlay_roots: vec![".retrom/patches/patch_cn.exe".into()],
+            gbk_wrappers: Some(true),
+            ..Default::default()
+        };
+        let patched = detect_and_mount(&table, &cfg, vec![], None).unwrap();
+        assert_eq!(patched.evb_count, 0);
+        let assets = patched.project.clients[0].config["assets"]
+            .as_object()
+            .expect("assets map");
+        assert_eq!(
+            assets.get("scenario/本編/w01.s").and_then(|v| v.as_str()),
+            Some("scenario/杮曇/w01.s")
+        );
+        assert_eq!(
+            assets.get("movie/tum_ed.ogv").and_then(|v| v.as_str()),
+            Some("Movie/tum_ed.ogv")
+        );
+        assert_eq!(
+            patched
+                .storage
+                .read(&VfsPath::new(Mount::Asset, "scenario/杮曇/w01.s").unwrap())
+                .unwrap(),
+            b"; overlay cn gbk path\n"
+        );
+        let btn_meta = patched
+            .storage
+            .metadata(Mount::Asset, "avg/uppermenu/button_s.b")
+            .unwrap()
+            .expect("base button_s.b metadata");
+        assert!(!btn_meta.is_directory);
+        assert_eq!(
+            patched
+                .storage
+                .read(&VfsPath::new(Mount::Asset, "avg/uppermenu/button_s.b").unwrap())
+                .unwrap(),
+            b"ABMP-BASE"
+        );
+        let vm_cfg: crysirror_qlie::adapter::Config =
+            serde_json::from_value(patched.project.clients[0].config.clone()).unwrap();
+        crysirror_qlie::adapter::QlieVm::new(ClientId(1), vm_cfg)
+            .expect("QlieVm catalog validation with GBK-mojibake overlay");
     }
 }
