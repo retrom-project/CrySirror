@@ -2686,12 +2686,29 @@ fn object_samples_time(o: &Object, now: u64) -> bool {
             }
         }
     }
+    let has_live_modifier = || {
+        o.bundle
+            .as_ref()
+            .and_then(|b| b.animation.motions.get(o.motion))
+            .is_some_and(|motion| {
+                motion.layers.iter().any(|track| {
+                    track.enabled
+                        && track.frames.iter().any(|key| {
+                            (0..4).any(|slot| {
+                                let base = 57 + 8 * slot;
+                                matches!(key[base], 1 | 5 | 7 | 8 | 9 | 10) && key[base + 1] != 0
+                            })
+                        })
+                })
+            })
+    };
     // An established clock answers for itself: it samples the reader clock only
-    // while some track still has a key ahead. A clock that merely exists is not
-    // sampling — the first draw creates one for every animation object, and
-    // treating that as time-dependent rebuilt the whole scene every frame.
+    // while some track still has a key ahead (or carries a live time-varying
+    // key modifier). A clock that merely exists is not sampling — the first
+    // draw creates one for every animation object, and treating that as
+    // time-dependent rebuilt the whole scene every frame.
     if !o.animation_clocks.is_empty() {
-        return o.animation_clocks.values().any(|clock| clock.sampling());
+        return o.animation_clocks.values().any(|clock| clock.sampling()) || has_live_modifier();
     }
     let Some(bundle) = &o.bundle else {
         return false;
@@ -2703,7 +2720,7 @@ fn object_samples_time(o: &Object, now: u64) -> bool {
             (track.enabled && track.frames.len() > 1)
                 || track.frames.iter().any(|key| key[52] != 0)
         })
-    })
+    }) || has_live_modifier()
 }
 
 /// Per-object digest inputs: every object field the rebuild reads. A field
@@ -5890,6 +5907,23 @@ mod frame_dirty_tests {
             object_frame_inputs(&running, 500, 1, &channels),
             object_frame_inputs(&running, 516, 2, &channels),
             "a running motion must move the fingerprint"
+        );
+        // A single-key track with a periodic modifier (fn=7 sine wave, target=13 pos.x)
+        // must keep sampling the reader clock even though its clock has no key ahead.
+        let mut wave_key = key(0, 0);
+        wave_key[57] = 7;
+        wave_key[58] = 13;
+        wave_key[63] = 1000;
+        let waving_bundle = bundle(&[wave_key]);
+        let waving = Object {
+            kind: "img".into(),
+            bundle: Some(bundle(&[wave_key])),
+            animation_clocks: BTreeMap::from([(0, played(&waving_bundle, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            object_samples_time(&waving, 1_000),
+            "a periodic key modifier must keep sampling the reader clock"
         );
         // `lv` writes only the clock; the fingerprint must still see it.
         let mut muted = Object {
