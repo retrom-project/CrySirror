@@ -4,5 +4,6 @@
 pub mod malie;
 pub mod override_table;
 pub mod qlie;
+pub mod retrom_text_hook;
 pub mod siglus;
 pub mod vntextpatch;
