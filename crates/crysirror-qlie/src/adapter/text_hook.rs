@@ -359,6 +359,13 @@ fn split_voice_display_speaker(speaker: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+fn strip_speaker_brackets(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('\u{3010}')
+        .and_then(|rest| rest.strip_suffix('\u{3011}'))
+        .unwrap_or(t)
+}
+
 /// Translates a speaker field (e.g. from `log` col 0 or inside `【...】`),
 /// preserving any `VoiceAlias＠` prefix so voice lookup/replay stays intact.
 pub(super) fn translate_speaker_field(hook: &RetromTextHook, raw: &str) -> Option<String> {
@@ -370,15 +377,45 @@ pub(super) fn translate_speaker_field(hook: &RetromTextHook, raw: &str) -> Optio
         return None;
     }
     if let Some((voice, delim, disp)) = split_voice_display_speaker(trimmed) {
-        if is_already_translated_qlie(hook, disp) {
+        // QLIE `Misc_NameDivide` treats `Voice＠none` as a hidden-nameplate
+        // sentinel for voiced monologues; never overwrite `none`.
+        if disp.eq_ignore_ascii_case("none") || is_already_translated_qlie(hook, disp) {
             return None;
         }
-        let mapped = hook
-            .resolve_speaker(disp)
-            .or_else(|| hook.resolve_speaker(voice))?;
-        return Some(format!("{leading}{voice}{delim}{mapped}{trailing}"));
+        // Only translate the display portion (or an exact `by_text` entry for
+        // the full `Voice＠Display` token), never falling back to `voice` which
+        // would spoil mystery display aliases such as `【羽衣野　真穂＠対戦相手の少女】`
+        // or `【アリス＠？？？】`.
+        if let Some(mapped) = hook.resolve_speaker(disp) {
+            return Some(format!("{leading}{voice}{delim}{mapped}{trailing}"));
+        }
+        if let Some(full) = hook
+            .lookup_by_text(trimmed)
+            .or_else(|| hook.lookup_by_text(&format!("\u{3010}{trimmed}\u{3011}")))
+        {
+            let full_inner = strip_speaker_brackets(&full);
+            if full_inner.contains('\u{ff20}') || full_inner.contains('@') {
+                return Some(format!("{leading}{full_inner}{trailing}"));
+            }
+            return Some(format!("{leading}{voice}{delim}{full_inner}{trailing}"));
+        }
+        if let Some(bracketed) = hook.lookup_by_text(&format!("\u{3010}{disp}\u{3011}")) {
+            let mapped = strip_speaker_brackets(&bracketed);
+            return Some(format!("{leading}{voice}{delim}{mapped}{trailing}"));
+        }
+        return None;
     }
-    hook.resolve_speaker(raw)
+    if let Some(mapped) = hook.resolve_speaker(raw) {
+        return Some(mapped);
+    }
+    // Flat-kv MTool packs may only populate `by_text["【Speaker】"]`.
+    if !trimmed.starts_with('\u{3010}')
+        && let Some(bracketed) = hook.lookup_by_text(&format!("\u{3010}{trimmed}\u{3011}"))
+    {
+        let mapped = strip_speaker_brackets(&bracketed);
+        return Some(format!("{leading}{mapped}{trailing}"));
+    }
+    None
 }
 
 fn translate_core_plain_or_quoted(hook: &RetromTextHook, core: &str) -> Option<String> {
@@ -863,20 +900,29 @@ pub(super) fn translate_scenario_instruction(
         && !inner.contains('\u{3011}')
     {
         if let Some((voice, delim, disp)) = split_voice_display_speaker(inner) {
+            // Preserve QLIE's `【Voice＠none】` hidden-nameplate sentinel on voiced monologues.
+            if disp.eq_ignore_ascii_case("none") {
+                return None;
+            }
             let mapped = hook
                 .resolve_scoped_by_id(script, &line_id)
-                .map(|m| {
-                    let t = m.trim();
-                    t.strip_prefix('\u{3010}')
-                        .and_then(|s| s.strip_suffix('\u{3011}'))
-                        .unwrap_or(t)
-                        .to_owned()
-                })
+                .map(|m| strip_speaker_brackets(m).to_owned())
                 .or_else(|| {
                     (!is_already_translated_qlie(hook, disp))
                         .then(|| {
                             hook.resolve_speaker(disp)
-                                .or_else(|| hook.resolve_speaker(voice))
+                                .or_else(|| {
+                                    hook.lookup_by_text(trimmed)
+                                        .map(|m| strip_speaker_brackets(&m).to_owned())
+                                })
+                                .or_else(|| {
+                                    hook.lookup_by_text(inner)
+                                        .map(|m| strip_speaker_brackets(&m).to_owned())
+                                })
+                                .or_else(|| {
+                                    hook.lookup_by_text(&format!("\u{3010}{disp}\u{3011}"))
+                                        .map(|m| strip_speaker_brackets(&m).to_owned())
+                                })
                         })
                         .flatten()
                 })?;
@@ -889,16 +935,15 @@ pub(super) fn translate_scenario_instruction(
         }
         let mapped = hook
             .resolve_scoped_by_id(script, &line_id)
-            .map(|m| {
-                let t = m.trim();
-                t.strip_prefix('\u{3010}')
-                    .and_then(|s| s.strip_suffix('\u{3011}'))
-                    .unwrap_or(t)
-                    .to_owned()
-            })
+            .map(|m| strip_speaker_brackets(m).to_owned())
             .or_else(|| {
                 (!is_already_translated_qlie(hook, inner))
-                    .then(|| hook.resolve_speaker(inner))
+                    .then(|| {
+                        hook.resolve_speaker(inner).or_else(|| {
+                            hook.lookup_by_text(trimmed)
+                                .map(|m| strip_speaker_brackets(&m).to_owned())
+                        })
+                    })
                     .flatten()
             })?;
         let formatted = format!("\u{3010}{mapped}\u{3011}");
@@ -1209,7 +1254,11 @@ mod tests {
     fn scenario_line_disambiguates_by_id_translates_select_and_protects_control_lines() {
         let hook = build_hook(
             TEXT_HOOK_FLAG_FONT_PRIORITY,
-            &[("アリス", "爱丽丝"), ("枚方初音", "枚方初音（译）")],
+            &[
+                ("アリス", "爱丽丝"),
+                ("枚方初音", "枚方初音（译）"),
+                ("対戦相手の少女", "对手少女"),
+            ],
             &[
                 ("scenario/01.s#3", "「第一次沉默」"),
                 ("scenario/01.s\05", "「第二次沉默」"),
@@ -1220,6 +1269,7 @@ mod tests {
                 ("「……」", "「默认沉默」"),
                 ("店の仕事を優先する", "优先店里的工作"),
                 ("ほのかの看病をしにいく", "去照顾穗乃香"),
+                ("【舞原　友紘】", "【舞原 友纮】"),
             ],
         );
 
@@ -1232,8 +1282,11 @@ mod tests {
             "^iload,BG1,bg_room.png\n",     // line 6 -> non-select macro untouched
             "^select,食堂へ行く,教室に残る\n", // line 7 -> by_id #7:0 / #7:1
             "^select,0,,ほのかの看病をしにいく,店の仕事を優先する\n", // line 8 -> timeout arg preserved
-            "【アリス＠アリス表示】\n",      // line 9 -> voice alias preserved
-            "「……」\n",                    // line 10 -> by_text fallback
+            "【アリス＠none】\n",            // line 9 -> voiced monologue sentinel untouched
+            "【アリス＠？？？】\n",          // line 10 -> mystery alias must not be spoiled
+            "【アリス＠対戦相手の少女】\n",   // line 11 -> display alias translated, voice preserved
+            "【舞原　友紘】\n",              // line 12 -> flat-kv by_text["【Speaker】"] matched
+            "「……」\n",                    // line 13 -> by_text fallback
         );
         let program = Program::parse_text("scenario/01.s", src).unwrap();
 
@@ -1256,8 +1309,35 @@ mod tests {
             translated[6].as_deref(),
             Some("^select,0,,去照顾穗乃香,优先店里的工作")
         );
-        assert_eq!(translated[7].as_deref(), Some("【アリス＠爱丽丝】"));
-        assert_eq!(translated[8].as_deref(), Some("「默认沉默」"));
+        assert_eq!(
+            translated[7], None,
+            "【Voice＠none】 hidden-nameplate sentinel must never be overwritten"
+        );
+        assert_eq!(
+            translated[8], None,
+            "untranslated mystery alias must not be spoiled by voice speaker fallback"
+        );
+        assert_eq!(
+            translated[9].as_deref(),
+            Some("【アリス＠对手少女】")
+        );
+        assert_eq!(
+            translated[10].as_deref(),
+            Some("【舞原 友纮】")
+        );
+        assert_eq!(translated[11].as_deref(), Some("「默认沉默」"));
+
+        // Speaker field (backlog / inline) enforces the exact same sentinel, non-spoiler, and flat-kv rules.
+        assert_eq!(translate_speaker_field(&hook, "枚方初音＠none"), None);
+        assert_eq!(translate_speaker_field(&hook, "アリス＠？？？"), None);
+        assert_eq!(
+            translate_speaker_field(&hook, "アリス＠対戦相手の少女").as_deref(),
+            Some("アリス＠对手少女")
+        );
+        assert_eq!(
+            translate_speaker_field(&hook, "舞原　友紘").as_deref(),
+            Some("舞原 友纮")
+        );
     }
 
     struct MockFonts;
