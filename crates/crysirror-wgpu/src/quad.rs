@@ -292,6 +292,28 @@ impl Quads {
 }
 
 impl Renderer {
+    /// Pre-warm all gamma-space hardware `StoredByte` pipelines together with
+    /// the fallback `fs_stored` and filtered `Blend::Normal` pipelines during
+    /// silent initialization so `StoredByte`-heavy engines (such as QLIE) never
+    /// trigger mid-gameplay synchronous shader compilation stalls or audio
+    /// dropouts on WebGL2/WebGPU.
+    pub fn prewarm_stored_gamma_pipelines(&self) {
+        let quads = &self.draw_pipelines.quads;
+        for mode in super::stored_blend::GammaHwBlend::ALL {
+            quads.get_stored_gamma(mode);
+        }
+        quads.get(Blend::Normal, true, false);
+        quads.get(
+            Blend::StoredByte {
+                mode: crysirror_image::rgb_lut::ConstantByteBlend::Normal,
+                force_source_opaque: false,
+                force_output_opaque: false,
+            },
+            true,
+            false,
+        );
+    }
+
     /// Exercise every fixed quad and puppet variant for offline console shader collection
     /// or validation. Normal players only need the variants they actually draw.
     pub fn prewarm_layer_pipelines(&self) {

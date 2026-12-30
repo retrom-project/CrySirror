@@ -16,6 +16,16 @@ pub(super) enum GammaHwBlend {
 
 impl GammaHwBlend {
     pub(super) const COUNT: usize = 8;
+    pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::Normal,
+        Self::Screen,
+        Self::Multiply,
+        Self::Lighten,
+        Self::Darken,
+        Self::Add,
+        Self::Subtract,
+        Self::LinearBurn,
+    ];
 
     #[inline]
     pub(super) fn index(self) -> usize {

@@ -91,11 +91,6 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
 }
 // Out-of-texture taps are transparent (Siglus sample_tex0_safe).
-fn encoded_load(pixel:vec2<i32>,size:vec2<i32>)->vec4<f32> {
-    let p=((pixel%size)+size)%size;
-    let c=textureLoad(image,p,0);
-    return vec4<f32>(to_gamma(c.rgb),c.a);
-}
 fn sample_axis(pixel:i32,size:i32,repeat:bool,mirror:bool)->i32 {
     if mirror {
         let period=2*size;let p=((pixel%period)+period)%period;
@@ -104,52 +99,51 @@ fn sample_axis(pixel:i32,size:i32,repeat:bool,mirror:bool)->i32 {
     if repeat {return ((pixel%size)+size)%size;}
     return clamp(pixel,0,size-1);
 }
-fn encoded_byte_load(pixel:vec2<i32>,size:vec2<i32>,flags:u32)->vec4<i32> {
-    let p=vec2<i32>(sample_axis(pixel.x,size.x,(flags&256u)!=0u,(flags&512u)!=0u),
-        sample_axis(pixel.y,size.y,(flags&1024u)!=0u,(flags&2048u)!=0u));
+fn encoded_tap(pixel:vec2<i32>,size:vec2<i32>,flags:u32,byte_mode:bool)->vec4<f32> {
+    var p:vec2<i32>;
+    if byte_mode {
+        p=vec2<i32>(sample_axis(pixel.x,size.x,(flags&256u)!=0u,(flags&512u)!=0u),
+            sample_axis(pixel.y,size.y,(flags&1024u)!=0u,(flags&2048u)!=0u));
+    } else {
+        p=((pixel%size)+size)%size;
+    }
     let c=textureLoad(image,p,0);
-    return vec4<i32>(round(vec4<f32>(to_gamma(c.rgb),c.a)*255.0));
+    return vec4<f32>(to_gamma(c.rgb),c.a);
 }
 fn sample_color(uv:vec2<f32>,f:LayerFilter)->vec4<f32> {
     let flags=u32(f.c.w);
-    if (flags&128u)!=0u {
+    let byte_mode=(flags&128u)!=0u;
+    if byte_mode || (flags&32u)!=0u {
         let size=vec2<i32>(textureDimensions(image,0));
-        if (flags&64u)!=0u {
-            return vec4<f32>(encoded_byte_load(vec2<i32>(floor(uv*vec2<f32>(size))),size,flags))/255.0;
-        }
+        let nearest=(flags&64u)!=0u;
         let p=uv*vec2<f32>(size)-vec2<f32>(0.5);
-        let base=vec2<i32>(floor(p));
-        let fraction=vec2<u32>(floor(fract(p)*65536.0));
-        let weight=(fraction+vec2<u32>(1u))>>vec2<u32>(9u);
-        let a=encoded_byte_load(base,size,flags);
-        let b=encoded_byte_load(base+vec2<i32>(1,0),size,flags);
-        let c=encoded_byte_load(base+vec2<i32>(0,1),size,flags);
-        let d=encoded_byte_load(base+vec2<i32>(1,1),size,flags);
-        let top=a+(((b-a)*i32(weight.x))>>vec4<u32>(7u));
-        let bottom=c+(((d-c)*i32(weight.x))>>vec4<u32>(7u));
-        return vec4<f32>(top+(((bottom-top)*i32(weight.y))>>vec4<u32>(7u)))/255.0;
-    }
-    if (u32(f.c.w)&32u)!=0u {
-        let size=vec2<i32>(textureDimensions(image,0));
-        if (u32(f.c.w)&64u)!=0u {
-            return encoded_load(vec2<i32>(floor(uv*vec2<f32>(size))),size);
+        let base=select(vec2<i32>(floor(p)),vec2<i32>(floor(uv*vec2<f32>(size))),nearest);
+        let count=select(4,1,nearest);
+        var corners=array<vec4<f32>,4>(vec4<f32>(0.0),vec4<f32>(0.0),vec4<f32>(0.0),vec4<f32>(0.0));
+        for (var ci:i32=0; ci<count; ci=ci+1) {
+            let off=vec2<i32>(ci&1, ci>>1u);
+            corners[ci]=encoded_tap(base+off,size,flags,byte_mode);
         }
-        let p=uv*vec2<f32>(size)-vec2<f32>(0.5);
-        let base=vec2<i32>(floor(p));let weight=fract(p);
-        return mix(mix(encoded_load(base,size),encoded_load(base+vec2<i32>(1,0),size),weight.x),
-                   mix(encoded_load(base+vec2<i32>(0,1),size),encoded_load(base+vec2<i32>(1,1),size),weight.x),weight.y);
+        if nearest {
+            if byte_mode { return vec4<f32>(vec4<i32>(round(corners[0]*255.0)))/255.0; }
+            return corners[0];
+        }
+        if byte_mode {
+            let fraction=vec2<u32>(floor(fract(p)*65536.0));
+            let weight=(fraction+vec2<u32>(1u))>>vec2<u32>(9u);
+            let a=vec4<i32>(round(corners[0]*255.0));
+            let b=vec4<i32>(round(corners[1]*255.0));
+            let c=vec4<i32>(round(corners[2]*255.0));
+            let d=vec4<i32>(round(corners[3]*255.0));
+            let top=a+(((b-a)*i32(weight.x))>>vec4<u32>(7u));
+            let bottom=c+(((d-c)*i32(weight.x))>>vec4<u32>(7u));
+            return vec4<f32>(top+(((bottom-top)*i32(weight.y))>>vec4<u32>(7u)))/255.0;
+        }
+        let weight=fract(p);
+        return mix(mix(corners[0],corners[1],weight.x),mix(corners[2],corners[3],weight.x),weight.y);
     }
     let c=textureSampleLevel(image,image_sampler,uv,0.0);
     return vec4<f32>(to_gamma(c.rgb),c.a);
-}
-fn tap(uv: vec2<f32>, f:LayerFilter) -> vec4<f32> {
-    let c = sample_color(uv,f);
-    let inside = (u32(f.c.w)&32u)!=0u || (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)));
-    return select(vec4<f32>(0.0), c, inside);
-}
-fn tap_clamped(uv: vec2<f32>,f:LayerFilter) -> vec4<f32> {
-    let half_texel=vec2<f32>(0.5)/vec2<f32>(textureDimensions(image,0));
-    return sample_color(clamp(uv,half_texel,vec2<f32>(1.0)-half_texel),f);
 }
 fn raster_amp(progress: f32) -> f32 {
     let rp = clamp(1.0 - progress, 1e-4, 1.0);
@@ -162,55 +156,68 @@ fn distorted(uv: vec2<f32>, f: LayerFilter) -> vec4<f32> {
     let p1 = f.e.x;
     let p2 = f.e.y;
     let p3 = f.e.z;
+    var sample_uv = uv;
+    var force_opaque = false;
+    var tap_count: i32 = 1;
+    var is_nine_tap = false;
+    var is_radial = false;
+    var radial_dir = vec2<f32>(0.0);
     if kind > 8.5 && kind < 9.5 {
-        var c=tap_clamped(uv,f)*p2;
-        for(var y:i32=-1;y<=1;y=y+1){for(var x:i32=-1;x<=1;x=x+1){
-            if x!=0 || y!=0 {c=c+tap_clamped(uv+vec2<f32>(f32(x)*p0,f32(y)*p1),f)*p3;}
-        }}
-        return c;
-    }
-    if kind > 9.5 && kind < 10.5 {
-        return tap(floor(uv*vec2<f32>(p0,p1)+vec2<f32>(p2,p3))/vec2<f32>(p0,p1),f);
-    }
-    if kind > 0.5 && kind < 1.5 {
+        tap_count = 9;
+        is_nine_tap = true;
+    } else if kind > 9.5 && kind < 10.5 {
+        sample_uv = floor(uv*vec2<f32>(p0,p1)+vec2<f32>(p2,p3))/vec2<f32>(p0,p1);
+    } else if kind > 0.5 && kind < 1.5 {
         let cu = max(p0, 1e-5);
         let cv = max(p0 * max(p1, 1e-5), 1e-5);
-        var c = tap(vec2<f32>(floor(uv.x / cu) * cu, floor(uv.y / cv) * cv),f);
-        c.a = 1.0;
-        return c;
-    }
-    if kind > 1.5 && kind < 3.5 {
+        sample_uv = vec2<f32>(floor(uv.x / cu) * cu, floor(uv.y / cv) * cv);
+        force_opaque = true;
+    } else if kind > 1.5 && kind < 3.5 {
         let vertical = kind > 2.5;
         let fnn = max(p0, 1.0);
         var t = fract(select(uv.y, uv.x, vertical) * fnn);
         t = (t - fnn * 0.1) / fnn;
         let o = sin(3.14159265 * p3 * p2 + t * 3.14159265 * p1) * raster_amp(p3);
-        return tap(select(vec2<f32>(uv.x + o, uv.y), vec2<f32>(uv.x, uv.y + o), vertical),f);
-    }
-    if kind > 3.5 && kind < 4.5 {
+        sample_uv = select(vec2<f32>(uv.x + o, uv.y), vec2<f32>(uv.x, uv.y + o), vertical);
+    } else if kind > 3.5 && kind < 4.5 {
         let dims = vec2<f32>(textureDimensions(image, 0));
         let texel = 1.0 / max(max(dims.x, dims.y), 1.0);
-        var dir = vec2<f32>(p0, p1) - uv;
+        let dir = vec2<f32>(p0, p1) - uv;
         let len = length(dir);
-        if len <= 1e-5 || p2 <= 1e-5 {
-            return tap(uv,f);
+        if len > 1e-5 && p2 > 1e-5 {
+            radial_dir = normalize(dir) * texel * p2 * len * max(p3, 0.0);
+            tap_count = 10;
+            is_radial = true;
+            force_opaque = true;
         }
-        dir = normalize(dir) * texel * p2 * len * max(p3, 0.0);
-        var w = array<f32, 10>(0.19, 0.17, 0.15, 0.13, 0.11, 0.09, 0.07, 0.05, 0.03, 0.01);
-        var c = vec4<f32>(0.0);
-        for (var i = 0; i < 10; i = i + 1) {
-            c = c + tap(uv + dir * f32(i),f) * w[i];
-        }
-        c.a = 1.0;
-        return c;
-    }
-    if kind > 6.5 {
+    } else if kind > 6.5 {
         let vertical = kind > 7.5;
         let o = p0 * sin(6.28318531 * (select(uv.y, uv.x, vertical) * p1 + p2));
-        return tap(select(vec2<f32>(uv.x + o, uv.y), vec2<f32>(uv.x, uv.y + o), vertical),f);
+        sample_uv = select(vec2<f32>(uv.x + o, uv.y), vec2<f32>(uv.x, uv.y + o), vertical);
     }
-    var c = tap(uv,f);
-    if kind > 4.5 {
+    let half_texel = vec2<f32>(0.5) / vec2<f32>(textureDimensions(image, 0));
+    let allow_outside = is_nine_tap || (u32(f.c.w) & 32u) != 0u;
+    var c = vec4<f32>(0.0);
+    for (var ti: i32 = 0; ti < tap_count; ti = ti + 1) {
+        var cur_uv = sample_uv;
+        var w = 1.0;
+        if is_nine_tap {
+            let ox = (ti % 3) - 1;
+            let oy = (ti / 3) - 1;
+            cur_uv = clamp(uv + vec2<f32>(f32(ox) * p0, f32(oy) * p1), half_texel, vec2<f32>(1.0) - half_texel);
+            w = select(p3, p2, ox == 0 && oy == 0);
+        } else if is_radial {
+            cur_uv = uv + radial_dir * f32(ti);
+            w = 0.19 - 0.02 * f32(ti);
+        }
+        let s = sample_color(cur_uv, f);
+        let inside = allow_outside || (all(cur_uv >= vec2<f32>(0.0)) && all(cur_uv <= vec2<f32>(1.0)));
+        c = c + select(vec4<f32>(0.0), s, inside) * w;
+    }
+    if force_opaque {
+        c.a = 1.0;
+    }
+    if kind > 4.5 && kind <= 6.5 {
         let y = dot(vec3<f32>(0.2989, 0.5886, 0.1145), c.rgb);
         let hit = select(y <= p1, y >= p1, kind > 5.5);
         if hit {
@@ -221,46 +228,6 @@ fn distorted(uv: vec2<f32>, f: LayerFilter) -> vec4<f32> {
 }
 fn flag(f: LayerFilter, bit: u32) -> bool {
     return (u32(f.c.w) & bit) != 0u;
-}
-fn selected_mask_alpha(point: vec2<i32>, channel: u32, offset: f32, scale: f32) -> f32 {
-    let dims=vec2<i32>(textureDimensions(mask_image));
-    let sample=textureLoad(mask_image,clamp(point,vec2<i32>(0),dims-vec2<i32>(1)),0);
-    let bytes=round(vec4<f32>(to_gamma(sample.rgb),sample.a)*255.0);
-    return trunc(clamp(bytes[channel]*scale+offset,0.0,255.0))/255.0;
-}
-fn mask_alpha(uv: vec2<f32>, channel: u32, offset: f32, scale: f32) -> f32 {
-    let point=uv*vec2<f32>(textureDimensions(mask_image))-vec2<f32>(0.5);
-    let base=vec2<i32>(floor(point));let phase=fract(point);
-    let a=selected_mask_alpha(base,channel,offset,scale);
-    let b=selected_mask_alpha(base+vec2<i32>(1,0),channel,offset,scale);
-    let c=selected_mask_alpha(base+vec2<i32>(0,1),channel,offset,scale);
-    let d=selected_mask_alpha(base+vec2<i32>(1,1),channel,offset,scale);
-    return mix(mix(a,b,phase.x),mix(c,d,phase.x),phase.y);
-}
-fn source_mask_texel(point: vec2<i32>, channel: u32, f: LayerFilter) -> f32 {
-    let source_dims=vec2<i32>(textureDimensions(image,0));
-    let source_point=clamp(point,vec2<i32>(0),source_dims-vec2<i32>(1));
-    let original=textureLoad(image,source_point,0).a;
-    let mask_dims=vec2<i32>(textureDimensions(mask_image));
-    var mask_point=vec2<i32>(floor((vec2<f32>(source_point)+vec2<f32>(0.5))*vec2<f32>(mask_dims)/vec2<f32>(source_dims)));
-    if f.g.w>0.5 {
-        mask_point=source_point;
-        if any(mask_point<vec2<i32>(0)) || any(mask_point>=mask_dims) {return original;}
-    }
-    let alpha=selected_mask_alpha(mask_point,channel,f.g.y,f.h.x);
-    if f.g.z>2.5 {return max(original-alpha,0.0);}
-    if f.g.z>1.5 {return min(original,alpha);}
-    if f.g.z>0.5 {return floor(round(original*255.0)*alpha)/255.0;}
-    return alpha;
-}
-fn source_mask_alpha(uv: vec2<f32>, channel: u32, f: LayerFilter) -> f32 {
-    let point=uv*vec2<f32>(textureDimensions(image,0))-vec2<f32>(0.5);
-    let base=vec2<i32>(floor(point));let phase=fract(point);
-    let a=source_mask_texel(base,channel,f);
-    let b=source_mask_texel(base+vec2<i32>(1,0),channel,f);
-    let c=source_mask_texel(base+vec2<i32>(0,1),channel,f);
-    let d=source_mask_texel(base+vec2<i32>(1,1),channel,f);
-    return mix(mix(a,b,phase.x),mix(c,d,phase.x),phase.y);
 }
 //The ordered coverage is sampled in destination pixel space, independently of
 //source UVs and LayerFilter rule masks. Stored byte arithmetic precedes tint.
@@ -273,55 +240,78 @@ fn ordered_source_alpha(alpha:f32,in:Out,f:LayerFilter)->f32 {
     return f32((source_alpha*((coverage+1)>>1u))>>7u)/255.0;
 }
 
-// Continuous rule-image coverage. Decode each mask texel before interpolation;
-// thresholding happens after sampling, preserving fractional feather edges.
-fn coverage_mask_texel(point: vec2<i32>, channel: u32) -> f32 {
-    let dimensions = vec2<i32>(textureDimensions(mask_image));
-    let raw = textureLoad(mask_image, clamp(point, vec2<i32>(0), dimensions-vec2<i32>(1)), 0);
-    let encoded = round(vec4<f32>(to_gamma(raw.rgb), raw.a)*255.0)/255.0;
-    return encoded[channel];
-}
-fn continuous_mask_coverage(in: Out, f: LayerFilter) -> f32 {
-    let progress = f.g.y;
-    if progress <= 0.0 { return 0.0; }
-    if progress >= 1.0 { return 1.0; }
-    let dimensions = vec2<f32>(textureDimensions(mask_image));
-    var uv = in.uv;
-    if flag(f,32768u) {
-        uv = ((in.clip_position.xy/in.clip_position.z)*vec2<f32>(f.g.w,f.h.x))/dimensions;
-    }
-    let point = uv*dimensions-vec2<f32>(0.5);
+// Unified single-call-site 4-tap bilinear mask evaluator (keeps shader IR compact
+// so WebGL2/ANGLE and Vulkan compilers link pipelines quickly):
+// kind 0 = mask_alpha, kind 1 = source_mask_alpha, kind 2 = continuous_mask_coverage.
+fn eval_bilinear_mask(uv: vec2<f32>, channel: u32, f: LayerFilter, kind: u32) -> f32 {
+    let mask_dims_i = vec2<i32>(textureDimensions(mask_image, 0));
+    let src_dims_i = vec2<i32>(textureDimensions(image, 0));
+    let dims = select(vec2<f32>(mask_dims_i), vec2<f32>(src_dims_i), kind == 1u);
+    let point = uv * dims - vec2<f32>(0.5);
     let base = vec2<i32>(floor(point));
     let phase = fract(point);
-    let channel = u32(f.g.x)-1u;
-    let a = coverage_mask_texel(base,channel);
-    let b = coverage_mask_texel(base+vec2<i32>(1,0),channel);
-    let c = coverage_mask_texel(base+vec2<i32>(0,1),channel);
-    let d = coverage_mask_texel(base+vec2<i32>(1,1),channel);
-    let mask = mix(mix(a,b,phase.x),mix(c,d,phase.x),phase.y);
-    let feather = f.g.z;
-    let threshold = mask*(1.0-feather)+feather*0.5;
-    if feather <= 0.0 { return step(threshold,progress); }
-    return clamp((progress-threshold)/feather+0.5,0.0,1.0);
+    var v = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    let steps = select(4, 0, kind > 2u);
+    for (var i: i32 = 0; i < steps; i = i + 1) {
+        let pt = base + vec2<i32>(i & 1, i >> 1u);
+        var mp = pt;
+        var original = 0.0;
+        var keep_orig = false;
+        if kind == 1u {
+            let sp = clamp(pt, vec2<i32>(0), src_dims_i - vec2<i32>(1));
+            original = textureLoad(image, sp, 0).a;
+            mp = vec2<i32>(floor((vec2<f32>(sp) + vec2<f32>(0.5)) * vec2<f32>(mask_dims_i) / vec2<f32>(src_dims_i)));
+            if f.g.w > 0.5 {
+                mp = sp;
+                if any(mp < vec2<i32>(0)) || any(mp >= mask_dims_i) {
+                    keep_orig = true;
+                }
+            }
+        }
+        if keep_orig {
+            v[i] = original;
+        } else {
+            let raw = textureLoad(mask_image, clamp(mp, vec2<i32>(0), mask_dims_i - vec2<i32>(1)), 0);
+            let bytes = round(vec4<f32>(to_gamma(raw.rgb), raw.a) * 255.0);
+            if kind == 2u {
+                v[i] = bytes[channel] / 255.0;
+            } else {
+                let alpha = trunc(clamp(bytes[channel] * f.h.x + f.g.y, 0.0, 255.0)) / 255.0;
+                if kind == 1u {
+                    if f.g.z > 2.5 { v[i] = max(original - alpha, 0.0); }
+                    else if f.g.z > 1.5 { v[i] = min(original, alpha); }
+                    else if f.g.z > 0.5 { v[i] = floor(round(original * 255.0) * alpha) / 255.0; }
+                    else { v[i] = alpha; }
+                } else {
+                    v[i] = alpha;
+                }
+            }
+        }
+    }
+    return mix(mix(v[0], v[1], phase.x), mix(v[2], v[3], phase.x), phase.y);
 }
 
-
 fn stencil_texel(point: vec2<i32>) -> vec4<f32> {
-    let dimensions=vec2<i32>(textureDimensions(curve_image));
+    let dimensions=vec2<i32>(textureDimensions(curve_image, 0));
     let raw=textureLoad(curve_image,clamp(point,vec2<i32>(0),dimensions-vec2<i32>(1)),0);
     return round(vec4<f32>(to_gamma(raw.rgb),raw.a)*255.0)/255.0;
 }
 fn canvas_stencil(in:Out,f:LayerFilter)->vec4<f32> {
-    // clip_position is viewport-local NDC mapped to0..1. Host letterboxing
+    // clip_position is viewport-local NDC mapped to 0..1. Host letterboxing
     // changes raster placement, not these interpolated logical coordinates.
     let point=(in.clip_position.xy/in.clip_position.z)*vec2<f32>(f.g.w,f.h.x)-f.d.xy-vec2<f32>(0.5);
-    let dimensions=vec2<f32>(textureDimensions(curve_image));
+    let dimensions=vec2<f32>(textureDimensions(curve_image, 0));
     if flag(f,262144u) && (any(point < vec2<f32>(-0.5)) || any(point >= dimensions-vec2<f32>(0.5))) { return vec4<f32>(0.0); }
-    if flag(f,131072u) { return stencil_texel(vec2<i32>(floor(point+vec2<f32>(0.5)))); }
-    let base=vec2<i32>(floor(point));let phase=fract(point);
-    let a=stencil_texel(base);let b=stencil_texel(base+vec2<i32>(1,0));
-    let c=stencil_texel(base+vec2<i32>(0,1));let d=stencil_texel(base+vec2<i32>(1,1));
-    return mix(mix(a,b,phase.x),mix(c,d,phase.x),phase.y);
+    let nearest = flag(f, 131072u);
+    let base = select(vec2<i32>(floor(point)), vec2<i32>(floor(point + vec2<f32>(0.5))), nearest);
+    let phase = fract(point);
+    let count = select(4, 1, nearest);
+    var v = array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var i: i32 = 0; i < count; i = i + 1) {
+        v[i] = stencil_texel(base + vec2<i32>(i & 1, i >> 1u));
+    }
+    if nearest { return v[0]; }
+    return mix(mix(v[0], v[1], phase.x), mix(v[2], v[3], phase.x), phase.y);
 }
 
 fn filtered_core(in: Out, f: LayerFilter) -> vec4<f32> {
@@ -362,10 +352,12 @@ fn filtered_core(in: Out, f: LayerFilter) -> vec4<f32> {
         var g = mix(color.rgb, vec3<f32>(mono_y), f.d.y);
         g = clamp(g, vec3<f32>(0.0), vec3<f32>(1.0));
         let row = f.d.x;
-        let r = to_gamma(textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.r, row), 0.0).rgb).r;
-        let gg = to_gamma(textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.g, row), 0.0).rgb).g;
-        let b = to_gamma(textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.b, row), 0.0).rgb).b;
-        color = vec4<f32>(r, gg, b, color.a);
+        let curve_raw = vec3<f32>(
+            textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.r, row), 0.0).r,
+            textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.g, row), 0.0).g,
+            textureSampleLevel(curve_image, image_sampler, vec2<f32>(g.b, row), 0.0).b,
+        );
+        color = vec4<f32>(to_gamma(curve_raw), color.a);
     }
     color = vec4<f32>(mix(color.rgb, vec3<f32>(1.0) - color.rgb, f.a.y), color.a);
     color = vec4<f32>(mix(color.rgb, vec3<f32>(mono_y), f.a.x), color.a);
@@ -373,22 +365,54 @@ fn filtered_core(in: Out, f: LayerFilter) -> vec4<f32> {
     color = vec4<f32>(mix(color.rgb, f.b.yzw, f.b.x), color.a);
     color = vec4<f32>(color.rgb + f.c.xyz, org_a);
     let final_gray = dot(color.rgb, vec3<f32>(0.2989, 0.5886, 0.1145));
-    if flag(f,16384u) {
-        color.a = color.a*continuous_mask_coverage(in,f);
+    var need_mask_kind: u32 = 99u;
+    var mask_uv = in.uv;
+    if flag(f, 16384u) {
+        let progress = f.g.y;
+        if progress <= 0.0 {
+            color.a = 0.0;
+        } else if progress < 1.0 {
+            if flag(f, 32768u) {
+                let mdims = vec2<f32>(textureDimensions(mask_image, 0));
+                mask_uv = ((in.clip_position.xy / in.clip_position.z) * vec2<f32>(f.g.w, f.h.x)) / mdims;
+            }
+            need_mask_kind = 2u;
+        }
     } else if flag(f, 2u) {
-        let m = textureSampleLevel(mask_image, image_sampler, in.uv, 0.0);
-        let encoded_mask=vec4<f32>(to_gamma(m.rgb),m.a);
-        if f.g.x<0.5 {
-            color=color*encoded_mask;
+        if f.g.x < 0.5 {
+            let m = textureSampleLevel(mask_image, image_sampler, in.uv, 0.0);
+            color = color * vec4<f32>(to_gamma(m.rgb), m.a);
+        } else if f.g.z > 0.5 || f.g.w > 0.5 {
+            mask_uv = bounded_uv(in.uv, in.sample_bounds);
+            need_mask_kind = 1u;
         } else {
-            let channel=u32(f.g.x)-1u;
-            if f.g.z>0.5 || f.g.w>0.5 {
-                let alpha=ordered_source_alpha(source_mask_alpha(bounded_uv(in.uv,in.sample_bounds),channel,f),in,f);
-                if f.i.x>0.5 && i32(f.i.x)!=21 {
-                    let tint_byte=i32(round(tint.a*255.0));
-                    color.a=f32((i32(round(alpha*255.0))*((tint_byte>>1u)+(tint_byte>>7u)))>>7u)/255.0;
-                }else{color.a=alpha*tint.a;}
-            } else {color.a=ordered_source_alpha(mask_alpha(in.uv,channel,f.g.y,f.h.x),in,f);}
+            need_mask_kind = 0u;
+        }
+    }
+    if need_mask_kind <= 2u {
+        let channel = u32(f.g.x) - 1u;
+        let sampled_mask = eval_bilinear_mask(mask_uv, channel, f, need_mask_kind);
+        if need_mask_kind == 2u {
+            let progress = f.g.y;
+            let feather = f.g.z;
+            let threshold = sampled_mask * (1.0 - feather) + feather * 0.5;
+            var cov = 0.0;
+            if feather <= 0.0 {
+                cov = step(threshold, progress);
+            } else {
+                cov = clamp((progress - threshold) / feather + 0.5, 0.0, 1.0);
+            }
+            color.a = color.a * cov;
+        } else if need_mask_kind == 1u {
+            let alpha = ordered_source_alpha(sampled_mask, in, f);
+            if f.i.x > 0.5 && i32(f.i.x) != 21 {
+                let tint_byte = i32(round(tint.a * 255.0));
+                color.a = f32((i32(round(alpha * 255.0)) * ((tint_byte >> 1u) + (tint_byte >> 7u))) >> 7u) / 255.0;
+            } else {
+                color.a = alpha * tint.a;
+            }
+        } else {
+            color.a = ordered_source_alpha(sampled_mask, in, f);
         }
     }
     if flag(f, 4u) {

@@ -4034,3 +4034,15 @@ fn filter_records_deduplicate_identical_entries_while_preserving_slot_zero() {
     assert_eq!(table.push(sentinel), 3.0);
     assert_eq!(table.push(sentinel), 3.0);
 }
+
+#[cfg(test)]
+#[test]
+fn gamma_hw_blend_all_covers_every_slot_uniquely() {
+    let mut seen = [false; stored_blend::GammaHwBlend::COUNT];
+    for mode in stored_blend::GammaHwBlend::ALL {
+        let idx = mode.index();
+        assert!(!seen[idx], "duplicate GammaHwBlend index {idx}");
+        seen[idx] = true;
+    }
+    assert!(seen.into_iter().all(|v| v));
+}
