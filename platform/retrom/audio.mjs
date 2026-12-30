@@ -13,6 +13,9 @@ export async function openAudio(workletURL) {
     await context.audioWorklet.addModule(workletURL);
     const node = new AudioWorkletNode(context, "qlie-output", {
       outputChannelCount: [2],
+      processorOptions: {
+        inputSampleRate: 48000,
+      },
     });
     node.connect(gain);
     gain.connect(context.destination);

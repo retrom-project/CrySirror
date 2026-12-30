@@ -151,6 +151,8 @@ pub(super) struct AsyncAssets {
     next: u64,
     io: TaskPool,
     cpu: TaskPool,
+    #[cfg(target_arch = "wasm32")]
+    audio: TaskPool,
     entries: BTreeMap<u64, Entry>,
     keys: BTreeMap<(ClientId, AssetKind, String), u64>,
     epochs: BTreeMap<ClientId, u64>,
@@ -171,6 +173,8 @@ impl AsyncAssets {
             next: 1,
             io: TaskPool::new("assets", 2, 64)?,
             cpu: TaskPool::new("cpu", cpu, 256)?,
+            #[cfg(target_arch = "wasm32")]
+            audio: TaskPool::new("audio", 1, 64)?,
             entries: BTreeMap::new(),
             keys: BTreeMap::new(),
             epochs: BTreeMap::new(),
@@ -726,6 +730,18 @@ impl Assets {
     /// Bounded blocking-I/O executor; CPU continuations are polled by owners.
     pub fn io_tasks(&self) -> TaskPool {
         self.prepared().io.clone()
+    }
+    /// Dedicated audio-streaming executor on wasm32 so cooperative Vorbis chunk
+    /// prefetches round-robin independently of queued image/asset reads.
+    pub fn audio_tasks(&self) -> TaskPool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.prepared().audio.clone()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prepared().io.clone()
+        }
     }
     pub fn cpu_tasks(&self) -> TaskPool {
         self.prepared().cpu.clone()

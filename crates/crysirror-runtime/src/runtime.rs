@@ -3167,7 +3167,7 @@ impl Runtime {
         self.audio_nonblocking = Some(enabled);
         self.host
             .channel_audio
-            .configure_preparation(self.assets.io_tasks(), enabled);
+            .configure_preparation(self.assets.audio_tasks(), enabled);
     }
     /// Bind a table to the unique client whose adapter and resource fingerprint match.
     pub fn mount_translation(&mut self, table: crate::translation::Table) -> Result<()> {
@@ -3386,7 +3386,7 @@ impl Runtime {
         self.host.decoders = self.assets.decoders.clone();
         self.host
             .channel_audio
-            .configure_preparation(self.assets.io_tasks(), self.audio_is_nonblocking());
+            .configure_preparation(self.assets.audio_tasks(), self.audio_is_nonblocking());
         self.host.channel_audio.poll_preparations()?;
         let vm_span = self.profiler.span(profile_frame, "vm.step");
         self.host.vfx_image_dependencies.clear();

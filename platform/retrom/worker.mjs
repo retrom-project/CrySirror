@@ -26,6 +26,7 @@ let hasUserInput = false;
 let tickTimer = 0;
 let tickRaf = 0;
 let lastTickMs = 0;
+let deltaAccumMs = 0;
 let lastImeActive = false;
 let pendingFullResCapture = false;
 let syncReaders = [];
@@ -282,8 +283,25 @@ function fail(error) {
 function tick() {
   if (stopped || paused || !engine) return;
   const now = performance.now();
-  const delta = lastTickMs > 0 ? Math.max(1, Math.min(100, Math.round(now - lastTickMs))) : 16;
-  lastTickMs = now;
+  let delta;
+  if (lastTickMs > 0) {
+    // Preserve sub-millisecond fractional time across ticks so audio generation
+    // never drifts at 59.94 / 60 / 75 / 90 / 120 / 144 / 240 Hz, while capping
+    // single-tick simulation advance at 100 ms and total catch-up backlog at 200 ms.
+    const wallDelta = Math.max(0, Math.min(200, now - lastTickMs));
+    lastTickMs = now;
+    deltaAccumMs = Math.min(200, deltaAccumMs + wallDelta);
+    delta = Math.min(100, Math.floor(deltaAccumMs));
+    deltaAccumMs -= delta;
+  } else {
+    lastTickMs = now;
+    deltaAccumMs = 0;
+    delta = 16;
+  }
+  if (delta <= 0) {
+    scheduleTick(0);
+    return;
+  }
 
   const frameInput = inputLatch.consumeTick();
 
@@ -372,6 +390,7 @@ async function start(message) {
   post({ type: "size", width, height });
 
   lastTickMs = performance.now();
+  deltaAccumMs = 0;
   const presented = engine.frame(16, 0, 0, 0, 0, 0, 0, false, canvas.width, canvas.height);
   flushAudio();
   if (presented) {
@@ -460,6 +479,7 @@ globalThis.onmessage = async (event) => {
         if (!stopped && paused) {
           paused = false;
           lastTickMs = performance.now();
+          deltaAccumMs = 0;
           scheduleTick();
         }
         break;

@@ -84,6 +84,38 @@ function buildSyntheticPack(entries) {
   return out;
 }
 
+  // Build a valid PCM16 stereo WAV sine tone in pure JS.
+function buildSineWav(sampleRate, freqHz, durationSec, amp = 0.5) {
+  const frames = Math.floor(sampleRate * durationSec);
+  const dataBytes = frames * 4; // stereo 16-bit
+  const out = new Uint8Array(44 + dataBytes);
+  const dv = new DataView(out.buffer);
+  const enc = new TextEncoder();
+  out.set(enc.encode("RIFF"), 0);
+  dv.setUint32(4, 36 + dataBytes, true);
+  out.set(enc.encode("WAVEfmt "), 8);
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); // PCM
+  dv.setUint16(22, 2, true); // stereo
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * 4, true);
+  dv.setUint16(32, 4, true);
+  dv.setUint16(34, 16, true);
+  out.set(enc.encode("data"), 36);
+  dv.setUint32(40, dataBytes, true);
+  let pos = 44;
+  for (let i = 0; i < frames; i += 1) {
+    const s = Math.max(
+      -32768,
+      Math.min(32767, Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * amp * 32767)),
+    );
+    dv.setInt16(pos, s, true);
+    dv.setInt16(pos + 2, s, true);
+    pos += 4;
+  }
+  return out;
+}
+
 // Build a valid RTXTTHK1 binary translation table in pure JS.
 function buildTextHook({ flags = 0, speakers = [], byId = [], byText = [] }) {
   const enc = new TextEncoder();
@@ -238,7 +270,7 @@ before(async () => {
   browser = await chromium.launch({
     headless: true,
     ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}),
-    args: ["--enable-unsafe-swiftshader"],
+    args: ["--enable-unsafe-swiftshader", "--autoplay-policy=no-user-gesture-required"],
   });
 });
 
@@ -346,6 +378,189 @@ test("mounts RTXTTHK1 textHook with fontPriority, intercepts QLIE text, and fail
       },
     );
     assert.match(String(badErr), /QLIE_TEXT_HOOK_INVALID/);
+  } finally {
+    await page.close();
+  }
+});
+
+test("streams continuous click-free 440 Hz WAV audio through QLIE WASM + Worker + AudioWorklet without 2x pitch shift or dropouts", async () => {
+  const wav = buildSineWav(44100, 440, 3.0, 0.5);
+  const startupScript = [
+    "@@top",
+    "\\var,snd,bgm",
+    "\\scp,bgm",
+    "\\l,\"tone.wav\"",
+    "\\p,1",
+    "@@loop",
+    "\\clk,100",
+    "\\jmp,@@loop",
+    "",
+  ].join("\r\n");
+  const pack = buildSyntheticPack([
+    ["startup.s", startupScript],
+    ["system/etc/game.txt", "ScreenWidth=640\r\nScreenHeight=480\r\n"],
+    ["tone.wav", wav],
+  ]);
+  const fixtureFiles = [
+    { path: "GameData/data0.pack", base64: Buffer.from(pack).toString("base64") },
+  ];
+
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  await page.addInitScript(() => {
+    const chunks = [];
+    let sampleRate = 48000;
+    const OrigAC = window.AudioContext;
+    const OrigAWN = window.AudioWorkletNode;
+    const origConnect = AudioNode.prototype.connect;
+    const ctxMap = new WeakMap();
+    const TAP_CODE = `
+      class TestTap extends AudioWorkletProcessor {
+        constructor() { super(); this.buf = new Float32Array(2048); this.pos = 0; }
+        process(inputs) {
+          const inp = inputs[0]?.[0];
+          if (!inp) return true;
+          for (let i = 0; i < inp.length; i++) {
+            this.buf[this.pos++] = inp[i];
+            if (this.pos >= this.buf.length) {
+              const out = this.buf;
+              this.port.postMessage(out, [out.buffer]);
+              this.buf = new Float32Array(2048);
+              this.pos = 0;
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor("test-tap", TestTap);
+    `;
+    window.AudioContext = function (...args) {
+      const ctx = new OrigAC(...args);
+      sampleRate = ctx.sampleRate;
+      const meta = { tap: null, ready: null };
+      ctxMap.set(ctx, meta);
+      const url = URL.createObjectURL(new Blob([TAP_CODE], { type: "application/javascript" }));
+      meta.ready = ctx.audioWorklet.addModule(url).then(() => {
+        URL.revokeObjectURL(url);
+        const tap = new OrigAWN(ctx, "test-tap", { numberOfInputs: 1, numberOfOutputs: 1 });
+        tap.port.onmessage = (e) => { if (e.data instanceof Float32Array) chunks.push(e.data); };
+        const z = ctx.createGain();
+        z.gain.value = 0;
+        origConnect.call(tap, z);
+        origConnect.call(z, ctx.destination);
+        meta.tap = tap;
+        return tap;
+      });
+      return ctx;
+    };
+    window.AudioContext.prototype = OrigAC.prototype;
+    AudioNode.prototype.connect = function (dest, ...rest) {
+      const res = origConnect.call(this, dest, ...rest);
+      if (dest && this.context && dest === this.context.destination) {
+        const meta = ctxMap.get(this.context);
+        if (meta && !meta.tapped) {
+          meta.tapped = true;
+          if (meta.tap) origConnect.call(this, meta.tap);
+          else meta.ready?.then((t) => { if (t) origConnect.call(this, t); });
+        }
+      }
+      return res;
+    };
+    window.__collectAudioMetrics = () => {
+      const total = chunks.reduce((s, c) => s + c.length, 0);
+      const flat = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) { flat.set(c, off); off += c.length; }
+      let first = -1;
+      let last = -1;
+      for (let i = 0; i < flat.length; i++) {
+        if (Math.abs(flat[i]) > 0.01) {
+          if (first < 0) first = i;
+          last = i;
+        }
+      }
+      if (first < 0 || last - first < sampleRate * 0.5) {
+        return { sampleRate, total, activeFrames: Math.max(0, last - first), silent: true };
+      }
+      // Trim 200ms fade-in/lead-in and 100ms tail for steady-state analysis
+      const s0 = Math.min(last, first + Math.floor(sampleRate * 0.2));
+      const s1 = Math.max(s0, last - Math.floor(sampleRate * 0.1));
+      let maxAbs = 0;
+      let maxD1 = 0;
+      let zeroRuns = 0;
+      let curZero = 0;
+      let crossings = 0;
+      let sumSq = 0;
+      for (let i = s0; i < s1; i++) {
+        const v = flat[i];
+        const av = Math.abs(v);
+        if (av > maxAbs) maxAbs = av;
+        sumSq += v * v;
+        if (v === 0) {
+          curZero += 1;
+        } else {
+          if (curZero >= 4) zeroRuns += 1;
+          curZero = 0;
+        }
+        if (i > s0) {
+          const d = Math.abs(v - flat[i - 1]);
+          if (d > maxD1) maxD1 = d;
+          if ((flat[i - 1] < 0) !== (v < 0)) crossings += 1;
+        }
+      }
+      const len = Math.max(1, s1 - s0);
+      return {
+        sampleRate,
+        total,
+        activeFrames: len,
+        silent: false,
+        rms: Math.sqrt(sumSq / len),
+        maxAbs,
+        maxD1,
+        zeroRuns,
+        measuredHz: crossings / 2 / (len / sampleRate),
+      };
+    };
+  });
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const res = await page.evaluate(async (files) => {
+      const { create } = await import("/release/qlie.mjs");
+      const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bytesMap = new Map(files.map((f) => [f.path, fromB64(f.base64)]));
+      const instance = await create({
+        canvas: document.getElementById("screen"),
+        files: files.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length })),
+        readFile: async (p, o, l) => bytesMap.get(p).slice(o, o + l),
+        workerURL: "/release/qlie-worker.mjs",
+        wasmURL: "/release/qlie_bg.wasm",
+        audioWorkletURL: "/release/audio-worklet.mjs",
+        fontURL: "/release/font.ttf",
+        identity: "browser-boot-qlie-audio",
+      });
+      await new Promise((r) => setTimeout(r, 2000));
+      const diagnostics = await instance.refreshDiagnostics();
+      const metrics = window.__collectAudioMetrics();
+      await instance.close();
+      return { diagnostics, metrics };
+    }, fixtureFiles);
+
+    assert.deepEqual(pageErrors, []);
+    assert.equal(res.metrics.silent, false, `expected audible PCM: ${JSON.stringify(res.metrics)}`);
+    assert.ok(res.metrics.rms > 0.1, `expected rms > 0.1, got ${res.metrics.rms}`);
+    assert.ok(res.metrics.maxAbs <= 1.0, `clipping detected: maxAbs=${res.metrics.maxAbs}`);
+    assert.equal(res.metrics.zeroRuns, 0, `unexpected zero-run dropouts: ${JSON.stringify(res.metrics)}`);
+    assert.ok(
+      res.metrics.maxD1 < 0.08,
+      `phase discontinuity detected: maxD1=${res.metrics.maxD1} (${JSON.stringify(res.metrics)})`,
+    );
+    assert.ok(
+      Math.abs(res.metrics.measuredHz - 440) < 15,
+      `pitch/tempo mismatch: expected ~440 Hz, got ${res.metrics.measuredHz.toFixed(2)} Hz`,
+    );
+    assert.equal(res.diagnostics?.audioMixerUnderrunFrames, 0);
   } finally {
     await page.close();
   }

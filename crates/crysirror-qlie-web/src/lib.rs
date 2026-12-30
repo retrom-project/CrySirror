@@ -25,6 +25,84 @@ pub fn parse_optional_text_hook(
     Ok(Some(std::sync::Arc::new(parsed)))
 }
 
+/// Transparent C1-continuous soft limiter for the browser WebAudio output boundary.
+/// - Identity (`y == x`) for `|x| <= 0.95` (zero distortion at normal levels).
+/// - Smooth asymptotic `tanh` knee above `0.95` capping strictly below `0.999`
+///   so stacked BGM + voice + SFX peaks (`> 1.0`) never hard-clip at the DAC.
+/// - Sanitizes any non-finite (`NaN` / `±Inf`) sample to `0.0`.
+#[inline]
+pub fn soft_limit_sample(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.95;
+    const HEADROOM: f32 = 0.049;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = (ax - KNEE) / HEADROOM;
+        x.signum() * (KNEE + HEADROOM * excess.tanh())
+    }
+}
+
+/// Apply [`soft_limit_sample`] in place across interleaved stereo frames.
+pub fn soft_limit_stereo(frames: &mut [[f32; 2]]) {
+    for frame in frames {
+        frame[0] = soft_limit_sample(frame[0]);
+        frame[1] = soft_limit_sample(frame[1]);
+    }
+}
+
+/// Synchronously render one audio slice from the scene mixer, channel mixer,
+/// and any extra PCM output, applying browser output boundary limiting.
+/// Used on cooperative single-threaded wasm32 hosts so audio mixing never
+/// queues behind image/asset decode tasks or drops simulation ticks.
+pub fn render_audio_slice(
+    scene_mixer: &mut crysirror_audio::mixer::Mixer,
+    scene_frames: usize,
+    channel_mixer: &mut crysirror_audio::mixer::Mixer,
+    channel_frames: usize,
+    extra: Vec<[f32; 2]>,
+) -> anyhow::Result<Vec<[f32; 2]>> {
+    let frames = scene_frames.max(channel_frames).max(extra.len());
+    anyhow::ensure!(
+        frames <= 96_000,
+        "audio render slice exceeds two seconds ({frames})"
+    );
+    if frames == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pcm = vec![[0.0f32; 2]; frames];
+    let mut block = vec![[0.0f32; 2]; frames.min(4096)];
+    if scene_frames > 0 {
+        for out in pcm[..scene_frames].chunks_mut(4096) {
+            let data = &mut block[..out.len()];
+            scene_mixer.render(data)?;
+            for (dst, src) in out.iter_mut().zip(data.iter()) {
+                dst[0] += src[0];
+                dst[1] += src[1];
+            }
+        }
+    }
+    if channel_frames > 0 {
+        for out in pcm[..channel_frames].chunks_mut(4096) {
+            let data = &mut block[..out.len()];
+            channel_mixer.render(data)?;
+            for (dst, src) in out.iter_mut().zip(data.iter()) {
+                dst[0] += src[0];
+                dst[1] += src[1];
+            }
+        }
+    }
+    for (dst, src) in pcm.iter_mut().zip(extra) {
+        dst[0] += src[0];
+        dst[1] += src[1];
+    }
+    soft_limit_stereo(&mut pcm);
+    Ok(pcm)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web_engine {
     use crate::{
@@ -323,6 +401,10 @@ mod web_engine {
                 "vmModule": native["module"],
                 "vmLine": native["line"],
                 "vmThread": native["thread"],
+                "audioMixerActiveVoices": self.runtime.host.channel_audio.mixer.stats().active,
+                "audioMixerUnderrunFrames": self.runtime.host.channel_audio.mixer.stats().underrun_frames,
+                "audioMixerPeak": self.runtime.host.channel_audio.mixer.stats().peak,
+                "audioSceneUnderrunFrames": self.mixer.stats().underrun_frames,
             })
             .to_string()
         }
@@ -517,14 +599,29 @@ mod web_engine {
             })
         }
 
+        fn push_pcm_bounded(&mut self, pcm: Vec<[f32; 2]>) {
+            // Drop excess stale samples cleanly instead of crashing if AudioWorklet paused.
+            const MAX_QUEUED_FRAMES: usize = 96_000;
+            if self.pcm.len() + pcm.len() > MAX_QUEUED_FRAMES {
+                let drop_count = (self.pcm.len() + pcm.len()) - MAX_QUEUED_FRAMES;
+                if drop_count >= self.pcm.len() {
+                    self.pcm.clear();
+                } else {
+                    self.pcm.drain(..drop_count);
+                }
+            }
+            self.pcm.extend(pcm);
+        }
+
         fn begin_audio(&mut self, delta_ms: u64) -> Result<()> {
             ensure!(self.audio_frame.is_none(), "browser audio frame pending");
             let rt = &mut self.runtime;
+            let audio_pool = rt.assets.audio_tasks();
             self.scene_audio.sync(
                 &mut self.mixer,
                 &rt.host.scene,
                 rt.restored,
-                &rt.assets.io_tasks(),
+                &audio_pool,
                 true,
                 |client| {
                     rt.host
@@ -541,6 +638,22 @@ mod web_engine {
             self.audio_remainder = numerator % 1000;
             let native = rt.host.channel_audio.prepare_render(delta_ms)?;
             let extra = rt.host.take_pcm_output();
+            // On cooperative single-threaded wasm32 (`browser_workers() == 0`),
+            // render audio directly instead of deferring through `browser_pump`:
+            // `MixJob` runs on the same Worker thread anyway, and deferring it
+            // adds a full rAF of latency and head-of-line blocks audio behind
+            // PNG/asset decode tasks.
+            if crysirror_tasks::browser_workers() == 0 {
+                let pcm = crate::render_audio_slice(
+                    &mut self.mixer,
+                    count,
+                    &mut rt.host.channel_audio.mixer,
+                    native,
+                    extra,
+                )?;
+                self.push_pcm_bounded(pcm);
+                return Ok(());
+            }
             self.audio_frame = Some((
                 rt.restored,
                 crysirror_audio::render_job::MixFrame::new(
@@ -549,9 +662,6 @@ mod web_engine {
                     extra,
                 )?,
             ));
-            // Admit the audio MixJob immediately so the cooperative wasm task
-            // queue renders it between rAF ticks instead of deferring admission
-            // to the next frame's poll_audio() (which halves runtime tick rate).
             let _ = self.poll_audio()?;
             Ok(())
         }
@@ -581,18 +691,9 @@ mod web_engine {
                 &mut self.mixer,
                 &mut self.runtime.host.channel_audio.mixer,
             ]) {
-                Ok(Some(pcm)) => {
-                    // Drop excess stale samples cleanly instead of crashing if AudioWorklet paused.
-                    const MAX_QUEUED_FRAMES: usize = 96_000;
-                    if self.pcm.len() + pcm.len() > MAX_QUEUED_FRAMES {
-                        let drop_count = (self.pcm.len() + pcm.len()) - MAX_QUEUED_FRAMES;
-                        if drop_count >= self.pcm.len() {
-                            self.pcm.clear();
-                        } else {
-                            self.pcm.drain(..drop_count);
-                        }
-                    }
-                    self.pcm.extend(pcm);
+                Ok(Some(mut pcm)) => {
+                    crate::soft_limit_stereo(&mut pcm);
+                    self.push_pcm_bounded(pcm);
                     Ok(true)
                 }
                 Ok(None) => {
@@ -716,7 +817,10 @@ mod web_engine {
                     pointer_y: tick_y,
                 };
                 let elapsed = std::mem::take(&mut self.elapsed);
-                self.runtime.tick(elapsed, input)?;
+                // Advance simulation/controls only (`tick_control`), NOT `tick()`:
+                // `tick()` renders `channel_audio` synchronously and then `begin_audio()`
+                // clears that buffer and renders a second slice, discarding 50% of PCM.
+                self.runtime.tick_control(elapsed, input)?;
                 self.tick_count = self.tick_count.saturating_add(1);
                 self.begin_audio(elapsed)?;
                 self.pressed_accum = 0;
@@ -1301,5 +1405,206 @@ mod tests {
             serde_json::from_value(patched.project.clients[0].config.clone()).unwrap();
         crysirror_qlie::adapter::QlieVm::new(ClientId(1), vm_cfg)
             .expect("QlieVm catalog validation with GBK-mojibake overlay");
+    }
+
+    fn make_pcm16_wav(sample_rate: u32, channels: u16, freq_hz: f64, amplitude: f64, frames: usize) -> Vec<u8> {
+        let data_bytes = (frames * usize::from(channels) * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let v = (2.0 * std::f64::consts::PI * freq_hz * (i as f64) / f64::from(sample_rate)).sin()
+                * amplitude;
+            let s = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            for _ in 0..channels {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn soft_limit_is_transparent_below_knee_and_caps_peaks_smoothly() {
+        // Exact identity below the 0.95 knee.
+        for x in [-0.95f32, -0.5, -0.001, 0.0, 0.25, 0.75, 0.95] {
+            assert_eq!(crate::soft_limit_sample(x), x);
+        }
+        // Non-finite samples sanitize to 0.0.
+        assert_eq!(crate::soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(crate::soft_limit_sample(f32::INFINITY), 0.0);
+        assert_eq!(crate::soft_limit_sample(f32::NEG_INFINITY), 0.0);
+
+        // Smooth, odd-symmetric, monotonic compression strictly below 1.0 for peaks > 1.0.
+        let mut prev = crate::soft_limit_sample(0.95);
+        for &x in &[0.96f32, 1.0, 1.05, 1.155, 1.5] {
+            let y = crate::soft_limit_sample(x);
+            assert!(y > prev && y < 1.0, "x={x} y={y} prev={prev}");
+            assert!((crate::soft_limit_sample(-x) + y).abs() < 1e-6);
+            prev = y;
+        }
+        // Extreme overloads saturate non-decreasingly right at the 0.999 ceiling (< 1.0).
+        for &x in &[2.0f32, 4.0, 10.0, 100.0] {
+            let y = crate::soft_limit_sample(x);
+            assert!(y >= prev && y <= 0.9991 && y < 1.0, "x={x} y={y} prev={prev}");
+            assert!((crate::soft_limit_sample(-x) + y).abs() < 1e-6);
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn tick_control_and_render_audio_slice_preserve_continuous_phase_tempo_and_headroom() {
+        // 44.1 kHz stereo 440 Hz sine BGM + 22.05 kHz mono 660 Hz voice WAV
+        let bgm_wav = make_pcm16_wav(44_100, 2, 440.0, 0.5, 44_100 * 2);
+        let voice_wav = make_pcm16_wav(22_050, 1, 660.0, 0.5, 22_050);
+        let data0 = make_fp10_pack(&[
+            ("startup.s", b"@@top\r\n\\clk,100\r\n\\jmp,@@top\r\n"),
+            ("system/etc/game.txt", b"ScreenWidth=640\r\nScreenHeight=480\r\n"),
+            ("bgm.wav", &bgm_wav),
+            ("voice.wav", &voice_wav),
+        ]);
+        let table = HostFileTable::new(vec![host_file("GameData/data0.pack", data0)]);
+        let detected = detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+
+        let mut registry = crysirror_runtime::AdapterRegistry::default();
+        crysirror_qlie::adapter::register_with_text_hook(&mut registry, None).unwrap();
+        let mut clients: std::collections::BTreeMap<ClientId, Arc<dyn ClientStorage>> =
+            std::collections::BTreeMap::new();
+        clients.insert(ClientId(1), detected.storage.clone());
+        let mut runtime = crysirror_runtime::Runtime::with_storage(
+            detected.project,
+            detected.storage,
+            clients,
+            registry,
+        )
+        .unwrap();
+        let mut scene_mixer = crysirror_audio::mixer::Mixer::default();
+
+        // Start 44.1 kHz 440 Hz sine BGM on channel 1.
+        runtime
+            .host
+            .channel_audio
+            .submit(
+                1,
+                crysirror_core::service::AudioRequest::Play {
+                    channel: 1,
+                    source: crysirror_core::service::EncodedAudio {
+                        bytes: bgm_wav.into(),
+                        frame_limit: None,
+                    },
+                    intro: None,
+                    parameters: crysirror_core::service::AudioParameters {
+                        looping: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+
+        // Step across 40 realistic jittery frame intervals using tick_control + render_audio_slice.
+        let deltas = [16u64, 17, 17, 16, 33, 17, 16, 17, 25, 16];
+        let mut all_pcm: Vec<[f32; 2]> = Vec::new();
+        let mut total_ms = 0u64;
+        for i in 0..40 {
+            let dt = deltas[i % deltas.len()];
+            total_ms += dt;
+            runtime
+                .tick_control(dt, crysirror_core::service::InputFrame::default())
+                .unwrap();
+            let native = runtime.host.channel_audio.prepare_render(dt).unwrap();
+            let extra = runtime.host.take_pcm_output();
+            let slice = crate::render_audio_slice(
+                &mut scene_mixer,
+                (dt * 48) as usize,
+                &mut runtime.host.channel_audio.mixer,
+                native,
+                extra,
+            )
+            .unwrap();
+            all_pcm.extend(slice);
+        }
+
+        // 1. Exact frame count: 48 frames/ms.
+        assert_eq!(all_pcm.len(), (total_ms * 48) as usize);
+
+        // 2. Continuous phase across every tick boundary: max sample-to-sample step
+        //    for 440 Hz @ 48 kHz amp 0.5 is 2*pi*440/48000*0.5 ≈ 0.0288.
+        //    (The old double-render bug jumped > 0.5 at every tick boundary!)
+        let mut max_d1 = 0.0f32;
+        for w in all_pcm.windows(2) {
+            max_d1 = max_d1
+                .max((w[1][0] - w[0][0]).abs())
+                .max((w[1][1] - w[0][1]).abs());
+        }
+        assert!(
+            max_d1 < 0.045,
+            "detected phase discontinuity across tick boundaries: max_d1={max_d1}"
+        );
+
+        // 3. Exact pitch/tempo: 440 Hz measured via zero-crossings (NOT 880 Hz / 2x!).
+        let mid = &all_pcm[4800..all_pcm.len() - 4800];
+        let crossings = mid
+            .windows(2)
+            .filter(|w| (w[0][0] < 0.0) != (w[1][0] < 0.0))
+            .count();
+        let measured_hz = crossings as f64 / 2.0 / (mid.len() as f64 / 48_000.0);
+        assert!(
+            (measured_hz - 440.0).abs() < 3.0,
+            "expected ~440 Hz, got {measured_hz:.2} Hz"
+        );
+
+        // 4. Add a second loud 0.85 amplitude 22.05 kHz mono voice (combined peak ~1.35 > 1.0):
+        //    verify soft limiter keeps output strictly < 1.0 with zero NaN and preserves pitch.
+        runtime
+            .host
+            .channel_audio
+            .submit(
+                1,
+                crysirror_core::service::AudioRequest::Play {
+                    channel: 2,
+                    source: crysirror_core::service::EncodedAudio {
+                        bytes: voice_wav.into(),
+                        frame_limit: None,
+                    },
+                    intro: None,
+                    parameters: crysirror_core::service::AudioParameters {
+                        gain: 1.7,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let mut stacked_peak = 0.0f32;
+        for _ in 0..10 {
+            runtime
+                .tick_control(16, crysirror_core::service::InputFrame::default())
+                .unwrap();
+            let native = runtime.host.channel_audio.prepare_render(16).unwrap();
+            let slice = crate::render_audio_slice(
+                &mut scene_mixer,
+                16 * 48,
+                &mut runtime.host.channel_audio.mixer,
+                native,
+                Vec::new(),
+            )
+            .unwrap();
+            for [l, r] in slice {
+                assert!(l.is_finite() && r.is_finite());
+                stacked_peak = stacked_peak.max(l.abs()).max(r.abs());
+            }
+        }
+        assert!(
+            stacked_peak > 0.95 && stacked_peak < 1.0,
+            "expected soft-limited peak in (0.95, 1.0), got {stacked_peak}"
+        );
     }
 }
