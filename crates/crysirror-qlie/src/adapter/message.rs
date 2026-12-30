@@ -534,12 +534,11 @@ fn markup_with_patch(
             .first()
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        let n = |i: usize, default: i32| -> Result<i32> {
-            args.get(i)
-                .map(|v| crate::expression::parse_integer(v).context("QLIE message tag integer"))
-                .transpose()
-                .map(|v| v.unwrap_or(default))
-        };
+        // Native Delphi QLIE parses markup tag integer arguments with
+        // `StrToIntDef(arg, default)`: missing, non-numeric, or 32-bit
+        // overflowing literals (e.g. a 9-hex-digit color typo like
+        // `[c,$FF4433330]`) fall back to the tag's default instead of
+        // aborting message rendering.
         let n_def = |i: usize, default: i32| {
             args.get(i)
                 .and_then(|v| crate::expression::parse_integer(v))
@@ -564,7 +563,7 @@ fn markup_with_patch(
                         message.style.bold_override = message.defaults.bold_override;
                     }
                 } else {
-                    let index = n(1, 0)?;
+                    let index = n_def(1, 0);
                     let slot = fonts
                         .get(&index)
                         .cloned()
@@ -593,7 +592,7 @@ fn markup_with_patch(
                         message.style.ruby_style = message.defaults.ruby_style;
                     }
                 } else {
-                    let index = n(1, 0)?;
+                    let index = n_def(1, 0);
                     let slot = fonts
                         .get(&index)
                         .cloned()
@@ -609,8 +608,8 @@ fn markup_with_patch(
                     message.style.size = message.style.prev_size.unwrap_or(message.defaults.size);
                 } else {
                     message.style.prev_size = Some(message.style.size);
-                    let w = n(1, 24)?.clamp(1, 512);
-                    let h_sz = n(2, w)?.clamp(1, 512);
+                    let w = n_def(1, 24).clamp(1, 512);
+                    let h_sz = n_def(2, w).clamp(1, 512);
                     message.style.size = [w, h_sz];
                 }
             }
@@ -626,7 +625,7 @@ fn markup_with_patch(
                             .unwrap_or(message.defaults.ruby_color);
                     }
                 } else {
-                    let c = n(1, -1)? as u32;
+                    let c = n_def(1, -1) as u32;
                     let color = [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
                     if tag == "c" {
                         message.style.prev_color = Some(message.style.color);
@@ -643,7 +642,7 @@ fn markup_with_patch(
                         message.style.prev_pitch.unwrap_or(message.defaults.pitch);
                 } else {
                     message.style.prev_pitch = Some(message.style.pitch);
-                    message.style.pitch = [n(1, 0)?, n(2, 0)?];
+                    message.style.pitch = [n_def(1, 0), n_def(2, 0)];
                 }
             }
             "rs" => {
@@ -654,8 +653,8 @@ fn markup_with_patch(
                         .unwrap_or(message.defaults.ruby_size);
                 } else {
                     message.style.prev_ruby_size = Some(message.style.ruby_size);
-                    let w = n(1, 10)?.clamp(1, 512);
-                    let h_sz = n(2, w)?.clamp(1, 512);
+                    let w = n_def(1, 10).clamp(1, 512);
+                    let h_sz = n_def(2, w).clamp(1, 512);
                     message.style.ruby_size = [w, h_sz];
                 }
             }
@@ -667,7 +666,7 @@ fn markup_with_patch(
                         .unwrap_or(message.defaults.ruby_position);
                 } else {
                     message.style.prev_ruby_position = Some(message.style.ruby_position);
-                    message.style.ruby_position = [n(1, 0)?, n(2, -8)?];
+                    message.style.ruby_position = [n_def(1, 0), n_def(2, -8)];
                 }
             }
             "rpi" => {
@@ -678,7 +677,7 @@ fn markup_with_patch(
                         .unwrap_or(message.defaults.ruby_pitch);
                 } else {
                     message.style.prev_ruby_pitch = Some(message.style.ruby_pitch);
-                    message.style.ruby_pitch = [n(1, 0)?, n(2, 0)?];
+                    message.style.ruby_pitch = [n_def(1, 0), n_def(2, 0)];
                 }
             }
             "n" => {
@@ -697,8 +696,8 @@ fn markup_with_patch(
                 }
             }
             "p" => {
-                let x = n(1, 0)?;
-                let y = n(2, 0)?;
+                let x = n_def(1, 0);
+                let y = n_def(2, 0);
                 message.cursor.position = [x, y];
                 message.cursor.indent = 0;
                 message.cursor.line_head = x == 0;
@@ -707,9 +706,8 @@ fn markup_with_patch(
             // clamped at the line start; omitted n is ignored.
             "i" => {
                 if args.len() >= 2 {
-                    message.cursor.position[0] = (message.cursor.position[0]
-                        + crate::expression::parse_integer(&args[1]).unwrap_or(0))
-                    .max(0);
+                    message.cursor.position[0] =
+                        (message.cursor.position[0] + n_def(1, 0)).max(0);
                     if message.cursor.position[0] > 0 {
                         message.cursor.line_head = false;
                     }
@@ -827,7 +825,7 @@ fn markup_with_patch(
                 preview.glyphs.clear();
                 glyphs(h, library, &mut preview, text, false)?;
                 let width = preview.cursor.position[0];
-                let percent = if tag == "pr" { 100 } else { n(2, 50)? };
+                let percent = if tag == "pr" { 100 } else { n_def(2, 50) };
                 message.cursor.position[0] =
                     (((message.area[2] - message.area[0] - message.margin[0] * 2 - width)
                         * percent)
@@ -839,12 +837,12 @@ fn markup_with_patch(
             }
             "cc" => {
                 let character =
-                    char::from_u32(n(1, 95)? as u32).context("QLIE inline character code")?;
+                    char::from_u32(n_def(1, 95) as u32).context("QLIE inline character code")?;
                 glyphs(h, library, message, &character.to_string(), true)?;
             }
             "w" => {
                 ensure!(args.len() == 2, "QLIE [w] expects one duration");
-                let ms = n(1, 0)?;
+                let ms = n_def(1, 0);
                 ensure!((0..=86_400_000).contains(&ms), "invalid QLIE [w] duration");
                 if ms != 0 {
                     let hold = message.waits.entry(message.glyphs.len()).or_default();
@@ -852,9 +850,11 @@ fn markup_with_patch(
                         .context("QLIE message wait duration")?;
                 }
             }
-            "spd" => message.style.interval = n(1, message.defaults.interval as i32)?.max(0) as u64,
+            "spd" => {
+                message.style.interval = n_def(1, message.defaults.interval as i32).max(0) as u64
+            }
             "b" => {
-                let bold = n(1, 1)? != 0;
+                let bold = n_def(1, 1) != 0;
                 message.style.bold = bold;
                 message.style.bold_override = Some(bold);
             }
@@ -1845,5 +1845,39 @@ mod tests {
         plain.margin = [4, 4];
         markup(&host, &mut plain, "普通テキスト", &BTreeMap::new(), "plain-test").unwrap();
         assert_eq!(plain.top_overhang(), 0.0);
+    }
+
+    #[test]
+    fn message_tag_integers_use_delphi_strtointdef_fallback_on_overflow_and_typos() {
+        let host = MsgHost;
+        let mut fonts = BTreeMap::new();
+        fonts.insert(
+            0,
+            FontSlot {
+                alias: "default".into(),
+                style: Default::default(),
+            },
+        );
+        let mut msg = Message::new(1, [800, 600]);
+        // Reproduces real commercial 9-hex-digit color typo `[c,$FF4433330]` plus
+        // malformed integer arguments across style/layout tags.
+        markup(
+            &host,
+            &mut msg,
+            "[f,bad][pi,bad,7][s,16,bad][c,$FF4433330][rc,$123456789][rs,bad,bad][rp,bad,bad][rpi,bad,bad][p,bad,bad][spd,bad][b,bad][w,bad][cc,bad][pc,A,bad]B",
+            &fonts,
+            "typo-test",
+        )
+        .unwrap();
+        assert_eq!(msg.style.color, [255, 255, 255, 255]);
+        assert_eq!(msg.style.ruby_color, [255, 255, 255, 255]);
+        assert_eq!(msg.style.size, [16, 16]);
+        assert_eq!(msg.style.pitch, [0, 7]);
+        assert_eq!(msg.style.ruby_size, [10, 10]);
+        assert_eq!(msg.style.ruby_position, [0, -8]);
+        assert_eq!(msg.style.ruby_pitch, [0, 0]);
+        assert!(msg.style.bold);
+        let chars: String = msg.glyphs.iter().map(|g| g.character).collect();
+        assert_eq!(chars, "_AB");
     }
 }
