@@ -2686,21 +2686,48 @@ fn object_samples_time(o: &Object, now: u64) -> bool {
             }
         }
     }
+    fn motion_has_live_modifier(motion: &animation::Motion) -> bool {
+        motion.layers.iter().any(|track| {
+            track.enabled
+                && track.frames.iter().any(|key| {
+                    (0..4).any(|slot| {
+                        let base = 57 + 8 * slot;
+                        matches!(key[base], 1 | 5 | 7 | 8 | 9 | 10) && key[base + 1] != 0
+                    })
+                })
+        })
+    }
+    fn bundle_has_live_modifier(
+        bundle: &resources::Bundle,
+        motion_index: Option<usize>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        let own = match motion_index {
+            Some(idx) => bundle
+                .animation
+                .motions
+                .get(idx)
+                .is_some_and(motion_has_live_modifier),
+            None => bundle
+                .animation
+                .motions
+                .iter()
+                .any(motion_has_live_modifier),
+        };
+        own || bundle.images.iter().any(|member| {
+            member
+                .nested
+                .as_deref()
+                .is_some_and(|child| bundle_has_live_modifier(child, None, depth + 1))
+        })
+    }
     let has_live_modifier = || {
         o.bundle
             .as_ref()
-            .and_then(|b| b.animation.motions.get(o.motion))
-            .is_some_and(|motion| {
-                motion.layers.iter().any(|track| {
-                    track.enabled
-                        && track.frames.iter().any(|key| {
-                            (0..4).any(|slot| {
-                                let base = 57 + 8 * slot;
-                                matches!(key[base], 1 | 5 | 7 | 8 | 9 | 10) && key[base + 1] != 0
-                            })
-                        })
-                })
-            })
+            .is_some_and(|b| bundle_has_live_modifier(b, Some(o.motion), 0))
     };
     // An established clock answers for itself: it samples the reader clock only
     // while some track still has a key ahead (or carries a live time-varying
@@ -5924,6 +5951,28 @@ mod frame_dirty_tests {
         assert!(
             object_samples_time(&waving, 1_000),
             "a periodic key modifier must keep sampling the reader clock"
+        );
+        // A nested bundle carrying a periodic modifier must also keep sampling
+        // the reader clock even when the parent bundle has stopped at its last key.
+        let mut parent_with_nested = bundle(&[key(0, 0)]);
+        parent_with_nested.images.push(super::resources::Member {
+            name: "nested_wave".into(),
+            bytes: Arc::from([]),
+            metadata: serde_json::Value::Null,
+            slot: 0,
+            nested: Some(Box::new(bundle(&[wave_key]))),
+            model: None,
+            scene_model: None,
+        });
+        let nested_waving = Object {
+            kind: "img".into(),
+            bundle: Some(parent_with_nested.clone()),
+            animation_clocks: BTreeMap::from([(0, played(&parent_with_nested, 1_000, 3))]),
+            ..Default::default()
+        };
+        assert!(
+            object_samples_time(&nested_waving, 1_000),
+            "a nested bundle periodic key modifier must keep sampling the reader clock"
         );
         // `lv` writes only the clock; the fingerprint must still see it.
         let mut muted = Object {

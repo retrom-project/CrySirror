@@ -775,10 +775,16 @@ pub(super) fn sample(
         }
         // Native 0x4f1e20 -> 0x4f090c interpolates image (+0x06) and mask
         // (+0x07) indices with mode a[7] / strength a[8], truncates via
-        // _TRUNC, and clamps negative overshoot to 0.
+        // _TRUNC, clamps < 0 to 0, and clamps > 199 (except sentinel 255)
+        // to 199.
         let value = scalar(field, 7)?;
         ensure!(value.is_finite(), "QLIE image selector non-finite");
-        Ok((value.trunc() as i32).max(0))
+        let truncated = (value.trunc() as i32).max(0);
+        Ok(if truncated > 199 && truncated != 255 {
+            199
+        } else {
+            truncated
+        })
     };
     let mut sample = Sample {
         kind: a[1] as u8,
@@ -918,13 +924,14 @@ pub(super) fn sample(
                     }
                 }
             }
-            // 0x4f2d0c: external value bank lookup
+            // 0x4f2d0c: external value bank lookup (native bounds index to 0..=15)
             11 => {
                 let ext_idx = p[0].round() as i32;
-                usize::try_from(ext_idx)
-                    .ok()
-                    .and_then(|i| values.external.get(i).copied())
-                    .unwrap_or(0.0)
+                if (0..=15).contains(&ext_idx) {
+                    values.external[ext_idx as usize]
+                } else {
+                    0.0
+                }
             }
             _ => 0.0,
         };
@@ -1443,6 +1450,29 @@ mod tests {
         let st = sample(&static_track, 0, &values, &mut rng).unwrap().unwrap();
         assert_eq!(st.image, 255);
         assert_eq!(st.mask, -1);
+
+        // Native 0x4f090c clamps interpolated overshoot > 199 (except 255) to 199.
+        let mut o0 = [0i32; 115];
+        o0[0] = 0;
+        o0[1] = 4;
+        o0[7] = 1;
+        o0[8] = 100;
+        o0[9] = 190;
+        o0[10] = 255;
+        let mut o1 = [0i32; 115];
+        o1[0] = 100;
+        o1[1] = 4;
+        o1[9] = 230;
+        o1[10] = 255;
+        let over_track = Track {
+            name: "Overshoot".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![o0, o1],
+        };
+        let ov = sample(&over_track, 50, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(ov.image, 199); // trunc(210) -> clamped to 199
+        assert_eq!(ov.mask, 255); // sentinel 255 preserved
     }
 
     #[test]
@@ -1547,5 +1577,29 @@ mod tests {
         let s2 = sample(&wave_track, 250, &values, &mut rng).unwrap().unwrap();
         assert_eq!(s2.position, [60.0, 20.0]);
         assert_eq!(s2.scale[0], 150.0);
+
+        // Native 0x4f2d0c bounds fn=11 external lookup strictly to 0..=15.
+        let mut external_hi = [0.; 32];
+        external_hi[16] = 99.0;
+        let values_hi = Values {
+            external: external_hi,
+            elapsed: 0,
+            size: [82, 82],
+            canvas: [1280, 720],
+        };
+        let mut ext_key = [0i32; 115];
+        ext_key[1] = 4;
+        ext_key[33] = 10;
+        ext_key[57] = 11;
+        ext_key[58] = 13; // pos.x
+        ext_key[61] = 16; // out of native 0..=15 range -> delta 0
+        let ext_track = Track {
+            name: "ExtBounds".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![ext_key],
+        };
+        let se = sample(&ext_track, 0, &values_hi, &mut rng).unwrap().unwrap();
+        assert_eq!(se.position[0], 10.0);
     }
 }
