@@ -4970,7 +4970,7 @@ mod mix_group_tests {
             assert_eq!(o.ui_visible, Some(true), "{id} ui_visible");
             assert!(o.hit_bounds.is_some(), "{id} hit_bounds lost on return");
             assert!(
-                !o.published_children.is_empty() && !o.published_children[0].is_null(),
+                !o.published_children.is_empty() && o.published_children[0].is_some(),
                 "{id} sprite child layer dropped on return"
             );
         }

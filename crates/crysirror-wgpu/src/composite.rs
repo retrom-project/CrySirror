@@ -283,7 +283,6 @@ impl Renderer {
         assets: &mut Assets,
         canvas: [u32; 2],
     ) -> Result<()> {
-        self.retire_unused_textures(assets)?;
         let composites: Vec<_> = self
             .engine_frame
             .iter()
@@ -302,6 +301,7 @@ impl Renderer {
             }
             return Ok(());
         }
+        self.retire_unused_textures(assets)?;
         ensure!(composites.len() <= 8, "subtree composition limit");
         let bytes_per_pixel = self
             .format

@@ -37,6 +37,9 @@ pub(super) struct BrowserReadbackActor {
 
 impl BrowserReadbackActor {
     pub(super) fn poll(&mut self, gpu: &Gpu) {
+        if self.pending.is_empty() {
+            return;
+        }
         let _ = gpu.device.poll(wgpu::PollType::Poll);
         let finished: Vec<String> = self
             .pending

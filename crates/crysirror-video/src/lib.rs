@@ -416,16 +416,16 @@ pub(super) struct MpegStream {
     picture_prefix: Option<u32>,
     flushed: bool,
     pipe: na_mpeg2_decoder::av::MpegAvPipeline,
-    queue: std::collections::VecDeque<na_mpeg2_decoder::av::MpegRgbaFrame>,
+    pub(super) queue: std::collections::VecDeque<na_mpeg2_decoder::av::MpegRgbaFrame>,
     index: u64,
-    frame_ms: f64,
+    pub(super) frame_ms: f64,
     info: VideoInfo,
 }
-const MPEG_CHUNK: usize = 256 << 10;
+pub(super) const MPEG_CHUNK: usize = 256 << 10;
 
 /// Include the delimiter. The decoder keeps the header until its payload
 /// arrives. Carry the prefix across reads, including a split 00 00 01 00.
-fn picture_packet(bytes: &[u8], prefix: &mut u32) -> usize {
+pub(super) fn picture_packet(bytes: &[u8], prefix: &mut u32) -> usize {
     let mut word = *prefix;
     for (i, &byte) in bytes.iter().enumerate() {
         word = (word << 8) | u32::from(byte);
@@ -740,8 +740,9 @@ impl Player {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mpeg"))]
 mod streaming_mpeg_tests {
+    use super::mpeg_stream::{MPEG_CHUNK, picture_packet};
     use super::*;
     use std::io;
     use std::sync::{Arc, Mutex};

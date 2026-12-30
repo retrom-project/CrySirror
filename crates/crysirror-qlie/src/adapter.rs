@@ -119,7 +119,7 @@ struct Object {
     started: u64,
     offset: u64,
     children: Vec<u32>,
-    published_children: Vec<serde_json::Value>,
+    published_children: Vec<Option<crysirror_scene::layer::LayerSpec>>,
     ui_rect: Option<[f32; 4]>,
     channel: u32,
     gain: f32,
@@ -144,7 +144,7 @@ struct Object {
     hit_mask_bounds: Option<[f32; 4]>,
     /// Last layer spec the owning bar submitted for this part. `put` cancels
     /// motions, so an unchanged part must not be re-published every frame.
-    part_spec: Option<serde_json::Value>,
+    part_spec: Option<crysirror_scene::layer::LayerSpec>,
     /// Restored ABMP embedded-media clocks per image slot: (native sample
     /// ms, decoder clock ms). Consumed by the next decoder open so playback
     /// resumes the saved clock instead of restarting at zero.
@@ -538,6 +538,17 @@ impl QlieVm {
         self.api_calls += 1;
         Ok(())
     }
+    fn submit_batch(
+        &mut self,
+        h: &mut dyn HostServices,
+        batch: crysirror_scene::ServiceBatch,
+    ) -> Result<()> {
+        if !h.submit_engine_typed(self.client, 1, &batch)? {
+            h.submit_engine(self.client, 1, &serde_json::to_vec(&batch)?)?;
+        }
+        self.api_calls += 1;
+        Ok(())
+    }
     /// Absorb a failed asset acquisition or decode: the native object keeps its
     /// identity but stays empty, the story continues, and the gap is reported
     /// once in the engine log and retained for `diagnostics`.
@@ -692,7 +703,14 @@ impl QlieVm {
         #[cfg(target_arch = "wasm32")]
         let step_start = web_time::Instant::now();
         #[cfg(target_arch = "wasm32")]
-        const BROWSER_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
+        let browser_pump_budget = if self.boot.is_some()
+            || self.rebuild.is_some()
+            || self.frame_counter < 4
+        {
+            std::time::Duration::from_millis(12)
+        } else {
+            std::time::Duration::from_millis(6)
+        };
         if self.random.is_none() {
             use crysirror_core::service::{SessionSeedSource, SessionSeedState};
             if self.random_seed.is_none() {
@@ -777,7 +795,7 @@ impl QlieVm {
                         break;
                     }
                     #[cfg(target_arch = "wasm32")]
-                    if step_start.elapsed() < BROWSER_PUMP_BUDGET
+                    if step_start.elapsed() < browser_pump_budget
                         && crysirror_tasks::pump_browser_one()
                     {
                         continue;
@@ -1009,7 +1027,7 @@ impl QlieVm {
                             || self.filter_job.is_some()
                             || self.rule_preparation.is_pending();
                         if pool_wait
-                            && step_start.elapsed() < BROWSER_PUMP_BUDGET
+                            && step_start.elapsed() < browser_pump_budget
                             && crysirror_tasks::pump_browser_one()
                         {
                             continue;

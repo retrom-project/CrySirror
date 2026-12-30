@@ -197,6 +197,44 @@ pub struct SharedHost {
     pub(crate) vfx_sequences: BTreeMap<(u32, u32), serde_json::Value>,
 }
 impl SharedHost {
+    fn apply_engine_batch(
+        &mut self,
+        client: ClientId,
+        batch: &crysirror_scene::ServiceBatch,
+    ) -> crysirror_core::Result<()> {
+        // Font preparation joins the same atomic UI publication. Ordinary
+        // batches retain the existing fast path without cloning the UI.
+        let prepared = if batch
+            .ui
+            .iter()
+            .any(|op| matches!(op, crysirror_scene::ui::UiCommand::PutTooltip { .. }))
+        {
+            let mut ui = self.engine.ui.clone();
+            let text = self.text.for_client(client);
+            for op in &batch.ui {
+                if let crysirror_scene::ui::UiCommand::PutTooltip { tooltip } = op {
+                    ui.tooltips
+                        .prepare(client.0, tooltip, &text)
+                        .map_err(|e| Error::Io(format!("tooltip preparation: {e:#}")))?;
+                }
+            }
+            Some(ui)
+        } else {
+            None
+        };
+        let prior = prepared.map(|ui| std::mem::replace(&mut self.engine.ui, ui));
+        let result = self
+            .engine
+            .submit(client, batch)
+            .map_err(|e| Error::Io(format!("{e:#}")));
+        if result.is_err() {
+            if let Some(ui) = prior {
+                self.engine.ui = ui;
+            }
+        }
+        result
+    }
+
     /// Physical output for this frame. Clients can release their own request
     /// without cancelling another client's stronger motor.
     pub fn controller_rumble(&self) -> BTreeMap<u32, [u16; 2]> {
@@ -2060,37 +2098,25 @@ impl HostServices for SharedHost {
         }
         let batch: crysirror_scene::ServiceBatch =
             serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
-        // Font preparation joins the same atomic UI publication. Ordinary
-        // batches retain the existing fast path without cloning the UI.
-        let prepared = if batch
-            .ui
-            .iter()
-            .any(|op| matches!(op, crysirror_scene::ui::UiCommand::PutTooltip { .. }))
-        {
-            let mut ui = self.engine.ui.clone();
-            let text = self.text.for_client(client);
-            for op in &batch.ui {
-                if let crysirror_scene::ui::UiCommand::PutTooltip { tooltip } = op {
-                    ui.tooltips
-                        .prepare(client.0, tooltip, &text)
-                        .map_err(|e| Error::Io(format!("tooltip preparation: {e:#}")))?;
-                }
-            }
-            Some(ui)
-        } else {
-            None
-        };
-        let prior = prepared.map(|ui| std::mem::replace(&mut self.engine.ui, ui));
-        let result = self
-            .engine
-            .submit(client, &batch)
-            .map_err(|e| Error::Io(format!("{e:#}")));
-        if result.is_err() {
-            if let Some(ui) = prior {
-                self.engine.ui = ui;
-            }
+        self.apply_engine_batch(client, &batch)
+    }
+    fn submit_engine_typed(
+        &mut self,
+        client: ClientId,
+        schema: u32,
+        batch: &dyn core::any::Any,
+    ) -> crysirror_core::Result<bool> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
         }
-        result
+        if schema != 1 {
+            return Err(Error::Unsupported("engine batch schema"));
+        }
+        let Some(batch) = batch.downcast_ref::<crysirror_scene::ServiceBatch>() else {
+            return Ok(false);
+        };
+        self.apply_engine_batch(client, batch)?;
+        Ok(true)
     }
     fn publish_image_resource(
         &mut self,

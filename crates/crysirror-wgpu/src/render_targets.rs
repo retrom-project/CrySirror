@@ -229,9 +229,11 @@ impl Renderer {
                 targets.insert(Self::target_key(assets, target), target.clone());
             }
         }
-        // Retire superseded generations before reserving replacements. Queued
-        // wgpu command buffers retain old textures through their submissions.
-        self.retire_unused_textures(assets)?;
+        // Retire superseded generations only when allocating a missing target
+        // (avoids redundant per-frame `frame_cache_keys` scans on steady frames).
+        if targets.keys().any(|key| !self.textures.contains_key(key)) {
+            self.retire_unused_textures(assets)?;
+        }
         for (key, target) in targets {
             if self.textures.contains_key(&key) {
                 continue;

@@ -115,6 +115,198 @@ type CachedLayerFrame = (
 fn quad_bits(quad: [[f32; 2]; 4]) -> [[u32; 2]; 4] {
     quad.map(|p| [p[0].to_bits(), p[1].to_bits()])
 }
+
+fn default_layer_spec(
+    parent: Option<u32>,
+    rect: [f32; 4],
+    paint: crysirror_scene::layer::Paint,
+) -> crysirror_scene::layer::LayerSpec {
+    crysirror_scene::layer::LayerSpec {
+        pose_copies: None,
+        clock_paused: false,
+        id: 0,
+        parent,
+        rect,
+        paint,
+        transform: crysirror_scene::layer::SpriteTransform::default(),
+        order: [0, 0],
+        tie_order: None,
+        clip: None,
+        viewport_clip: None,
+        source_crop: None,
+        opacity: 255,
+        visible: true,
+        blend: crysirror_scene::layer::Blend::Normal,
+        uv: None,
+        sampling: crysirror_scene::layer::ImageSampling::default(),
+        filter: None,
+    }
+}
+
+fn default_widget_spec(
+    id: u32,
+    parent: u32,
+    rect: [f32; 4],
+    z: i32,
+    kind: crysirror_scene::ui::WidgetKind,
+    visible: bool,
+    enabled: bool,
+) -> crysirror_scene::ui::WidgetSpec {
+    crysirror_scene::ui::WidgetSpec {
+        bitmap: None,
+        key_events: Vec::new(),
+        key_event_scope: false,
+        slider_axis: crysirror_scene::ui::SliderAxis::Horizontal,
+        slider_inset: [0., 0.],
+        slider_keyboard: true,
+        keyboard_navigation: true,
+        keyboard_activation: true,
+        id,
+        parent: Some(parent),
+        rect,
+        kind,
+        flow: crysirror_scene::ui::Flow::Absolute,
+        padding: 0,
+        gap: 0,
+        z,
+        hit_mask: None,
+        visible,
+        enabled,
+        interaction_only: true,
+        keyboard_focusable: true,
+        focus_follows_pointer: false,
+        clip_children: false,
+        modal: false,
+        color: [52, 66, 88, 255],
+        text: String::new(),
+        max_length: 1024,
+        multiline: false,
+        read_only: false,
+        password: false,
+        no_wrap: false,
+        scroll_lines: 0,
+        activate_on_press: false,
+        font: None,
+        text_color: [245, 245, 245, 255],
+        text_inset: [6, 4],
+        text_size: 18,
+        on_activate: Vec::new(),
+        value: 0.,
+    }
+}
+
+fn ordered_state_eq(
+    a: &crysirror_scene::layer::ordered_state::Command,
+    b: &crysirror_scene::layer::ordered_state::Command,
+) -> bool {
+    use crysirror_scene::layer::ordered_state::Command as C;
+    match (a, b) {
+        (C::Reset, C::Reset) | (C::Pop, C::Pop) => true,
+        (C::Push { state: a }, C::Push { state: b }) => {
+            a.translation == b.translation
+                && a.scale == b.scale
+                && a.rotation == b.rotation
+                && a.pivot == b.pivot
+                && a.tint == b.tint
+                && a.add == b.add
+                && a.blend == b.blend
+                && a.linear == b.linear
+        }
+        _ => false,
+    }
+}
+
+fn legacy_mesh_spec_eq(
+    a: &crysirror_scene::legacy_mesh::Spec,
+    b: &crysirror_scene::legacy_mesh::Spec,
+) -> bool {
+    Arc::ptr_eq(&a.model, &b.model)
+        && a.object == b.object
+        && a.morph_object == b.morph_object
+        && a.morph_weight == b.morph_weight
+        && a.basis == b.basis
+        && a.post_transform == b.post_transform
+        && a.culling == b.culling
+        && a.view_origin == b.view_origin
+        && a.light_direction == b.light_direction
+        && a.uv_offset == b.uv_offset
+        && a.uv_bounds == b.uv_bounds
+        && a.tint == b.tint
+        && a.add == b.add
+        && a.blend_override == b.blend_override
+        && a.sampling_override == b.sampling_override
+        && a.textures == b.textures
+        && a.ignore_coverage == b.ignore_coverage
+}
+
+fn paint_eq(
+    a: &crysirror_scene::layer::Paint,
+    b: &crysirror_scene::layer::Paint,
+) -> bool {
+    use crysirror_scene::layer::Paint as P;
+    match (a, b) {
+        (P::Image { asset: a1, tint: t1 }, P::Image { asset: a2, tint: t2 }) => {
+            a1 == a2 && t1 == t2
+        }
+        (P::Solid { color: c1 }, P::Solid { color: c2 }) => c1 == c2,
+        (P::Group { tint: t1, add: a1 }, P::Group { tint: t2, add: a2 }) => t1 == t2 && a1 == a2,
+        (
+            P::GlyphView {
+                source: s1,
+                offset: o1,
+                range: r1,
+                raster_size: rs1,
+            },
+            P::GlyphView {
+                source: s2,
+                offset: o2,
+                range: r2,
+                raster_size: rs2,
+            },
+        ) => s1 == s2 && o1 == o2 && r1 == r2 && rs1 == rs2,
+        (P::CoverageReset { value: v1 }, P::CoverageReset { value: v2 }) => v1 == v2,
+        (P::CoverageWrite { paint: p1 }, P::CoverageWrite { paint: p2 }) => paint_eq(p1, p2),
+        (P::OrderedState { command: c1 }, P::OrderedState { command: c2 }) => {
+            ordered_state_eq(c1, c2)
+        }
+        (P::LegacyMesh { spec: s1 }, P::LegacyMesh { spec: s2 }) => legacy_mesh_spec_eq(s1, s2),
+        (P::Snapshot { size: s1, layers: l1 }, P::Snapshot { size: s2, layers: l2 }) => {
+            s1 == s2 && Arc::ptr_eq(l1, l2)
+        }
+        _ => false,
+    }
+}
+
+fn layer_spec_eq(
+    a: &crysirror_scene::layer::LayerSpec,
+    b: &crysirror_scene::layer::LayerSpec,
+) -> bool {
+    a.id == b.id
+        && a.parent == b.parent
+        && a.rect == b.rect
+        && a.order == b.order
+        && a.tie_order == b.tie_order
+        && a.opacity == b.opacity
+        && a.visible == b.visible
+        && a.blend == b.blend
+        && a.uv == b.uv
+        && a.sampling == b.sampling
+        && a.clip == b.clip
+        && a.viewport_clip == b.viewport_clip
+        && a.source_crop == b.source_crop
+        && a.clock_paused == b.clock_paused
+        && a.transform == b.transform
+        && a.filter == b.filter
+        && a.pose_copies.is_none()
+        && b.pose_copies.is_none()
+        && paint_eq(&a.paint, &b.paint)
+}
+
+enum CollisionEntry {
+    Rect([[f32; 2]; 4]),
+    Image(String, [[f32; 2]; 4]),
+}
+
 struct Traversal<'a> {
     host: &'a mut dyn HostServices,
     client: ClientId,
@@ -124,8 +316,9 @@ struct Traversal<'a> {
     ids: &'a mut BTreeSet<u32>,
     next_layer: &'a mut u32,
     next_image: &'a mut u32,
-    commands: &'a mut Vec<serde_json::Value>,
+    commands: &'a mut Vec<crysirror_scene::layer::LayerCommand>,
     layer_frames: &'a mut BTreeMap<u32, CachedLayerFrame>,
+    hierarchy_frames: BTreeMap<u32, crysirror_scene::projection::HierarchyFrame>,
     hit_mask_planes: &'a mut BTreeMap<String, crysirror_scene::ui::WidgetHitMask>,
     hit_mask_plane_bytes: &'a mut usize,
     hit_mask_plane_order: &'a mut std::collections::VecDeque<String>,
@@ -137,7 +330,7 @@ struct Traversal<'a> {
     message_alpha: [u8; 4],
     matte: Option<crysirror_scene::layer::LayerMask>,
     collision_pending: bool,
-    collision_regions: Vec<([f32;4],crysirror_scene::ui::WidgetHitMask)>,
+    collision_entries: Vec<CollisionEntry>,
     collision_keys: Vec<(String, [[u32; 2]; 4])>,
     collision_sources: Vec<String>,
     direct_sample: bool,
@@ -182,18 +375,18 @@ impl Traversal<'_> {
         }
     }
     fn collision_frame(&mut self, parent:u32) -> Result<crysirror_scene::projection::HierarchyFrame> {
+        if let Some(cached) = self.hierarchy_frames.get(&parent) {
+            return Ok(cached.clone());
+        }
         let mut nodes=Vec::new();
         let mut next=Some(parent);
         let mut seen=BTreeSet::new();
         while let Some(id)=next {
             ensure!(seen.insert(id) && seen.len()<=64, "QLIE collision ancestor hierarchy");
-            if let Some(node)=self.object.published_children.iter()
-                .find(|node|node["id"].as_u64()==Some(u64::from(id))) {
-                let rect:[f32;4]=serde_json::from_value(node["rect"].clone()).with_context(||format!("QLIE collision ancestor {id} of {:?}: {node}",self.object.asset))?;
-                let transform=if node["transform"].is_null(){Default::default()}
-                    else{serde_json::from_value::<crysirror_scene::layer::SpriteTransform>(node["transform"].clone())?};
-                nodes.push((rect,transform));
-                next=node["parent"].as_u64().map(u32::try_from).transpose()?;
+            if let Some(node)=self.object.published_children.iter().flatten()
+                .find(|node|node.id==id) {
+                nodes.push((node.rect,node.transform.clone()));
+                next=node.parent;
             } else if let Some((rect, transform, parent_id)) = self.layer_frames.get(&id) {
                 nodes.push((*rect, transform.clone()));
                 next = *parent_id;
@@ -214,6 +407,7 @@ impl Traversal<'_> {
         }
         let mut frame=crysirror_scene::projection::HierarchyFrame::default();
         for (rect,transform) in nodes.iter().rev(){frame.push(transform,[rect[0],rect[1]])?;}
+        self.hierarchy_frames.insert(parent, frame.clone());
         Ok(frame)
     }
     fn collision_quad(&mut self,parent:u32,sample:&animation::Sample,size:[f32;2],pivot:[f32;3],scale:[f32;2]) -> Result<Option<[[f32;2];4]>> {
@@ -222,17 +416,6 @@ impl Traversal<'_> {
         Ok(sprite_quad(&frame,&transform,
             [sample.position[0]-pivot[0],sample.position[1]-pivot[1]],
             [size[0],size[1]],self.canvas.map(|value|value as f32)))
-    }
-    fn collision_placeholder(&mut self, quad:[[f32;2];4]) -> Result<()> {
-        let plane=crysirror_scene::ui::WidgetHitMask {
-            size:[1,1],coverage:Arc::from([255u8]),threshold:1,
-            strict_bounds:false,source_from_local:None,regions:Vec::new(),
-        };
-        if let Some((bounds,mask))=plane.projected_source(quad,[0.,0.,self.canvas[0]as f32,self.canvas[1]as f32])? {
-            ensure!(self.collision_regions.len()<256,"QLIE collision region budget");
-            self.collision_regions.push((bounds,mask));
-        }
-        Ok(())
     }
     fn blend_mode(&self,sample:&animation::Sample)->u8 {
         if let Some(v) = self
@@ -257,7 +440,13 @@ impl Traversal<'_> {
         let mode=property_int(self.object,"tf",0)as u8;
         if mode==0 {sample.native_sampling}else{mode}
     }
-    fn layer(&mut self, mut spec: serde_json::Value) -> Result<u32> {
+    fn layer(
+        &mut self,
+        mut spec: crysirror_scene::layer::LayerSpec,
+        order_major: f32,
+        order_minor: i32,
+    ) -> Result<u32> {
+        use crysirror_scene::layer::{ImageSampling, LayerCommand, LayerFilter, Paint};
         ensure!(self.active < 2048, "QLIE live animation layer budget");
         if self.object.children.len() <= self.active {
             ensure!(*self.next_layer < 0x10000000, "QLIE layer IDs exhausted");
@@ -265,68 +454,71 @@ impl Traversal<'_> {
             *self.next_layer += 1;
         }
         if let Some(rgb) = self.object.colour {
-            if spec["paint"]["kind"] == "image" {
-                let mut tint = [255u32; 4];
-                if let Some(values) = spec["paint"]["tint"].as_array() {
-                    for (i, v) in values.iter().take(4).enumerate() {
-                        tint[i] = v.as_u64().unwrap_or(255) as u32;
-                    }
-                }
+            if let Paint::Image { tint, .. } = &mut spec.paint {
                 for i in 0..3 {
-                    tint[i] = tint[i] * u32::from(rgb[i]) / 255;
+                    tint[i] = (u32::from(tint[i]) * u32::from(rgb[i]) / 255) as u8;
                 }
-                spec["paint"]["tint"] = json!(tint);
             } else {
-                if !spec["filter"].is_object() {
-                    spec["filter"] = json!({});
-                }
-                let mut multiply = [1.; 3];
-                if let Some(previous) = spec["filter"]["multiply"].as_array() {
-                    for (i, v) in previous.iter().take(3).enumerate() {
-                        multiply[i] = v.as_f64().unwrap_or(1.) as f32;
-                    }
-                }
+                let filter = spec.filter.get_or_insert_with(LayerFilter::default);
                 for i in 0..3 {
-                    multiply[i] *= f32::from(rgb[i]) / 255.;
+                    filter.multiply[i] *= f32::from(rgb[i]) / 255.;
                 }
-                spec["filter"]["multiply"] = json!(multiply);
             }
         }
         if let Some(blend) = self.object.properties.get("native_bm").and_then(|v| v.first()) {
-            spec["blend"] = json!(animation::blend(blend.integer()?as u8));
+            spec.blend = animation::blend(blend.integer()? as u8);
         }
         //569388 quantizes only after native single-precision addition. Its
         //negative branch truncates then subtracts one, including exact negative
         //integers; parent layers carry geometry without a sorting fence.
-        let priority=self.priority+spec["order"][0].as_f64().unwrap_or(0.)as f32;
-        let minor=spec["order"][1].as_i64().unwrap_or(0);
-        spec["order"]=json!([queue_integer(priority)?,minor]);
-        let kind=spec["paint"]["kind"].as_str().unwrap_or("");
-        if self.coverage_write&&!matches!(kind,"group"|"ordered_state"|"coverage_reset"|"coverage_write") {
-            spec["paint"]=json!({"kind":"coverage_write","paint":spec["paint"].clone()});
+        let priority = self.priority + order_major;
+        spec.order = [queue_integer(priority)?, order_minor];
+        if self.coverage_write
+            && !matches!(
+                spec.paint,
+                Paint::Group { .. }
+                    | Paint::OrderedState { .. }
+                    | Paint::CoverageReset { .. }
+                    | Paint::CoverageWrite { .. }
+            )
+        {
+            spec.paint = Paint::CoverageWrite {
+                paint: Box::new(spec.paint),
+            };
         }
-        if !matches!(spec["paint"]["kind"].as_str(),Some("image"|"legacy_mesh"|"projected_mesh"|"coverage_write")) {
+        if !matches!(
+            spec.paint,
+            Paint::Image { .. }
+                | Paint::LegacyMesh { .. }
+                | Paint::ProjectedMesh { .. }
+                | Paint::CoverageWrite { .. }
+        ) {
             //Logical carriers and solid fills do not sample a texture.
-            spec.as_object_mut().unwrap().remove("sampling");
+            spec.sampling = ImageSampling::default();
         }
         let id = self.object.children[self.active];
-        spec["id"] = json!(id);
-        spec["tie_order"]=json!(self.tie_order_base|self.active as u64);
-        let rect: [f32; 4] = serde_json::from_value(spec["rect"].clone())?;
+        spec.id = id;
+        spec.tie_order = Some(self.tie_order_base | self.active as u64);
         ensure!(
-            crysirror_scene::layer::rect_valid(rect),
-            "QLIE animation geometry {rect:?}, resource {:?}, motion {}, node {id}",
+            crysirror_scene::layer::rect_valid(spec.rect),
+            "QLIE animation geometry {:?}, resource {:?}, motion {}, node {id}",
+            spec.rect,
             self.object.asset,
             self.object.motion
         );
         if self.object.published_children.len() <= self.active {
-            self.object.published_children.push(serde_json::Value::Null);
+            self.object.published_children.push(None);
         }
-        if self.object.published_children[self.active] != spec {
-            self.commands.push(json!({"op":"put","layer":spec}));
-            self.commands
-                .push(json!({"op":"set_depth","id":id,"depth":null}));
-            self.object.published_children[self.active] = spec;
+        let unchanged = self.object.published_children[self.active]
+            .as_ref()
+            .is_some_and(|prev| layer_spec_eq(prev, &spec));
+        if !unchanged {
+            self.commands.push(LayerCommand::Put {
+                layer: spec.clone(),
+            });
+            self.commands.push(LayerCommand::SetDepth { id, depth: None });
+            self.object.published_children[self.active] = Some(spec);
+            self.hierarchy_frames.clear();
         }
         self.active += 1;
         Ok(id)
@@ -541,7 +733,30 @@ impl Traversal<'_> {
             sample.scale[1] * sample.anchor[1] / 100.,
             sample.scale_z * sample.anchor_z / 100.,
         ];
-        let root=self.layer(json!({"parent":parent,"rect":[sample.position[0]-anchor[0],sample.position[1]-anchor[1],1,1],"paint":{"kind":"group"},"transform":{"z":sample.z-anchor[2],"pivot_x":anchor[0],"pivot_y":anchor[1],"pivot_z":anchor[2],"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians()}}))?;
+        let mut root_spec = default_layer_spec(
+            Some(parent),
+            [
+                sample.position[0] - anchor[0],
+                sample.position[1] - anchor[1],
+                1.,
+                1.,
+            ],
+            crysirror_scene::layer::Paint::Group {
+                tint: [255; 4],
+                add: [0.; 3],
+            },
+        );
+        root_spec.transform = crysirror_scene::layer::SpriteTransform {
+            z: sample.z - anchor[2],
+            pivot_x: anchor[0],
+            pivot_y: anchor[1],
+            pivot_z: anchor[2],
+            rotate: sample.rotation.to_radians(),
+            rotate_x: -sample.rotation_xy[0].to_radians(),
+            rotate_y: -sample.rotation_xy[1].to_radians(),
+            ..Default::default()
+        };
+        let root = self.layer(root_spec, 0., 0)?;
         let logical = nested
             .map(|b| b.animation.size.map(|n| n as f32))
             .or_else(|| image.as_ref().map(|i| i.size.map(|n| n as f32)))
@@ -561,6 +776,12 @@ impl Traversal<'_> {
                 factor
             }
         });
+        let node_blend = animation::blend(self.blend_mode(sample));
+        let node_sampling = crysirror_scene::layer::ImageSampling {
+            profile: crysirror_scene::layer::ImageSampleProfile::StoredByte128,
+            linear: matches!(self.sampling(sample), 2 | 3),
+            ..Default::default()
+        };
         for (ordinal, instance) in instances.into_iter().enumerate() {
             if instance.opacity == 0 {
                 continue;
@@ -568,12 +789,52 @@ impl Traversal<'_> {
             let mut tint = sample.tint.map(|v| v.clamp(0., 255.) as u8);
             tint[3] = (u16::from(tint[3]) * u16::from(instance.opacity) / 255) as u8;
             let paint = if let Some(image) = &image {
-                json!({"kind":"image","asset":image.path.relative(),"tint":tint})
+                crysirror_scene::layer::Paint::Image {
+                    asset: image.path.relative().to_owned(),
+                    tint,
+                }
             } else {
-                json!({"kind":"group","tint":[tint[0],tint[1],tint[2],255],"add":sample.add})
+                crysirror_scene::layer::Paint::Group {
+                    tint: [tint[0], tint[1], tint[2], 255],
+                    add: sample.add,
+                }
             };
-            let node_blend = animation::blend(self.blend_mode(sample));
-            let node=self.layer(json!({"parent":root,"rect":[instance.position[0]-virtual_size[0]*0.5,instance.position[1]-virtual_size[1]*0.5,logical[0].max(1.),logical[1].max(1.)],"order":[sample.order,0],"opacity":if nested.is_some(){tint[3]}else{255},"paint":paint,"blend":node_blend,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(sample),2|3)},"filter":{"add":sample.add,"multiply":if nested.is_some(){[f32::from(tint[0])/255.,f32::from(tint[1])/255.,f32::from(tint[2])/255.]}else{[1.,1.,1.]}},"transform":{"z":instance.position[2],"scale_x":scale[0],"scale_y":scale[1]}}))?;
+            let filter = crysirror_scene::layer::LayerFilter {
+                add: sample.add,
+                multiply: if nested.is_some() {
+                    [
+                        f32::from(tint[0]) / 255.,
+                        f32::from(tint[1]) / 255.,
+                        f32::from(tint[2]) / 255.,
+                    ]
+                } else {
+                    [1., 1., 1.]
+                },
+                ..Default::default()
+            };
+            let mut node_spec = default_layer_spec(
+                Some(root),
+                [
+                    instance.position[0] - virtual_size[0] * 0.5,
+                    instance.position[1] - virtual_size[1] * 0.5,
+                    logical[0].max(1.),
+                    logical[1].max(1.),
+                ],
+                paint,
+            );
+            node_spec.opacity = if nested.is_some() { tint[3] } else { 255 };
+            node_spec.blend = node_blend;
+            node_spec.sampling = node_sampling;
+            if filter != crysirror_scene::layer::LayerFilter::default() {
+                node_spec.filter = Some(filter);
+            }
+            node_spec.transform = crysirror_scene::layer::SpriteTransform {
+                z: instance.position[2],
+                scale_x: scale[0],
+                scale_y: scale[1],
+                ..Default::default()
+            };
+            let node = self.layer(node_spec, sample.order, 0)?;
             if let Some(child) = nested {
                 let previous = self.direct_sample;
                 let previous_scope = self.instance_scope;
@@ -917,7 +1178,15 @@ impl Traversal<'_> {
             if sample.kind == 12 {
                 //5A5D40 emits queue6 with literal255. Its globally sorted
                 //position resets the client coverage plane, even across objects.
-                self.layer(json!({"parent":draw_root,"rect":[0,0,1,1],"order":[sample.order,if matches!(sample.native_depth,0|4){0}else{128000}],"paint":{"kind":"coverage_reset","value":255}}))?;
+                self.layer(
+                    default_layer_spec(
+                        Some(draw_root),
+                        [0., 0., 1., 1.],
+                        crysirror_scene::layer::Paint::CoverageReset { value: 255 },
+                    ),
+                    sample.order,
+                    if matches!(sample.native_depth, 0 | 4) { 0 } else { 128000 },
+                )?;
                 continue;
             }
             if sample.kind == 0 {
@@ -937,16 +1206,10 @@ impl Traversal<'_> {
                 //ancestor transform as drawing, including rotated/nested views.
                 let Some(quad)=self.collision_quad(parent,&sample,[1.,1.],
                     [sample.anchor[0]/100.,sample.anchor[1]/100.,0.],sample.scale)? else {continue};
-                let plane=crysirror_scene::ui::WidgetHitMask {
-                    size:[1,1],coverage:Arc::from([255u8]),threshold:1,
-                    strict_bounds:false,source_from_local:None,regions:Vec::new(),
-                };
-                if let Some((bounds,mask))=plane.projected_source(quad,[0.,0.,self.canvas[0]as f32,self.canvas[1]as f32])? {
-                    ensure!(self.collision_regions.len()<256,"QLIE collision region budget");
-                    self.collision_regions.push((bounds,mask));
-                    self.collision_keys.push(("rect".to_owned(), quad_bits(quad)));
-                    self.collision_sources.push("rect".into());
-                }
+                ensure!(self.collision_entries.len()<256,"QLIE collision region budget");
+                self.collision_entries.push(CollisionEntry::Rect(quad));
+                self.collision_keys.push(("rect".to_owned(), quad_bits(quad)));
+                self.collision_sources.push("rect".into());
                 continue;
             }
             if sample.kind == 8 {
@@ -1000,7 +1263,6 @@ impl Traversal<'_> {
                         //A complete native table is synchronous; an unready
                         //source publishes nothing this frame (fail-closed).
                         self.collision_pending = true;
-                        self.collision_placeholder(quad)?;
                         continue;
                     };
                     let (owner, _) = self.object.hit_mask_job.take().unwrap();
@@ -1012,7 +1274,7 @@ impl Traversal<'_> {
                         self.insert_hit_mask_plane(owner, mask);
                     }
                 }
-                let plane = if let Some(plane) = self.hit_mask_planes.get(&source) {
+                if self.hit_mask_planes.contains_key(&source) {
                     if self
                         .hit_mask_plane_order
                         .back()
@@ -1022,20 +1284,15 @@ impl Traversal<'_> {
                             .retain(|existing| existing != &source);
                         self.hit_mask_plane_order.push_back(source.clone());
                     }
-                    plane
-                } else if let Some(plane) = self.object.hit_mask_sources.get(&source) {
-                    plane
-                } else {
+                } else if !self.object.hit_mask_sources.contains_key(&source) {
                     //Finish an already admitted source before requesting
                     //the latest image. Never publish a different image's
                     //coverage as this draw's successful collision result.
                     self.collision_pending = true;
-                    self.collision_placeholder(quad)?;
                     continue;
-                };
-                let Some((bounds,mask))=plane.projected_source(quad,[0.,0.,self.canvas[0]as f32,self.canvas[1]as f32])? else {continue};
-                ensure!(self.collision_regions.len()<256,"QLIE collision region budget");
-                self.collision_regions.push((bounds,mask));
+                }
+                ensure!(self.collision_entries.len()<256,"QLIE collision region budget");
+                self.collision_entries.push(CollisionEntry::Image(source.clone(), quad));
                 self.collision_keys.push(key);
                 self.collision_sources.push(source);
                 continue;
@@ -1057,7 +1314,15 @@ impl Traversal<'_> {
                 };
                 //567A34 applies these after the complete queue is sorted,
                 //including records belonging to other image objects.
-                self.layer(json!({"parent":draw_root,"rect":[0,0,1,1],"order":[sample.order,if matches!(sample.native_depth,0|4){0}else{128000}],"paint":{"kind":"ordered_state","command":command}}))?;
+                self.layer(
+                    default_layer_spec(
+                        Some(draw_root),
+                        [0., 0., 1., 1.],
+                        crysirror_scene::layer::Paint::OrderedState { command },
+                    ),
+                    sample.order,
+                    if matches!(sample.native_depth, 0 | 4) { 0 } else { 128000 },
+                )?;
                 continue;
             }
             let draw_parent = draw_root;
@@ -1125,7 +1390,30 @@ impl Traversal<'_> {
                     ignore_coverage:false,
                 };
                 let offset=member_offset(member)?;
-                self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-offset[0],sample.position[1]-offset[1],1,1],"order":[sample.order,0],"paint":{"kind":"legacy_mesh","spec":spec},"sampling":{"profile":"stored_byte128"},"transform":{"geometry_order":geometry_order(&sample,false),"pivot_x":offset[0],"pivot_y":offset[1],"pivot_z":-offset[2],"z":sample.z+offset[2],"scale_x":sample.scale[0]/100.,"scale_y":sample.scale[1]/100.,"scale_z":sample.scale_z/100.,"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"rotate":sample.rotation.to_radians()}}))?;
+                let mut mesh_spec = default_layer_spec(
+                    Some(draw_parent),
+                    [sample.position[0] - offset[0], sample.position[1] - offset[1], 1., 1.],
+                    crysirror_scene::layer::Paint::LegacyMesh { spec: Arc::new(spec) },
+                );
+                mesh_spec.sampling = crysirror_scene::layer::ImageSampling {
+                    profile: crysirror_scene::layer::ImageSampleProfile::StoredByte128,
+                    ..Default::default()
+                };
+                mesh_spec.transform = crysirror_scene::layer::SpriteTransform {
+                    geometry_order: geometry_order(&sample, false),
+                    pivot_x: offset[0],
+                    pivot_y: offset[1],
+                    pivot_z: -offset[2],
+                    z: sample.z + offset[2],
+                    scale_x: sample.scale[0] / 100.,
+                    scale_y: sample.scale[1] / 100.,
+                    scale_z: sample.scale_z / 100.,
+                    rotate_x: -sample.rotation_xy[0].to_radians(),
+                    rotate_y: -sample.rotation_xy[1].to_radians(),
+                    rotate: sample.rotation.to_radians(),
+                    ..Default::default()
+                };
+                self.layer(mesh_spec, sample.order, 0)?;
                 continue;
             }
             let mut nested = None;
@@ -1136,12 +1424,12 @@ impl Traversal<'_> {
             let mut text_surface = false;
             let mut raster_text_surface = false;
             let mut snapshot_view = false;
-            let mut view_uv = serde_json::Value::Null;
+            let mut view_uv: Option<[f32; 4]> = None;
             let mut direct_view_uv=false;
             let (mut paint, size) = if matches!(sample.kind, 1 | 14) {
                 // A unit quad keeps zero, negative and very large native fill
                 // dimensions in the shared transform instead of invalid bounds.
-                (json!({"kind":"solid","color":tint}), [1., 1.])
+                (crysirror_scene::layer::Paint::Solid { color: tint }, [1., 1.])
             } else {
                 let Some(member) = usize::try_from(sample.image)
                     .ok()
@@ -1225,9 +1513,15 @@ impl Traversal<'_> {
                 }
                 if let Some(view) = self.object.capture_views.get(&member.slot) {
                     snapshot_view = true;
-                    view_uv = view["uv"].clone();
+                    view_uv = if view["uv"].is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(view["uv"].clone())?)
+                    };
                     (
-                        view["paint"].clone(),
+                        serde_json::from_value::<crysirror_scene::layer::Paint>(
+                            view["paint"].clone(),
+                        )?,
                         [self.canvas[0] as f32, self.canvas[1] as f32],
                     )
                 } else if message_binding && self.object.message.is_some() {
@@ -1248,9 +1542,15 @@ impl Traversal<'_> {
                         let reference=std::array::from_fn(|i|second.metadata["virtual_size"][i].as_u64().filter(|v|*v>0).unwrap_or(u64::from(image.size[i]))as f32);
                         let crop=source_rect(sample.secondary_rect,reference);
                         ensure!(crop[2]>0.&&crop[3]>0.,"QLIE glyph-surface replacement requires a nonempty secondary sample view");
-                        view_uv=json!([crop[0]/reference[0],crop[1]/reference[1],(crop[0]+crop[2])/reference[0],(crop[1]+crop[3])/reference[1]]);
+                        view_uv=Some([crop[0]/reference[0],crop[1]/reference[1],(crop[0]+crop[2])/reference[0],(crop[1]+crop[3])/reference[1]]);
                         direct_view_uv=true;
-                        (json!({"kind":"image","asset":image.path.relative(),"tint":tint}),extent)
+                        (
+                            crysirror_scene::layer::Paint::Image {
+                                asset: image.path.relative().to_owned(),
+                                tint,
+                            },
+                            extent,
+                        )
                     }else{
                         //Imported text remains one engine-owned reveal source.
                         //Dual-texture blending still reads two decoded bitmaps
@@ -1274,16 +1574,35 @@ impl Traversal<'_> {
                                 "QLIE glyph-surface raster extent {raster:?}"
                             );
                             raster_text_surface = true;
-                            (json!({"kind":"glyph_view","source":message.layer,"offset":[0.,0.],"raster_size":raster}),extent)
+                            (
+                                crysirror_scene::layer::Paint::GlyphView {
+                                    source: message.layer,
+                                    offset: [0., 0.],
+                                    range: None,
+                                    raster_size: Some(raster),
+                                },
+                                extent,
+                            )
                         } else {
-                            (json!({"kind":"glyph_view","source":message.layer,"offset":[0.,0.]}),extent)
+                            (
+                                crysirror_scene::layer::Paint::GlyphView {
+                                    source: message.layer,
+                                    offset: [0., 0.],
+                                    range: None,
+                                    raster_size: None,
+                                },
+                                extent,
+                            )
                         }
                     }
                 } else if let Some(child) = &member.nested {
                     nested = Some(child.as_ref());
                     reference_z=child.animation.depth as f32;
                     (
-                        json!({"kind":"group"}),
+                        crysirror_scene::layer::Paint::Group {
+                            tint: [255; 4],
+                            add: [0.; 3],
+                        },
                         [
                             child.animation.size[0] as f32,
                             child.animation.size[1] as f32,
@@ -1368,11 +1687,11 @@ impl Traversal<'_> {
                             now_ms: media.clock_ms,
                         },
                     )?;
-                    let path = &media.path;
+                    let path = media.path.clone();
                     let info = self.host.media_info(self.client, media.id)?;
                     let Some(size) = info.size else { continue };
                     (
-                        json!({"kind":"image","asset":path,"tint":tint}),
+                        crysirror_scene::layer::Paint::Image { asset: path, tint },
                         [size[0] as f32, size[1] as f32],
                     )
                 } else {
@@ -1392,7 +1711,10 @@ impl Traversal<'_> {
                         image
                     };
                     (
-                        json!({"kind":"image","asset":image.path.relative(),"tint":tint}),
+                        crysirror_scene::layer::Paint::Image {
+                            asset: image.path.relative().to_owned(),
+                            tint,
+                        },
                         [image.size[0] as f32, image.size[1] as f32],
                     )
                 }
@@ -1409,22 +1731,39 @@ impl Traversal<'_> {
                         //567908 admits the coverage plane before raster cull.
                         //An empty image is still a zero-pixel write, preserving
                         //the distinction from no coverage producer at all.
-                        self.layer(json!({"parent":draw_parent,"rect":[sample.position[0],sample.position[1],1,1],"order":[sample.order,0],"opacity":0,"paint":{"kind":"coverage_write","paint":{"kind":"solid","color":[0,0,0,0]}},"transform":{"z":sample.z,"scale_x":0,"scale_y":0,"geometry_order":geometry_order(&sample,false)}}))?;
+                        let mut empty_spec = default_layer_spec(
+                            Some(draw_parent),
+                            [sample.position[0], sample.position[1], 1., 1.],
+                            crysirror_scene::layer::Paint::CoverageWrite {
+                                paint: Box::new(crysirror_scene::layer::Paint::Solid {
+                                    color: [0, 0, 0, 0],
+                                }),
+                            },
+                        );
+                        empty_spec.opacity = 0;
+                        empty_spec.transform = crysirror_scene::layer::SpriteTransform {
+                            z: sample.z,
+                            scale_x: 0.,
+                            scale_y: 0.,
+                            geometry_order: geometry_order(&sample, false),
+                            ..Default::default()
+                        };
+                        self.layer(empty_spec, sample.order, 0)?;
                     }
                     continue;
                 }
-                let base_uv: [f32; 4] = if view_uv.is_null() {
-                    [0., 0., 1., 1.]
-                } else {
-                    serde_json::from_value(view_uv.clone())?
-                };
-                if text_surface && !raster_text_surface {paint["offset"]=json!([-crop[0],-crop[1]]);} else if !direct_view_uv {
-                view_uv = json!([
-                    base_uv[0] + (base_uv[2] - base_uv[0]) * crop[0] / reference[0],
-                    base_uv[1] + (base_uv[3] - base_uv[1]) * crop[1] / reference[1],
-                    base_uv[0] + (base_uv[2] - base_uv[0]) * (crop[0] + crop[2]) / reference[0],
-                    base_uv[1] + (base_uv[3] - base_uv[1]) * (crop[1] + crop[3]) / reference[1]
-                ]);
+                let base_uv = view_uv.unwrap_or([0., 0., 1., 1.]);
+                if text_surface && !raster_text_surface {
+                    if let crysirror_scene::layer::Paint::GlyphView { offset, .. } = &mut paint {
+                        *offset = [-crop[0], -crop[1]];
+                    }
+                } else if !direct_view_uv {
+                    view_uv = Some([
+                        base_uv[0] + (base_uv[2] - base_uv[0]) * crop[0] / reference[0],
+                        base_uv[1] + (base_uv[3] - base_uv[1]) * crop[1] / reference[1],
+                        base_uv[0] + (base_uv[2] - base_uv[0]) * (crop[0] + crop[2]) / reference[0],
+                        base_uv[1] + (base_uv[3] - base_uv[1]) * (crop[1] + crop[3]) / reference[1],
+                    ]);
                 }
                 size = [crop[2], crop[3]];
             }
@@ -1473,21 +1812,26 @@ impl Traversal<'_> {
                 else{sample.scale_z/100.*if reference_z>0.&&virtual_depth>0.{virtual_depth/reference_z}else{1.}}
             }else{sample.scale_z/100.};
             let add = sample.add.map(|v|v.min(1.));
-            let mut filter = json!({"add":add});
-            if let Some(mask) = &self.matte {
-                filter["mask"] = serde_json::to_value(mask)?;
-            }
+            let mut filter = crysirror_scene::layer::LayerFilter {
+                add,
+                mask: self.matte.clone(),
+                ..Default::default()
+            };
             if sample.kind == 22 {
                 //5A5084 quantizes image sampling to2<<(Value1/32) texels.
                 //The shared distortion owns the sampling operation.
                 let cell = (2u32 << ((sample.mask_progress as i32).clamp(0, 255) / 32)) as f32;
-                filter["distortion"] = json!({"kind":"quantized","steps":[(texture_size[0]/cell).max(1.),(texture_size[1]/cell).max(1.)],"phase":[0.,0.]});
+                filter.distortion = Some(crysirror_scene::layer::Distortion::Quantized {
+                    steps: [(texture_size[0] / cell).max(1.), (texture_size[1] / cell).max(1.)],
+                    phase: [0., 0.],
+                });
             }
             if snapshot_view || text_surface {
-                filter["multiply"] = json!(tint[..3]
-                    .iter()
-                    .map(|v| f32::from(*v) / 255.)
-                    .collect::<Vec<_>>());
+                filter.multiply = [
+                    f32::from(tint[0]) / 255.,
+                    f32::from(tint[1]) / 255.,
+                    f32::from(tint[2]) / 255.,
+                ];
             }
             if sample.kind == 10 {
                 let mask_member = usize::try_from(sample.mask)
@@ -1505,9 +1849,17 @@ impl Traversal<'_> {
                     "QLIE rule mask power"
                 );
                 let progress = sample.mask_progress.clamp(0.0, 255.0);
-                filter["mask"] = json!({"asset":mask.path.relative(),"channel":"red",
-                    "offset":progress*(sample.mask_power+1.0),
-                    "scale":-sample.mask_power,"preserve_source_alpha":true});
+                filter.mask = Some(crysirror_scene::layer::LayerMask {
+                    asset: mask.path.relative().to_owned(),
+                    gray_alpha: false,
+                    channel: crysirror_scene::layer::MaskChannel::Red,
+                    offset: progress * (sample.mask_power + 1.0),
+                    scale: -sample.mask_power,
+                    preserve_source_alpha: true,
+                    alpha_operation: None,
+                    source_space: false,
+                    coverage: None,
+                });
             }
             // A nested ABMP can declare a zero logical canvas. It still
             // owns a transform for its children; Layers do not clip this
@@ -1542,8 +1894,14 @@ impl Traversal<'_> {
                 }
             }
             if nested.is_some() {
-                paint["tint"]=json!([tint[0],tint[1],tint[2],255]);
-                paint["add"]=json!(sample.add);
+                if let crysirror_scene::layer::Paint::Group {
+                    tint: group_tint,
+                    add: group_add,
+                } = &mut paint
+                {
+                    *group_tint = [tint[0], tint[1], tint[2], 255];
+                    *group_add = sample.add;
+                }
             }
             //5A5288 (type23) retains the parent's transformed anchor while
             //discarding its linear basis. The shared Layer property performs
@@ -1561,7 +1919,54 @@ impl Traversal<'_> {
             } else {
                 0.0
             };
-            let node=self.layer(json!({"parent":draw_parent,"rect":[sample.position[0]-pivot[0],sample.position[1]-pivot[1],node_size[0],node_size[1]],"order":[sample.order,0],"opacity":if snapshot_view||text_surface||nested.is_some() {tint[3]}else{255},"paint":paint,"uv":view_uv,"sampling":{"profile":"stored_byte128","linear":matches!(self.sampling(&sample),2|3)},"filter":if nested.is_some() {serde_json::Value::Null}else{filter.clone()},"source_crop":if text_surface && !raster_text_surface{json!([0.,text_crop_top,size[0],size[1]-text_crop_top])}else{serde_json::Value::Null},"transform":{"geometry_order":geometry_order(&sample,text_surface),"z":sample.z-pivot_z,"scale_x":scale[0],"scale_y":scale[1],"scale_z":scale_z,"pivot_x":pivot[0],"pivot_y":pivot[1],"pivot_z":pivot_z,"rotate":sample.rotation.to_radians(),"rotate_x":-sample.rotation_xy[0].to_radians(),"rotate_y":-sample.rotation_xy[1].to_radians(),"inherit_parent_basis":sample.kind!=23},"blend":node_blend}))?;
+            let mut node_spec = default_layer_spec(
+                Some(draw_parent),
+                [
+                    sample.position[0] - pivot[0],
+                    sample.position[1] - pivot[1],
+                    node_size[0],
+                    node_size[1],
+                ],
+                paint,
+            );
+            node_spec.opacity = if snapshot_view || text_surface || nested.is_some() {
+                tint[3]
+            } else {
+                255
+            };
+            node_spec.uv = view_uv;
+            node_spec.sampling = crysirror_scene::layer::ImageSampling {
+                profile: crysirror_scene::layer::ImageSampleProfile::StoredByte128,
+                linear: matches!(self.sampling(&sample), 2 | 3),
+                ..Default::default()
+            };
+            node_spec.filter = if nested.is_some() || filter == crysirror_scene::layer::LayerFilter::default() {
+                None
+            } else {
+                Some(filter)
+            };
+            node_spec.source_crop = if text_surface && !raster_text_surface {
+                Some([0., text_crop_top, size[0], size[1] - text_crop_top])
+            } else {
+                None
+            };
+            node_spec.transform = crysirror_scene::layer::SpriteTransform {
+                geometry_order: geometry_order(&sample, text_surface),
+                z: sample.z - pivot_z,
+                scale_x: scale[0],
+                scale_y: scale[1],
+                scale_z,
+                pivot_x: pivot[0],
+                pivot_y: pivot[1],
+                pivot_z,
+                rotate: sample.rotation.to_radians(),
+                rotate_x: -sample.rotation_xy[0].to_radians(),
+                rotate_y: -sample.rotation_xy[1].to_radians(),
+                inherit_parent_basis: sample.kind != 23,
+                ..Default::default()
+            };
+            node_spec.blend = node_blend;
+            let node = self.layer(node_spec, sample.order, 0)?;
             if let Some(child) = nested {
                 let previous_priority=self.priority;
                 let previous_blend = self.inherited_blend;
@@ -1700,9 +2105,10 @@ pub(super) fn image_extent(object: &Object) -> [f32; 2] {
 fn update_bars(
     vm: &mut QlieVm,
     h: &mut dyn HostServices,
-    commands: &mut Vec<serde_json::Value>,
-    ui: &mut Vec<serde_json::Value>,
+    commands: &mut Vec<crysirror_scene::layer::LayerCommand>,
+    ui: &mut Vec<crysirror_scene::ui::UiCommand>,
 ) -> Result<()> {
+    use crysirror_scene::ui::{SliderAxis, UiCommand, WidgetKind};
     let host_now = h.now_ms();
     let input_thread = vm.input_thread();
     let output_mask = vm.output_mask_for(vm.host_thread);
@@ -1736,7 +2142,10 @@ fn update_bars(
         };
         if !bar.visible || !QlieVm::output_mask_allows_with(bar, output_mask) {
             if bar.ui_registered && bar.ui_visible != Some(false) {
-                ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
+                ui.push(UiCommand::SetVisible {
+                    id: bar.layer,
+                    visible: false,
+                });
                 vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
             }
             hide_bar_parts(vm);
@@ -1759,7 +2168,10 @@ fn update_bars(
                         .join(",")
                 );
                 if bar.ui_registered && bar.ui_visible != Some(false) {
-                    ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
+                    ui.push(UiCommand::SetVisible {
+                        id: bar.layer,
+                        visible: false,
+                    });
                     vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                 }
                 hide_bar_parts(vm);
@@ -1772,7 +2184,10 @@ fn update_bars(
                 Some(object) => image_extent(object),
                 None => {
                     if bar.ui_registered && bar.ui_visible != Some(false) {
-                        ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
+                        ui.push(UiCommand::SetVisible {
+                            id: bar.layer,
+                            visible: false,
+                        });
                         vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                     }
                     hide_bar_parts(vm);
@@ -1786,7 +2201,10 @@ fn update_bars(
             Some(object) => image_extent(object),
             None => {
                 if bar.ui_registered && bar.ui_visible != Some(false) {
-                    ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
+                    ui.push(UiCommand::SetVisible {
+                        id: bar.layer,
+                        visible: false,
+                    });
                     vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
                 }
                 hide_bar_parts(vm);
@@ -1800,7 +2218,10 @@ fn update_bars(
         //Only the retained input rectangle needs a positive track extent.
         if track.iter().any(|v| *v <= 0.) {
             if bar.ui_registered && bar.ui_visible != Some(false) {
-                ui.push(json!({"op":"set_visible","id":bar.layer,"visible":false}));
+                ui.push(UiCommand::SetVisible {
+                    id: bar.layer,
+                    visible: false,
+                });
                 vm.objects.get_mut(&id).unwrap().ui_visible = Some(false);
             }
             hide_bar_parts(vm);
@@ -1897,19 +2318,38 @@ fn update_bars(
         let value_bits = value.to_bits();
         if bar.ui_registered {
             if bar.ui_visible != Some(true) {
-                ui.push(json!({"op":"set_visible","id":layer,"visible":true}));
+                ui.push(UiCommand::SetVisible {
+                    id: layer,
+                    visible: true,
+                });
             }
             if bar.ui_enabled != Some(enabled) {
-                ui.push(json!({"op":"set_enabled","id":layer,"enabled":enabled}));
+                ui.push(UiCommand::SetEnabled { id: layer, enabled });
             }
             if bar.ui_rect != Some(rect) {
-                ui.push(json!({"op":"set_rect","id":layer,"rect":rect}));
+                ui.push(UiCommand::SetRect { id: layer, rect });
             }
             if bar.ui_bar_value != Some(value_bits) {
-                ui.push(json!({"op":"set_value","id":layer,"value":value}));
+                ui.push(UiCommand::SetValue { id: layer, value });
             }
         } else {
-            ui.push(json!({"op":"put","widget":{"id":layer,"parent":widget_roots[usize::from(bar.thread == ThreadKind::System)],"rect":rect,"z":bar.position[2],"kind":"slider","slider_axis":if vertical{"vertical"}else{"horizontal"},"slider_inset":insets,"visible":true,"enabled":enabled,"interaction_only":true,"value":value}}));
+            let mut widget = default_widget_spec(
+                layer,
+                widget_roots[usize::from(bar.thread == ThreadKind::System)],
+                rect,
+                bar.position[2],
+                WidgetKind::Slider,
+                true,
+                enabled,
+            );
+            widget.slider_axis = if vertical {
+                SliderAxis::Vertical
+            } else {
+                SliderAxis::Horizontal
+            };
+            widget.slider_inset = insets;
+            widget.value = value;
+            ui.push(UiCommand::Put { widget });
         }
         let bar = vm.objects.get_mut(&id).unwrap();
         let bar_priority = bar.position[2];
@@ -2027,7 +2467,7 @@ fn bar_part(object: &Object) -> Option<BarPart> {
 /// cancel the layer's motions, so identical specs are withheld.
 fn publish_bar_part(
     vm: &mut QlieVm,
-    commands: &mut Vec<serde_json::Value>,
+    commands: &mut Vec<crysirror_scene::layer::LayerCommand>,
     bar_layer: u32,
     child_id: &str,
     draw: Option<([f32; 4], [f32; 4], String)>,
@@ -2048,14 +2488,38 @@ fn publish_bar_part(
             // their sibling sprites, with the fill above the track and the
             // thumb above both, blended in native sRGB byte space.
             let tie_order = (u64::from(bar_layer) << 32) | u64::from(z.max(0) as u32);
-            Some(json!({"id":object.layer,"parent":bar_layer,"rect":rect,"order":[order,0],"tie_order":tie_order,"paint":{"kind":"image","asset":asset},"uv":uv,"blend":animation::blend(0),"sampling":{"profile":"stored_byte128","linear":true}}))
+            let mut spec = default_layer_spec(
+                Some(bar_layer),
+                rect,
+                crysirror_scene::layer::Paint::Image {
+                    asset,
+                    tint: [255; 4],
+                },
+            );
+            spec.id = object.layer;
+            spec.order = [order, 0];
+            spec.tie_order = Some(tie_order);
+            spec.uv = Some(uv);
+            spec.blend = animation::blend(0);
+            spec.sampling = crysirror_scene::layer::ImageSampling {
+                profile: crysirror_scene::layer::ImageSampleProfile::StoredByte128,
+                linear: true,
+                ..Default::default()
+            };
+            Some(spec)
         }
         None => None,
     };
     match spec {
         Some(spec) => {
-            if object.part_spec.as_ref() != Some(&spec) {
-                commands.push(json!({"op":"put","layer":spec}));
+            if !object
+                .part_spec
+                .as_ref()
+                .is_some_and(|prev| layer_spec_eq(prev, &spec))
+            {
+                commands.push(crysirror_scene::layer::LayerCommand::Put {
+                    layer: spec.clone(),
+                });
                 object.part_spec = Some(spec);
             }
             object.created = true;
@@ -2063,7 +2527,10 @@ fn publish_bar_part(
         }
         None => {
             if object.created && object.part_spec.take().is_some() {
-                commands.push(json!({"op":"set_visible","id":object.layer,"visible":false}));
+                commands.push(crysirror_scene::layer::LayerCommand::SetVisible {
+                    id: object.layer,
+                    visible: false,
+                });
             }
             object.visible = false;
         }
@@ -2076,7 +2543,7 @@ fn publish_bar_part(
 /// at native coordinates/offsets under `bar_layer`.
 fn publish_bar_group(
     vm: &mut QlieVm,
-    commands: &mut Vec<serde_json::Value>,
+    commands: &mut Vec<crysirror_scene::layer::LayerCommand>,
     bar_layer: u32,
     child_id: &str,
     rect: [f32; 4],
@@ -2091,9 +2558,25 @@ fn publish_bar_group(
         .checked_add(z)
         .context("QLIE scrollbar part priority overflow")?;
     let tie_order = (u64::from(bar_layer) << 32) | u64::from(z.max(0) as u32);
-    let spec = json!({"id":object.layer,"parent":bar_layer,"rect":rect,"order":[order,0],"tie_order":tie_order,"paint":{"kind":"group"}});
-    if object.part_spec.as_ref() != Some(&spec) {
-        commands.push(json!({"op":"put","layer":spec}));
+    let mut spec = default_layer_spec(
+        Some(bar_layer),
+        rect,
+        crysirror_scene::layer::Paint::Group {
+            tint: [255; 4],
+            add: [0.; 3],
+        },
+    );
+    spec.id = object.layer;
+    spec.order = [order, 0];
+    spec.tie_order = Some(tie_order);
+    if !object
+        .part_spec
+        .as_ref()
+        .is_some_and(|prev| layer_spec_eq(prev, &spec))
+    {
+        commands.push(crysirror_scene::layer::LayerCommand::Put {
+            layer: spec.clone(),
+        });
         object.part_spec = Some(spec);
     }
     object.created = true;
@@ -2734,7 +3217,12 @@ mod tests {
         update(&mut vm, &mut host).unwrap();
         let layers = &vm.objects["image"].published_children;
         assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0]["paint"]["asset"], "decoded/1");
+        let crysirror_scene::layer::Paint::Image { asset, .. } =
+            &layers[0].as_ref().unwrap().paint
+        else {
+            panic!("expected image paint");
+        };
+        assert_eq!(asset, "decoded/1");
         assert_eq!(host.image_lookups, 2, "both inputs acquired just once");
         assert_eq!(vm.next_image, 1);
         // Entering the animation traversal again would require its random state.
@@ -2841,34 +3329,50 @@ mod tests {
         vm.objects.insert("msg".into(), object);
         let mut host = Host::default();
         update(&mut vm, &mut host).unwrap();
-        let layer = &vm.objects["msg"].published_children[0];
-        assert_eq!(layer["paint"]["kind"], "glyph_view");
-        assert_eq!(layer["paint"]["source"], 42);
-        assert_eq!(layer["paint"]["offset"], json!([0.0, 0.0]));
-        assert_eq!(layer["paint"]["raster_size"], json!([320, 80]));
-        assert!(layer["source_crop"].is_null());
-        assert_eq!(layer["uv"], json!([0.25, 0.25, 0.75, 0.75]));
-        assert_eq!(layer["filter"]["mask"]["asset"], "rule.png");
-        assert_eq!(layer["filter"]["mask"]["offset"], json!(640.0));
-        assert_eq!(layer["filter"]["mask"]["scale"], json!(-4.0));
-        assert_eq!(layer["filter"]["mask"]["preserve_source_alpha"], json!(true));
+        let layer = vm.objects["msg"].published_children[0].as_ref().unwrap();
+        let crysirror_scene::layer::Paint::GlyphView {
+            source,
+            offset,
+            raster_size,
+            ..
+        } = &layer.paint
+        else {
+            panic!("expected glyph_view");
+        };
+        assert_eq!(*source, 42);
+        assert_eq!(*offset, [0.0, 0.0]);
+        assert_eq!(*raster_size, Some([320, 80]));
+        assert!(layer.source_crop.is_none());
+        assert_eq!(layer.uv, Some([0.25, 0.25, 0.75, 0.75]));
+        let mask = layer.filter.as_ref().unwrap().mask.as_ref().unwrap();
+        assert_eq!(mask.asset, "rule.png");
+        assert_eq!(mask.offset, 640.0);
+        assert_eq!(mask.scale, -4.0);
+        assert!(mask.preserve_source_alpha);
 
         // At the fully visible endpoint (mask_progress == 255), stay on the
         // lightweight non-raster GlyphView path.
         vm.objects.get_mut("msg").unwrap().motion = 1;
         update(&mut vm, &mut host).unwrap();
-        let layer = &vm.objects["msg"].published_children[0];
-        assert_eq!(layer["paint"]["kind"], "glyph_view");
-        assert!(layer["paint"]["raster_size"].is_null());
-        assert_eq!(layer["source_crop"], json!([0.0, 0.0, 320.0, 80.0]));
+        let layer = vm.objects["msg"].published_children[0].as_ref().unwrap();
+        let crysirror_scene::layer::Paint::GlyphView { raster_size, .. } = &layer.paint else {
+            panic!("expected glyph_view");
+        };
+        assert!(raster_size.is_none());
+        assert_eq!(layer.source_crop, Some([0.0, 0.0, 320.0, 80.0]));
 
         // Mosaic distortion (kind 22) on a glyph surface also uses raster_size.
         vm.objects.get_mut("msg").unwrap().motion = 2;
         update(&mut vm, &mut host).unwrap();
-        let layer = &vm.objects["msg"].published_children[0];
-        assert_eq!(layer["paint"]["kind"], "glyph_view");
-        assert_eq!(layer["paint"]["raster_size"], json!([320, 80]));
-        assert_eq!(layer["filter"]["distortion"]["kind"], "quantized");
+        let layer = vm.objects["msg"].published_children[0].as_ref().unwrap();
+        let crysirror_scene::layer::Paint::GlyphView { raster_size, .. } = &layer.paint else {
+            panic!("expected glyph_view");
+        };
+        assert_eq!(*raster_size, Some([320, 80]));
+        assert!(matches!(
+            layer.filter.as_ref().unwrap().distortion,
+            Some(crysirror_scene::layer::Distortion::Quantized { .. })
+        ));
     }
 
     fn set_value(vm: &mut QlieVm, host: &mut Host, value: i32, duration: i32) {
@@ -3212,8 +3716,11 @@ mod tests {
         let mut ui = Vec::new();
         update_bars(&mut vm, &mut host, &mut commands, &mut ui).unwrap();
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0]["layer"]["paint"]["kind"], "group");
-        assert_eq!(commands[0]["layer"]["rect"], json!([0., 0., 308., 18.]));
+        let crysirror_scene::layer::LayerCommand::Put { layer } = &commands[0] else {
+            panic!("expected Put layer command");
+        };
+        assert!(matches!(layer.paint, crysirror_scene::layer::Paint::Group { .. }));
+        assert_eq!(layer.rect, [0., 0., 308., 18.]);
         assert!(vm.objects["bar/track"].visible);
         assert_eq!(vm.objects["bar/track"].position[2], 100);
     }
@@ -3581,7 +4088,13 @@ mod tests {
         };
         super::update(&mut vm, &mut host).unwrap();
         // Child node inherits root `*rep` alias `"route_b" -> 42` without failing.
-        assert_eq!(vm.objects["alias_obj"].published_children[1]["rect"][0], 42.0);
+        assert_eq!(
+            vm.objects["alias_obj"].published_children[1]
+                .as_ref()
+                .unwrap()
+                .rect[0],
+            42.0
+        );
 
         // Empty and unknown labels fall back cleanly to 0.0 (matching Delphi StrToFloatDef).
         for raw in ["", "unmapped_label", "$ZZZ", "NaN"] {
@@ -3591,7 +4104,13 @@ mod tests {
                 .properties
                 .insert("exv/1".into(), vec![Value::Text(raw.into())]);
             super::update(&mut vm, &mut host).unwrap();
-            assert_eq!(vm.objects["alias_obj"].published_children[1]["rect"][0], 0.0);
+            assert_eq!(
+                vm.objects["alias_obj"].published_children[1]
+                    .as_ref()
+                    .unwrap()
+                    .rect[0],
+                0.0
+            );
         }
     }
 
@@ -3664,21 +4183,21 @@ mod tests {
             change: None,
             ..Default::default()
         };
-        let validate_child = |raw: &serde_json::Value| -> crysirror_scene::layer::LayerSpec {
-            let mut spec: crysirror_scene::layer::LayerSpec =
-                serde_json::from_value(raw.clone()).unwrap();
-            spec.parent = None;
-            spec.paint.validate().expect("paint valid");
-            spec.transform.validate().expect("transform valid");
-            assert!(
-                spec.rect.iter().all(|v| v.is_finite() && v.abs() <= 1_000_000.)
-                    && spec.rect[2] > 0.
-                    && spec.rect[3] > 0.,
-                "rect valid: {:?}",
-                spec.rect
-            );
-            spec
-        };
+        let validate_child =
+            |raw: &Option<crysirror_scene::layer::LayerSpec>| -> crysirror_scene::layer::LayerSpec {
+                let mut spec = raw.as_ref().unwrap().clone();
+                spec.parent = None;
+                spec.paint.validate().expect("paint valid");
+                spec.transform.validate().expect("transform valid");
+                assert!(
+                    spec.rect.iter().all(|v| v.is_finite() && v.abs() <= 1_000_000.)
+                        && spec.rect[2] > 0.
+                        && spec.rect[3] > 0.,
+                    "rect valid: {:?}",
+                    spec.rect
+                );
+                spec
+            };
 
         // Frame 0 also samples frame 1 as the lookahead key; must not fail.
         super::update(&mut vm, &mut host).unwrap();
@@ -3702,7 +4221,7 @@ mod tests {
         use crysirror_scene::{
             canvas_lens::CanvasLens,
             layer::{Blend, SpriteTransform},
-            legacy_mesh::{self, Face, Material, Model, Object as MeshObject, Scene, Spec},
+            legacy_mesh::{self, Face, Material, Model, Object as MeshObject, Scene},
             projection::sprite_model_matrix,
         };
 
@@ -3866,18 +4385,17 @@ mod tests {
 
         let published = &vm.objects["model_obj"].published_children;
         assert_eq!(published.len(), 2);
-        let parent_layer = &published[0];
-        let model_layer = &published[1];
-        assert_eq!(model_layer["paint"]["kind"], "legacy_mesh");
-        let spec: Spec = serde_json::from_value(model_layer["paint"]["spec"].clone()).unwrap();
+        let parent_layer = published[0].as_ref().unwrap();
+        let model_layer = published[1].as_ref().unwrap();
+        let crysirror_scene::layer::Paint::LegacyMesh { spec } = &model_layer.paint else {
+            panic!("expected legacy_mesh");
+        };
         assert!(
             spec.post_transform.is_none(),
             "model must stay in screen Z space without a second Z reflection"
         );
-        let parent_tf: SpriteTransform =
-            serde_json::from_value(parent_layer["transform"].clone()).unwrap();
-        let model_tf: SpriteTransform =
-            serde_json::from_value(model_layer["transform"].clone()).unwrap();
+        let parent_tf = &parent_layer.transform;
+        let model_tf = &model_layer.transform;
         let root_tf = SpriteTransform {
             z: 1000.,
             canvas_projection: Some(CanvasLens {
@@ -3891,13 +4409,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        let parent_rect: [f32; 4] = serde_json::from_value(parent_layer["rect"].clone()).unwrap();
-        let model_rect: [f32; 4] = serde_json::from_value(model_layer["rect"].clone()).unwrap();
+        let parent_rect = parent_layer.rect;
+        let model_rect = model_layer.rect;
         let world_matrix = sprite_model_matrix(&root_tf, 0., 0.)
-            * sprite_model_matrix(&parent_tf, parent_rect[0], parent_rect[1])
-            * sprite_model_matrix(&model_tf, model_rect[0], model_rect[1]);
+            * sprite_model_matrix(parent_tf, parent_rect[0], parent_rect[1])
+            * sprite_model_matrix(model_tf, model_rect[0], model_rect[1]);
 
-        let frame = legacy_mesh::evaluate(&spec, world_matrix, &root_tf, vm.config.canvas).unwrap();
+        let frame = legacy_mesh::evaluate(spec, world_matrix, &root_tf, vm.config.canvas).unwrap();
         assert_eq!(frame.parts.len(), 1, "front-facing quad must not be culled");
         let xs: Vec<f32> = frame.parts[0]
             .vertices
@@ -3963,14 +4481,18 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     let mut frozen_random = vm.paused_random.clone();
     let input_thread = vm.input_thread();
     let widget_roots = [vm.root_layer_for(ThreadKind::Game), vm.root_layer_for(ThreadKind::System)];
-    let mut commands = Vec::new();
-    let mut ui = Vec::new();
+    let mut commands: Vec<crysirror_scene::layer::LayerCommand> = Vec::new();
+    let mut ui: Vec<crysirror_scene::ui::UiCommand> = Vec::new();
     update_bars(vm, h, &mut commands, &mut ui)?;
     // Scrollbar part roots must exist before parts query their hierarchy.
     if !commands.is_empty() || !ui.is_empty() {
-        vm.submit(
+        vm.submit_batch(
             h,
-            json!({"layers":std::mem::take(&mut commands),"ui":std::mem::take(&mut ui)}),
+            crysirror_scene::ServiceBatch {
+                layers: std::mem::take(&mut commands),
+                ui: std::mem::take(&mut ui),
+                ..Default::default()
+            },
         )?;
     }
     let message_alpha = vm
@@ -4093,12 +4615,18 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             && QlieVm::has_managed_layer_visibility(o)
             && o.layer_visible != Some(effective_visible)
         {
-            commands.push(json!({"op":"set_visible","id":o.layer,"visible":effective_visible}));
+            commands.push(crysirror_scene::layer::LayerCommand::SetVisible {
+                id: o.layer,
+                visible: effective_visible,
+            });
             o.layer_visible = Some(effective_visible);
         }
         if !o.created || !effective_visible || o.preparing || slot_overrides_pending {
             if o.ui_registered && !effective_visible && o.ui_visible != Some(false) {
-                ui.push(json!({"op":"set_visible","id":o.layer,"visible":false}));
+                ui.push(crysirror_scene::ui::UiCommand::SetVisible {
+                    id: o.layer,
+                    visible: false,
+                });
                 o.ui_visible = Some(false);
             }
             continue;
@@ -4122,9 +4650,13 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 .unwrap_or([1.; 3]);
             o.colour = Some(multiply.map(|v| (v * 255.).clamp(0., 255.) as u8));
             if let Some(message) = o.message.as_ref().filter(|m| m.created) {
-                commands.push(
-                    json!({"op":"set_filter","id":message.layer,"filter":{"multiply":multiply}}),
-                );
+                commands.push(crysirror_scene::layer::LayerCommand::SetFilter {
+                    id: message.layer,
+                    filter: Some(crysirror_scene::layer::LayerFilter {
+                        multiply,
+                        ..Default::default()
+                    }),
+                });
             }
         }
         let thread_sys = sys_flags[usize::from(o.thread == ThreadKind::System)];
@@ -4288,7 +4820,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             }
         }
         let mut collision_pending = false;
-        let mut collision_regions = Vec::new();
+        let mut collision_entries = Vec::new();
         let mut collision_keys = Vec::new();
         let mut collision_sources = Vec::new();
         let active = if let Some(bundle) = o.bundle.take() {
@@ -4302,6 +4834,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 next_image: &mut vm.next_image,
                 commands: &mut commands,
                 layer_frames: &mut layer_frames,
+                hierarchy_frames: BTreeMap::new(),
                 hit_mask_planes: &mut vm.hit_mask_plane_cache,
                 hit_mask_plane_bytes: &mut vm.hit_mask_plane_bytes,
                 hit_mask_plane_order: &mut vm.hit_mask_plane_order,
@@ -4321,7 +4854,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 message_alpha,
                 matte: None,
                 collision_pending: false,
-                collision_regions: Vec::new(),
+                collision_entries: Vec::new(),
                 collision_keys: Vec::new(),
                 collision_sources: Vec::new(),
                 direct_sample: false,
@@ -4337,7 +4870,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             let result = traversal.bundle(&bundle, time, parent, traversal.object.motion, 0);
             let active = traversal.active;
             collision_pending = traversal.collision_pending;
-            collision_regions = std::mem::take(&mut traversal.collision_regions);
+            collision_entries = std::mem::take(&mut traversal.collision_entries);
             collision_keys = std::mem::take(&mut traversal.collision_keys);
             collision_sources = std::mem::take(&mut traversal.collision_sources);
             o.bundle = Some(bundle);
@@ -4358,14 +4891,35 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                         .context("QLIE movie image resource missing")?
                         .text();
                     let rect_size = media_display_size(o, size);
-                    Some(
-                        json!({"parent":o.layer,"rect":[0,0,rect_size[0],rect_size[1]],"paint":{"kind":"image","asset":asset}}),
-                    )
+                    Some(default_layer_spec(
+                        Some(o.layer),
+                        [0., 0., rect_size[0] as f32, rect_size[1] as f32],
+                        crysirror_scene::layer::Paint::Image {
+                            asset,
+                            tint: [255; 4],
+                        },
+                    ))
                 } else {
                     None
                 }
             } else {
-                o.images.first().and_then(|i|i.as_ref()).map(|image|json!({"parent":o.layer,"rect":[0,0,image.size[0],image.size[1]],"paint":{"kind":"image","asset":image.path.relative()},"blend":animation::blend(0),"sampling":{"profile":"stored_byte128","linear":false}}))
+                o.images.first().and_then(|i| i.as_ref()).map(|image| {
+                    let mut spec = default_layer_spec(
+                        Some(o.layer),
+                        [0., 0., image.size[0] as f32, image.size[1] as f32],
+                        crysirror_scene::layer::Paint::Image {
+                            asset: image.path.relative().to_owned(),
+                            tint: [255; 4],
+                        },
+                    );
+                    spec.blend = animation::blend(0);
+                    spec.sampling = crysirror_scene::layer::ImageSampling {
+                        profile: crysirror_scene::layer::ImageSampleProfile::StoredByte128,
+                        linear: false,
+                        ..Default::default()
+                    };
+                    spec
+                })
             };
             if let Some(spec) = spec {
                 let mut traversal = Traversal {
@@ -4378,6 +4932,7 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                     next_image: &mut vm.next_image,
                     commands: &mut commands,
                     layer_frames: &mut layer_frames,
+                    hierarchy_frames: BTreeMap::new(),
                     hit_mask_planes: &mut vm.hit_mask_plane_cache,
                     hit_mask_plane_bytes: &mut vm.hit_mask_plane_bytes,
                     hit_mask_plane_order: &mut vm.hit_mask_plane_order,
@@ -4397,20 +4952,20 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                     message_alpha,
                     matte: None,
                     collision_pending: false,
-                    collision_regions: Vec::new(),
+                    collision_entries: Vec::new(),
                     collision_keys: Vec::new(),
                     collision_sources: Vec::new(),
                     direct_sample: false,
                     instance_scope: 0,
                     paused,
                     priority,
-                coverage_write:false,
+                    coverage_write:false,
                     inherited_blend: None,
                     collect_collision: bar_part_info.is_none(),
                     tie_order_base,
                     root_aliases: &[],
                 };
-                traversal.layer(spec)?;
+                traversal.layer(spec, 0., 0)?;
                 1
             } else {
                 0
@@ -4421,17 +4976,56 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 //A complete table supersedes any finished preparation task.
                 o.hit_mask_job = None;
             }
-            let published = collision_publication(
-                collision_pending,
-                previous_hit,
-                &collision_regions,
-                [0., 0., vm.config.canvas[0] as f32, vm.config.canvas[1] as f32],
-            )?;
+            let reuse_previous = !collision_pending
+                && previous_hit.is_some()
+                && o.hit_mask_key.as_ref() == Some(&collision_keys);
+            let published = if reuse_previous {
+                previous_hit
+            } else if collision_pending {
+                collision_publication(
+                    true,
+                    previous_hit,
+                    &[],
+                    [0., 0., vm.config.canvas[0] as f32, vm.config.canvas[1] as f32],
+                )?
+            } else {
+                let clip = [0., 0., vm.config.canvas[0] as f32, vm.config.canvas[1] as f32];
+                let mut collision_regions = Vec::with_capacity(collision_entries.len());
+                for entry in collision_entries {
+                    match entry {
+                        CollisionEntry::Rect(quad) => {
+                            let plane = crysirror_scene::ui::WidgetHitMask {
+                                size: [1, 1],
+                                coverage: Arc::from([255u8]),
+                                threshold: 1,
+                                strict_bounds: false,
+                                source_from_local: None,
+                                regions: Vec::new(),
+                            };
+                            if let Some((bounds, mask)) = plane.projected_source(quad, clip)? {
+                                collision_regions.push((bounds, mask));
+                            }
+                        }
+                        CollisionEntry::Image(source, quad) => {
+                            if let Some(plane) = vm
+                                .hit_mask_plane_cache
+                                .get(&source)
+                                .or_else(|| o.hit_mask_sources.get(&source))
+                            {
+                                if let Some((bounds, mask)) = plane.projected_source(quad, clip)? {
+                                    collision_regions.push((bounds, mask));
+                                }
+                            }
+                        }
+                    }
+                }
+                collision_publication(false, previous_hit, &collision_regions, clip)?
+            };
             match published {
                 Some((bounds, mask)) => {
                     o.hit_bounds = Some(bounds);
                     o.hit_mask = Some(mask);
-                    if !collision_pending {
+                    if !collision_pending && !reuse_previous {
                         if o.hit_mask_key.as_ref() != Some(&collision_keys) {
                             o.hit_mask_key = Some(collision_keys);
                             let property = if o.hit_mask_plane_key.as_ref() == Some(&collision_sources) {
@@ -4473,23 +5067,28 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
         }
         if let Some(message) = &o.message {
             if message.created && o.bundle.is_some() && message.bound_parent.is_none() {
-                commands.push(json!({"op":"set_visible","id":message.layer,"visible":false}));
+                commands.push(crysirror_scene::layer::LayerCommand::SetVisible {
+                    id: message.layer,
+                    visible: false,
+                });
             }
         }
         for i in active..o.children.len() {
-            if !o
-                .published_children
-                .get(i)
-                .is_none_or(serde_json::Value::is_null)
-            {
-                commands.push(json!({"op":"set_visible","id":o.children[i],"visible":false}));
-                o.published_children[i] = serde_json::Value::Null;
+            if o.published_children.get(i).is_some_and(Option::is_some) {
+                commands.push(crysirror_scene::layer::LayerCommand::SetVisible {
+                    id: o.children[i],
+                    visible: false,
+                });
+                o.published_children[i] = None;
             }
         }
         if matches!(o.kind.as_str(), "btn" | "sbtn") {
             let Some(rect) = o.hit_bounds else {
                 if o.ui_registered && o.ui_visible != Some(false) {
-                    ui.push(json!({"op":"set_visible","id":o.layer,"visible":false}));
+                    ui.push(crysirror_scene::ui::UiCommand::SetVisible {
+                        id: o.layer,
+                        visible: false,
+                    });
                     o.ui_visible = Some(false);
                 }
                 continue;
@@ -4510,24 +5109,46 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
                 && group & input_masks[usize::from(o.thread == ThreadKind::System)] != 0;
             if o.ui_registered {
                 if o.ui_visible != Some(effective_visible) {
-                    ui.push(json!({"op":"set_visible","id":o.layer,"visible":effective_visible}));
+                    ui.push(crysirror_scene::ui::UiCommand::SetVisible {
+                        id: o.layer,
+                        visible: effective_visible,
+                    });
                 }
                 if o.ui_enabled != Some(enabled) {
-                    ui.push(json!({"op":"set_enabled","id":o.layer,"enabled":enabled}));
+                    ui.push(crysirror_scene::ui::UiCommand::SetEnabled {
+                        id: o.layer,
+                        enabled,
+                    });
                 }
                 if o.ui_rect != Some(rect) {
-                    ui.push(json!({"op":"set_rect","id":o.layer,"rect":rect}));
+                    ui.push(crysirror_scene::ui::UiCommand::SetRect { id: o.layer, rect });
                 }
             } else {
-                ui.push(json!({"op":"put","widget":{"id":o.layer,"parent":widget_roots[usize::from(o.thread == ThreadKind::System)],"rect":rect,"hit_mask":o.hit_mask,"z":o.position[2],"kind":"button","visible":effective_visible,"enabled":enabled,"interaction_only":true}}));
+                let mut widget = default_widget_spec(
+                    o.layer,
+                    widget_roots[usize::from(o.thread == ThreadKind::System)],
+                    rect,
+                    o.position[2],
+                    crysirror_scene::ui::WidgetKind::Button,
+                    effective_visible,
+                    enabled,
+                );
+                widget.hit_mask = o.hit_mask.clone();
+                ui.push(crysirror_scene::ui::UiCommand::Put { widget });
                 o.ui_registered = true;
             }
             if o.properties.remove("prepared_hit_mask_changed").is_some() {
                 o.properties.remove("prepared_hit_geometry_changed");
-                ui.push(json!({"op":"set_hit_mask","id":o.layer,"mask":o.hit_mask}));
+                ui.push(crysirror_scene::ui::UiCommand::SetHitMask {
+                    id: o.layer,
+                    mask: o.hit_mask.clone(),
+                });
             } else if o.properties.remove("prepared_hit_geometry_changed").is_some() {
-                if let Some(mask)=&o.hit_mask {
-                    ui.push(json!({"op":"set_hit_mask_geometry","id":o.layer,"geometry":mask.geometry()}));
+                if let Some(mask) = &o.hit_mask {
+                    ui.push(crysirror_scene::ui::UiCommand::SetHitMaskGeometry {
+                        id: o.layer,
+                        geometry: mask.geometry(),
+                    });
                 }
             }
             o.ui_rect = Some(rect);
@@ -4536,7 +5157,14 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
         }
     }
     if !commands.is_empty() || !ui.is_empty() {
-        vm.submit(h, json!({"layers":commands,"ui":ui}))?;
+        vm.submit_batch(
+            h,
+            crysirror_scene::ServiceBatch {
+                layers: commands,
+                ui,
+                ..Default::default()
+            },
+        )?;
     }
     Ok(())
 }

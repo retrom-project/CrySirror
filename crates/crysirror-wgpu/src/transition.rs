@@ -12,6 +12,16 @@ struct FrameTex {
     render: wgpu::TextureView,
     /// Raw (non-sRGB) view: the wipe samples gamma-encoded bytes.
     raw: wgpu::TextureView,
+    /// Cached bind group over `render` for present / sRGB-to-gamma passes.
+    render_bind: wgpu::BindGroup,
+    /// Cached bind group over `raw` for wipe presentation passes.
+    raw_bind: wgpu::BindGroup,
+}
+struct GammaCompose {
+    size: [u32; 2],
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
 }
 struct Frames {
     size: [u32; 2],
@@ -23,6 +33,7 @@ struct Frames {
 pub(super) struct TransitionPipelines {
     format: wgpu::TextureFormat,
     raw_format: wgpu::TextureFormat,
+    gamma_format: wgpu::TextureFormat,
     distinct_srgb_views: bool,
     present_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::RenderPipeline,
@@ -30,6 +41,9 @@ pub(super) struct TransitionPipelines {
     encode_pipeline: wgpu::RenderPipeline,
     decode_pipeline: wgpu::RenderPipeline,
     decode_internal_pipeline: wgpu::RenderPipeline,
+    /// Explicit sRGB <-> UNORM gamma blits for hosts without distinct sRGB views (WebGL2).
+    srgb_to_gamma_pipeline: Option<wgpu::RenderPipeline>,
+    gamma_to_srgb_pipeline: Option<wgpu::RenderPipeline>,
     wipe_layout: wgpu::BindGroupLayout,
     wipe_pipeline: wgpu::RenderPipeline,
     ordered_dither_pipeline: wgpu::RenderPipeline,
@@ -41,6 +55,7 @@ pub(crate) struct Transitions {
     pipelines: std::sync::Arc<TransitionPipelines>,
     encode: bool,
     frames: Option<Frames>,
+    gamma_compose: Option<GammaCompose>,
     mask: Option<(String, wgpu::Texture, wgpu::TextureView)>,
 }
 /// Uniform layout of siglus_rs `WipeUniform`.
@@ -167,6 +182,16 @@ impl TransitionPipelines {
             },
             format,
         );
+        let gamma_format = format.remove_srgb_suffix();
+        let (srgb_to_gamma_pipeline, gamma_to_srgb_pipeline) =
+            if !distinct_srgb_views && format.is_srgb() {
+                (
+                    Some(present("fs_encode", gamma_format)),
+                    Some(present("fs_decode", format)),
+                )
+            } else {
+                (None, None)
+            };
         let wipe_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wipe layout"),
             entries: &[
@@ -256,12 +281,15 @@ impl TransitionPipelines {
         Self {
             format,
             raw_format,
+            gamma_format,
             distinct_srgb_views,
             present_layout,
             copy_pipeline,
             encode_pipeline,
             decode_pipeline,
             decode_internal_pipeline,
+            srgb_to_gamma_pipeline,
+            gamma_to_srgb_pipeline,
             wipe_layout,
             wipe_pipeline,
             ordered_dither_pipeline,
@@ -295,17 +323,166 @@ impl TransitionPipelines {
             format: Some(self.raw_format),
             ..Default::default()
         });
+        let render_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present render"),
+            layout: &self.present_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&render),
+            }],
+        });
+        let raw_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present raw"),
+            layout: &self.present_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&raw),
+            }],
+        });
         FrameTex {
             texture,
             render,
             raw,
+            render_bind,
+            raw_bind,
         }
     }
 }
 
 impl Transitions {
     pub(super) fn new(pipelines: std::sync::Arc<TransitionPipelines>, encode: bool) -> Self {
-        Self { pipelines, encode, frames: None, mask: None }
+        Self { pipelines, encode, frames: None, gamma_compose: None, mask: None }
+    }
+
+    /// True when the host cannot alias sRGB and UNORM views on one texture
+    /// (WebGL2), so gamma-space hardware blending uses a retained UNORM target.
+    pub(crate) fn needs_gamma_compose_buffer(&self) -> bool {
+        !self.pipelines.distinct_srgb_views && self.pipelines.format.is_srgb()
+    }
+
+    /// Direct render view of the current composing frame after `begin()`.
+    pub(crate) fn composing_render_view(&self) -> Option<&wgpu::TextureView> {
+        let f = self.frames.as_ref()?;
+        Some(&f.tex[1 - f.last].render)
+    }
+
+    /// Direct non-sRGB view of the current composing frame when distinct views
+    /// are supported (WebGPU / native desktop) or when the frame is already UNORM.
+    pub(crate) fn composing_raw_view(&self) -> Option<&wgpu::TextureView> {
+        if self.needs_gamma_compose_buffer() {
+            return None;
+        }
+        let f = self.frames.as_ref()?;
+        Some(&f.tex[1 - f.last].raw)
+    }
+
+    /// Retained UNORM gamma-space target for WebGL2 hardware StoredByte blending.
+    pub(crate) fn ensure_gamma_compose(
+        &mut self,
+        device: &wgpu::Device,
+        size: [u32; 2],
+    ) -> &wgpu::TextureView {
+        if self.gamma_compose.as_ref().is_none_or(|g| g.size != size) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gamma compose frame"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.pipelines.gamma_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gamma compose bind"),
+                layout: &self.pipelines.present_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            self.gamma_compose = Some(GammaCompose {
+                size,
+                _texture: texture,
+                view,
+                bind,
+            });
+        }
+        &self.gamma_compose.as_ref().unwrap().view
+    }
+
+    /// Retained UNORM gamma-space target view when already initialized by `ensure_gamma_compose`.
+    pub(crate) fn gamma_compose_view(&self) -> Option<&wgpu::TextureView> {
+        Some(&self.gamma_compose.as_ref()?.view)
+    }
+
+    /// Copy the current sRGB composing frame into the retained UNORM gamma target.
+    /// Caller must call `ensure_gamma_compose` before encoding.
+    pub(crate) fn sync_srgb_to_gamma(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(pipeline), Some(gamma), Some(f)) = (
+            self.pipelines.srgb_to_gamma_pipeline.as_ref(),
+            self.gamma_compose.as_ref(),
+            self.frames.as_ref(),
+        ) else {
+            return;
+        };
+        let cur = 1 - f.last;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
+            label: Some("srgb to gamma compose"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &gamma.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &f.tex[cur].render_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Copy the retained UNORM gamma target back into the current sRGB composing frame.
+    pub(crate) fn sync_gamma_to_srgb(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(pipeline), Some(gamma), Some(f)) = (
+            self.pipelines.gamma_to_srgb_pipeline.as_ref(),
+            self.gamma_compose.as_ref(),
+            self.frames.as_ref(),
+        ) else {
+            return;
+        };
+        let cur = 1 - f.last;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
+            label: Some("gamma compose to srgb"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &f.tex[cur].render,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &gamma.bind, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// The view this frame composes into.
@@ -374,7 +551,7 @@ impl Transitions {
     ) {
         let f = self.frames.as_mut().expect("begin() before finish()");
         let cur = 1 - f.last;
-        let present_src;
+        let present_bind;
         let pipeline;
         match transition {
             Some(t) => {
@@ -476,7 +653,7 @@ impl Transitions {
                 pass.set_bind_group(0, &bind, &[]);
                 pass.draw(0..3, 0..1);
                 drop(pass);
-                present_src = &out.raw;
+                present_bind = &out.raw_bind;
                 pipeline = if self.encode {
                     &self.pipelines.decode_pipeline
                 } else {
@@ -484,7 +661,7 @@ impl Transitions {
                 };
             }
             None => {
-                present_src = &f.tex[cur].render;
+                present_bind = &f.tex[cur].render_bind;
                 pipeline = if self.encode {
                     &self.pipelines.encode_pipeline
                 } else {
@@ -492,14 +669,6 @@ impl Transitions {
                 };
             }
         }
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present"),
-            layout: &self.pipelines.present_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(present_src),
-            }],
-        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None,
             label: Some("present"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
@@ -515,7 +684,7 @@ impl Transitions {
             occlusion_query_set: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(0, present_bind, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         // Outside a transition the frame just shown becomes the retained old scene.

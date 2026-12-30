@@ -601,31 +601,39 @@ pub(super) struct Values {
 }
 impl Values {
     pub(super) fn number(&self, n: i32, time: u64, key: u64, next: u64) -> Result<f32> {
-        let values = self;
-        let mut internal = [0.; 32];
-        internal[0] = values.elapsed.min(0xffffff) as f32;
-        internal[1] = values.elapsed.min(0xffffff) as f32;
-        internal[2] = time.min(0xffffff) as f32;
-        internal[3] = time.saturating_sub(key).min(0xffffff) as f32;
-        internal[4] = if next > key {
-            (time.saturating_sub(key) as f32 / (next - key) as f32).clamp(0., 1.) * 255.
-        } else {
-            0.
-        };
-        internal[7] = values.size[0] as f32;
-        internal[8] = values.size[1] as f32;
-        internal[9] = values.canvas[0] as f32;
-        internal[10] = values.canvas[1] as f32;
-        internal[11] = internal[7] * 0.5;
-        internal[12] = internal[8] * 0.5;
-        internal[13] = internal[9] * 0.5;
-        internal[14] = internal[10] * 0.5;
+        if !(0x1000_0000..=0x1000_021f).contains(&n) {
+            return Ok((n as f32).clamp(-16777215., 16777215.));
+        }
         Ok(match n {
-            0x10000000..=0x1000001f => values.external[(n - 0x10000000) as usize],
+            0x1000_0000..=0x1000_001f => self.external[(n - 0x1000_0000) as usize],
             // Native reset (59DDBC) uses unit scale AND unit offset in
             // this internal bank. The external bank starts at scale1/offset0.
-            0x10000100..=0x1000011f => internal[(n - 0x10000100) as usize] + 1.,
-            0x10000200..=0x1000021f => {
+            0x1000_0100..=0x1000_011f => {
+                let value = match (n - 0x1000_0100) as usize {
+                    0 | 1 => self.elapsed.min(0xffffff) as f32,
+                    2 => time.min(0xffffff) as f32,
+                    3 => time.saturating_sub(key).min(0xffffff) as f32,
+                    4 => {
+                        if next > key {
+                            (time.saturating_sub(key) as f32 / (next - key) as f32).clamp(0., 1.)
+                                * 255.
+                        } else {
+                            0.
+                        }
+                    }
+                    7 => self.size[0] as f32,
+                    8 => self.size[1] as f32,
+                    9 => self.canvas[0] as f32,
+                    10 => self.canvas[1] as f32,
+                    11 => self.size[0] as f32 * 0.5,
+                    12 => self.size[1] as f32 * 0.5,
+                    13 => self.canvas[0] as f32 * 0.5,
+                    14 => self.canvas[1] as f32 * 0.5,
+                    _ => 0.,
+                };
+                value + 1.
+            }
+            0x1000_0200..=0x1000_021f => {
                 bail!("QLIE animation generator value bank is not installed: {n:#x}")
             }
             // Native 59D50C / 59EC34 initialize the result to `n` and only
@@ -704,18 +712,20 @@ pub(super) fn sample(
         .sample(time))
     };
     let scalar = |field: usize, mode: usize| -> Result<f32> {
+        let m = a[mode];
+        if m == 0 || m == 11 || !(0..=21).contains(&m) || a[0] == b[0] {
+            return number(a[field]);
+        }
         let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
         let following = track.frames.get(index + 1).unwrap_or(b);
-        interpolate(
-            [
-                number(previous[field])?,
-                number(a[field])?,
-                number(b[field])?,
-                number(following[field])?,
-            ],
-            a[mode],
-            number(a[mode + 1])?.round() as i32,
-        )
+        let p1 = number(a[field])?;
+        let p2 = number(b[field])?;
+        let p0 = number(previous[field])?;
+        let p3 = number(following[field])?;
+        if p0 == p1 && p1 == p2 && p2 == p3 {
+            return Ok(p1);
+        }
+        interpolate([p0, p1, p2, p3], m, number(a[mode + 1])?.round() as i32)
     };
     let rgb = |color: i32| {
         [
@@ -729,17 +739,12 @@ pub(super) fn sample(
         if a[45] != 0 && a[0] != b[0] {
             let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
             let following = track.frames.get(index + 1).unwrap_or(b);
+            let prev_rgb = rgb(number(previous[field])?.round() as i32);
+            let next_rgb = rgb(number(b[field])?.round() as i32);
+            let foll_rgb = rgb(number(following[field])?.round() as i32);
+            let strength = number(a[46])?.round() as i32;
             for (i, v) in color.iter_mut().enumerate() {
-                *v = interpolate(
-                    [
-                        rgb(number(previous[field])?.round() as i32)[i],
-                        *v,
-                        rgb(number(b[field])?.round() as i32)[i],
-                        rgb(number(following[field])?.round() as i32)[i],
-                    ],
-                    a[45],
-                    number(a[46])?.round() as i32,
-                )?;
+                *v = interpolate([prev_rgb[i], *v, next_rgb[i], foll_rgb[i]], a[45], strength)?;
             }
         }
         Ok(color)

@@ -9,7 +9,7 @@ import { attachInput } from "./input.mjs";
 export const abi = "qlie-host-v1";
 
 const SYNC_GROUP_MAX_FILES = 128;
-const SYNC_MAX_GROUPS = 4;
+const SYNC_MAX_GROUPS = 8;
 const FONT_CHUNK_BYTES = 1024 * 1024;
 const MAX_TEXT_HOOK_BYTES = 64 * 1024 * 1024;
 

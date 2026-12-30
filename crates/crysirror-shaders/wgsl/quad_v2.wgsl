@@ -324,9 +324,7 @@ fn canvas_stencil(in:Out,f:LayerFilter)->vec4<f32> {
     return mix(mix(a,b,phase.x),mix(c,d,phase.x),phase.y);
 }
 
-fn filtered(in: Out) -> vec4<f32> {
-    if outside_clip(in) { discard; }
-    let f = filters[in.filter_index];
+fn filtered_core(in: Out, f: LayerFilter) -> vec4<f32> {
     let tint = vec4<f32>(to_gamma(in.color.rgb), select(in.color.a,1.0,flag(f,16u)));
     var sampled = distorted(bounded_uv(in.uv, in.sample_bounds), f);
     if (u32(f.i.w)&1u)!=0u { sampled.a=1.0; }
@@ -396,6 +394,30 @@ fn filtered(in: Out) -> vec4<f32> {
     if flag(f, 4u) {
         color.a = ordered_source_alpha(final_gray,in,f);
     }
+    return color;
+}
+
+fn filtered_gamma(in: Out) -> vec4<f32> {
+    if outside_clip(in) { discard; }
+    let f = filters[in.filter_index];
+    var color = filtered_core(in, f);
+    if flag(f, 65536u) {
+        let matte = canvas_stencil(in, f);
+        color.a = color.a * matte.r;
+    }
+    if flag(f, 8u) && color.a < 1.0 / 255.0 {
+        discard;
+    }
+    if f.f.w > 0.0 {
+        color = vec4<f32>(color.rgb * pow(clamp(color.a, 0.0, 1.0), f.f.w), color.a);
+    }
+    return vec4<f32>(clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(color.a, 0.0, 1.0));
+}
+
+fn filtered(in: Out) -> vec4<f32> {
+    if outside_clip(in) { discard; }
+    let f = filters[in.filter_index];
+    var color = filtered_core(in, f);
     var matte=vec4<f32>(1.0);
     let component=flag(f,524288u);
     if flag(f,65536u) {
@@ -429,6 +451,25 @@ fn filtered(in: Out) -> vec4<f32> {
 @fragment fn fs_filtered_premultiply(in: Out) -> @location(0) vec4<f32> {
     let c = filtered(in);
     return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+// Gamma-encoded hardware-blended StoredByte entry points (target is UNORM):
+// avoid destination copies & render-pass splits for Normal/Add/Subtract/Screen/
+// Multiply/Lighten/Darken/LinearBurn while preserving exact gamma-space math.
+@fragment fn fs_stored_gamma_straight(in: Out) -> @location(0) vec4<f32> {
+    return filtered_gamma(in);
+}
+@fragment fn fs_stored_gamma_premul(in: Out) -> @location(0) vec4<f32> {
+    let c = filtered_gamma(in);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+@fragment fn fs_stored_gamma_white(in: Out) -> @location(0) vec4<f32> {
+    let c = filtered_gamma(in);
+    return vec4<f32>(mix(vec3<f32>(1.0), c.rgb, c.a), c.a);
+}
+@fragment fn fs_stored_gamma_inv_premul(in: Out) -> @location(0) vec4<f32> {
+    let c = filtered_gamma(in);
+    return vec4<f32>((vec3<f32>(1.0) - c.rgb) * c.a, c.a);
 }
 
 // Integer equivalents of crysirror_image::ConstantByteBlend::channel.

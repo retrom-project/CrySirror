@@ -76,11 +76,19 @@ impl Renderer {
         if sampling == ImageSampling::default() && linear {
             return self.ensure_image(assets, owner, asset, key);
         }
+        let base = Self::image_key(assets, owner, asset)?;
+        if base.starts_with("surface:") {
+            // Dynamic video/canvas surfaces update their base texture in place
+            // via `write_texture` (or replace it if dimensions change, removing
+            // stale sampler aliases). Always sync the base texture first.
+            if !self.ensure_image(assets, owner, asset, &base)? {
+                return Ok(false);
+            }
+        }
         if self.textures.contains_key(key) {
             return Ok(true);
         }
-        let base = Self::image_key(assets, owner, asset)?;
-        if !self.ensure_image(assets, owner, asset, &base)? {
+        if !base.starts_with("surface:") && !self.ensure_image(assets, owner, asset, &base)? {
             return Ok(false);
         }
         let texture = self

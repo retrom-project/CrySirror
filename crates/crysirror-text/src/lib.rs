@@ -309,6 +309,23 @@ impl TextSystem {
         if let Some((_, digest)) = self.fonts.get(alias) { return Ok(digest.clone()); }
         Ok(self.dynamic_face(alias)?.digest.clone())
     }
+    /// Allocation-free 128-bit hash of the content digest of a static or
+    /// client-authorized dynamic face (fast path for per-frame glyph keys).
+    pub fn font_digest_hash(&self, alias: &str) -> Result<[u64; 2]> {
+        let hash = |digest: &str| {
+            let mut h1 = 0xcbf29ce484222325u64;
+            let mut h2 = 0x9e3779b97f4a7c15u64;
+            for &b in digest.as_bytes() {
+                h1 = (h1 ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                h2 = (h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x94d049bb133111eb);
+            }
+            [h1, h2]
+        };
+        if let Some((_, digest)) = self.fonts.get(alias) {
+            return Ok(hash(digest));
+        }
+        Ok(hash(&self.dynamic_face(alias)?.digest))
+    }
     /// Legacy pair kerning between two characters in pixels at `size`, the
     /// same adjustment the simple layout applies; zero for precomputed faces.
     pub fn kerning(&self, alias: &str, size: f32, left: char, right: char) -> Result<f32> {

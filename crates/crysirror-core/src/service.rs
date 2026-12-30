@@ -2695,6 +2695,17 @@ pub trait HostServices: FileSystem {
     fn submit_engine(&mut self, _client: ClientId, _schema: u32, _data: &[u8]) -> Result<()> {
         Err(crate::Error::Unsupported("engine services"))
     }
+    /// Zero-serialization typed fast path for `submit_engine`. Returning
+    /// `Ok(false)` indicates the host does not accept the typed payload and
+    /// callers should fall back to `submit_engine` with serialized bytes.
+    fn submit_engine_typed(
+        &mut self,
+        _client: ClientId,
+        _schema: u32,
+        _batch: &dyn core::any::Any,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Publish an already-completed immutable ImageResource on the owner.
     /// No pixel algorithm/encoding/copy; returned path is a new generation.
     fn publish_image_resource(
