@@ -1023,7 +1023,7 @@ impl QlieVm {
                 }
                 // +4B8/+5B8/+7B8 per-voice volume, mute and the third bank.
                 "?cv" | "?cvv" | "?cvm" | "?cvi" | "cvv" | "cvm" | "cvi" => {
-                    let name = s(0).to_lowercase();
+                    let raw_name = s(0);
                     let source = self
                         .text
                         .get("system/voice/voicedata.txt")
@@ -1055,11 +1055,10 @@ impl QlieVm {
                         }
                     }
                     // Native 6EA5F8 scans groups in index order and accepts
-                    // either an exact alias or the group's wildcard entry.
-                    let index = aliases
-                        .iter()
-                        .find(|(_, v)| v.iter().any(|s| s == &name || s == "*"))
-                        .map(|(i, _)| *i);
+                    // either an exact alias or the group's wildcard entry; with
+                    // a text hook active, reverse-map translated speaker names
+                    // so voice volume/mute/replay keeps the original actor.
+                    let index = self.find_voice_actor_index(&aliases, &raw_name);
                     if op == "?cv" {
                         m.result(0, Value::Int(index.map(|i| i as i32).unwrap_or(-1)));
                     } else {
@@ -1125,10 +1124,17 @@ impl QlieVm {
                         "QLIE font slot setting ABI"
                     );
                     let fonts = h.font_library(self.client)?;
-                    let alias = fonts
-                        .resolve_alias(&s(1))?
-                        .or(fonts.resolve_alias("default")?)
-                        .context("QLIE configured font and fallback are unavailable")?;
+                    let alias = if self.text_hook_font_priority() {
+                        match fonts.resolve_alias("default")? {
+                            Some(alias) => Some(alias),
+                            None => fonts.resolve_alias(&s(1))?,
+                        }
+                    } else {
+                        fonts
+                            .resolve_alias(&s(1))?
+                            .or(fonts.resolve_alias("default")?)
+                    }
+                    .context("QLIE configured font and fallback are unavailable")?;
                     let o = self.objects.get_mut(&id).unwrap();
                     o.properties
                         .insert(format!("font_alias/{}", n(0)?), vec![Value::Text(alias)]);
@@ -1256,8 +1262,37 @@ impl QlieVm {
             return Ok(true);
         }
         if matches!(kind.as_str(), "log" | "llog" | "flog") {
+            let translated_log_args = if kind == "log"
+                && self.text_hook.is_some()
+                && matches!(op, "a" | "o" | "s")
+            {
+                let mut mapped = a.clone();
+                match op {
+                    "a" | "o" => {
+                        if let Some(speaker) = mapped.get(0).map(Value::text) {
+                            mapped[0] = Value::Text(self.translate_log_speaker(&speaker));
+                        }
+                        if let Some(body) = mapped.get(1).map(Value::text) {
+                            mapped[1] = Value::Text(self.translate_display_markup(&body));
+                        }
+                    }
+                    "s" => {
+                        if let Some(speaker) = mapped.get(1).map(Value::text) {
+                            mapped[1] = Value::Text(self.translate_log_speaker(&speaker));
+                        }
+                        if let Some(body) = mapped.get(2).map(Value::text) {
+                            mapped[2] = Value::Text(self.translate_display_markup(&body));
+                        }
+                    }
+                    _ => {}
+                }
+                Some(mapped)
+            } else {
+                None
+            };
+            let log_args = translated_log_args.as_deref().unwrap_or(&a);
             let o = self.objects.get_mut(&id).unwrap();
-            if kind == "log" && native_log::method(o, m, op, &a)? {
+            if kind == "log" && native_log::method(o, m, op, log_args)? {
                 return Ok(true);
             }
             match op {
@@ -1274,16 +1309,16 @@ impl QlieVm {
                             // TImoObjectDataLog / 5D39A0 uses a 256-entry ring.
                             // Four strings and four integers are independent
                             // result banks, including omitted argument defaults.
-                            ensure!(a.len() <= 8, "QLIE message log append ABI");
+                            ensure!(log_args.len() <= 8, "QLIE message log append ABI");
                             let mut entry = Vec::with_capacity(8);
                             for i in 0..4 {
                                 entry.push(Value::Text(
-                                    a.get(i).map(Value::text).unwrap_or_default(),
+                                    log_args.get(i).map(Value::text).unwrap_or_default(),
                                 ));
                             }
                             for i in 4..8 {
                                 entry.push(Value::Int(
-                                    a.get(i).map(Value::integer).transpose()?.unwrap_or(0),
+                                    log_args.get(i).map(Value::integer).transpose()?.unwrap_or(0),
                                 ));
                             }
                             if o.lines.len() == 256 {
@@ -1297,7 +1332,7 @@ impl QlieVm {
                     }
                 }
                 "s" if kind == "log" => {
-                    ensure!((1..=9).contains(&a.len()), "QLIE message log replace ABI");
+                    ensure!((1..=9).contains(&log_args.len()), "QLIE message log replace ABI");
                     // 6DF3A8 / 5D3C30: index zero is the newest entry;
                     // an index outside the ring leaves it unchanged.
                     if let Ok(index) = usize::try_from(n(0)?) {
@@ -1305,12 +1340,12 @@ impl QlieVm {
                             let mut entry = Vec::with_capacity(8);
                             for i in 1..5 {
                                 entry.push(Value::Text(
-                                    a.get(i).map(Value::text).unwrap_or_default(),
+                                    log_args.get(i).map(Value::text).unwrap_or_default(),
                                 ));
                             }
                             for i in 5..9 {
                                 entry.push(Value::Int(
-                                    a.get(i).map(Value::integer).transpose()?.unwrap_or(0),
+                                    log_args.get(i).map(Value::integer).transpose()?.unwrap_or(0),
                                 ));
                             }
                             o.lines[index] = serde_json::to_string(&entry)?;
@@ -1819,12 +1854,12 @@ impl QlieVm {
                 // 6D9434: n stores seven save-metadata strings with [...]
                 // tags removed (6D9158); n2,i,s stores one raw (i <= 6).
                 "n" => {
+                    let mut translated = Vec::with_capacity(7);
                     for i in 0..7 {
+                        let raw = a.get(i).map(Value::text).unwrap_or_default();
+                        let mapped = self.translate_display_markup(&raw);
                         let mut depth = 0i32;
-                        let plain: String = a
-                            .get(i)
-                            .map(Value::text)
-                            .unwrap_or_default()
+                        let plain: String = mapped
                             .chars()
                             .filter(|c| match c {
                                 '[' => {
@@ -1838,6 +1873,10 @@ impl QlieVm {
                                 _ => depth == 0,
                             })
                             .collect();
+                        translated.push(plain);
+                    }
+                    let o = self.objects.get_mut(&id).unwrap();
+                    for (i, plain) in translated.into_iter().enumerate() {
                         o.properties
                             .insert(format!("meta/{i}"), vec![Value::Text(plain)]);
                     }
@@ -1846,8 +1885,12 @@ impl QlieVm {
                     ensure!(a.len() == 2, "QLIE save metadata string ABI");
                     if let Ok(index) = u32::try_from(n(0)?) {
                         if index <= 6 {
-                            o.properties
-                                .insert(format!("meta/{index}"), vec![Value::Text(s(1))]);
+                            let mapped = self.translate_display_markup(&s(1));
+                            self.objects
+                                .get_mut(&id)
+                                .unwrap()
+                                .properties
+                                .insert(format!("meta/{index}"), vec![Value::Text(mapped)]);
                         }
                     }
                 }

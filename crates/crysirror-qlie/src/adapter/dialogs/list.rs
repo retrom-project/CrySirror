@@ -85,14 +85,22 @@ impl QlieVm {
                 width,
                 clipboard: None,
             };
+            let title_raw = if a[2].text().is_empty() {
+                a[1].text()
+            } else {
+                a[2].text()
+            };
+            let title = self.translate_plain_text(&title_raw);
+            let copy_caption = self.translate_plain_text(&a[3].text());
+            let close_caption = self.translate_plain_text(&a[5].text());
             self.submit(h,json!({"ui":[
                 {"op":"put","widget":{"id":root,"kind":"panel","rect":[x,y,width,height],"modal":true,"z":i32::MAX,"color":[36,40,48,255],"clip_children":true,"keyboard_focusable":false}},
-                {"op":"put","widget":{"id":root+1,"parent":root,"kind":"label","rect":[20,12,width-40.,32],"text":if a[2].text().is_empty(){a[1].text()}else{a[2].text()},"font":"default","text_size":24,"keyboard_focusable":false}},
+                {"op":"put","widget":{"id":root+1,"parent":root,"kind":"label","rect":[20,12,width-40.,32],"text":title,"font":"default","text_size":24,"keyboard_focusable":false}},
                 {"op":"put","widget":{"id":root+6,"parent":root,"kind":"button","rect":[20,height-88.,52,28],"text":"↑","font":"default"}},
                 {"op":"put","widget":{"id":root+7,"parent":root,"kind":"button","rect":[80,height-88.,52,28],"text":"↓","font":"default"}},
                 {"op":"put","widget":{"id":root+2,"parent":root,"kind":"label","rect":[144,height-88.,width-164.,28],"text":"","font":"default","text_size":16,"keyboard_focusable":false}},
-                {"op":"put","widget":{"id":root+5,"parent":root,"kind":"button","rect":[20,height-48.,(width-176.).max(100.),32],"text":a[3].text(),"visible":!a[3].text().is_empty(),"font":"default","text_size":18}},
-                {"op":"put","widget":{"id":button,"parent":root,"kind":"button","rect":[width-140.,height-48.,120,32],"text":a[5].text(),"font":"default","text_size":18}}
+                {"op":"put","widget":{"id":root+5,"parent":root,"kind":"button","rect":[20,height-48.,(width-176.).max(100.),32],"text":copy_caption,"visible":!a[3].text().is_empty(),"font":"default","text_size":18}},
+                {"op":"put","widget":{"id":button,"parent":root,"kind":"button","rect":[width-140.,height-48.,120,32],"text":close_caption,"font":"default","text_size":18}}
             ]}))?;
             self.list_dialog_rows(h, root, &picker)?;
             // Focus belongs to an editable row, not the close button: the

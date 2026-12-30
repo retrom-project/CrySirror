@@ -242,6 +242,10 @@ impl Message {
     pub(super) fn glyphs_mut(&mut self) -> &mut Vec<PositionedGlyph> {
         &mut self.glyphs
     }
+    #[cfg(test)]
+    pub(super) fn glyphs_iter_fonts(&self) -> impl Iterator<Item = Option<&str>> {
+        self.glyphs.iter().map(|g| g.font.as_deref())
+    }
     pub(super) fn surface_size(&self) -> [f32; 2] {
         [
             (self.area[2] - self.area[0]).max(1) as f32,
@@ -942,10 +946,13 @@ impl QlieVm {
             "o" | "t" | "n" => {
                 let text = if op == "n" {
                     "[n]".into()
-                } else if op == "t" {
-                    ins.args.first().cloned().unwrap_or_default()
                 } else {
-                    a.first().map(Value::text).unwrap_or_default()
+                    let raw = if op == "t" {
+                        ins.args.first().cloned().unwrap_or_default()
+                    } else {
+                        a.first().map(Value::text).unwrap_or_default()
+                    };
+                    self.translate_display_markup(&raw)
                 };
                 let (layer, created, previous_initial) = {
                     let message = self.objects[id].message.as_ref().unwrap();
@@ -982,6 +989,7 @@ impl QlieVm {
                 };
                 let cfg = self.objects.get("cfg");
                 let default_alias = library.resolve_alias("default")?;
+                let font_priority = self.text_hook_font_priority();
                 for index in slots {
                     let number = |key: &str, default: i32| {
                         cfg.and_then(|o| o.properties.get(&format!("{key}/{index}")))
@@ -998,10 +1006,17 @@ impl QlieVm {
                         .and_then(|v| v.first())
                         .map(Value::text)
                         .unwrap_or_else(|| "default".into());
-                    let alias = library
-                        .resolve_alias(&requested)?
-                        .or_else(|| default_alias.clone())
-                        .context("QLIE font slot and fallback unavailable")?;
+                    let alias = if font_priority {
+                        match default_alias.clone() {
+                            Some(alias) => Some(alias),
+                            None => library.resolve_alias(&requested)?,
+                        }
+                    } else {
+                        library
+                            .resolve_alias(&requested)?
+                            .or_else(|| default_alias.clone())
+                    }
+                    .context("QLIE font slot and fallback unavailable")?;
                     fonts.insert(
                         index,
                         FontSlot {

@@ -173,7 +173,7 @@ impl QlieVm {
             }
             // tc/?tc: the main form caption (4E13E0/4E1300).
             "tc" => {
-                let title = s(0);
+                let title = self.translate_plain_text(&s(0));
                 self.submit(h, json!({"ui":[{"op":"set_title","text":title}]}))?;
                 self.global_strings.insert("tc".into(), title);
             }

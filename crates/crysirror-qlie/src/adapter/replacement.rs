@@ -118,7 +118,19 @@ impl QlieVm {
                 self.read_lines.insert(key);
             }
         }
-        let line = if ins.op == "blank" {
+        let rep_name = Self::builtin("rep", m.source_thread_kind());
+        let et_splits_commas = self
+            .objects
+            .get(&rep_name)
+            .and_then(|rep| rep.properties.get("et"))
+            .and_then(|v| v.first())
+            .map(Value::text)
+            .is_some_and(|et| et.trim_start().to_ascii_lowercase().starts_with("\\sub,"));
+        let line = if let Some(translated) =
+            self.translate_scenario_line_hook(&m.frame.path, ins, et_splits_commas)
+        {
+            translated
+        } else if ins.op == "blank" {
             String::new()
         } else if ins.op == "text" {
             ins.args[0].clone()
@@ -127,7 +139,7 @@ impl QlieVm {
         } else {
             format!("{},{}", ins.op, ins.args.join(","))
         };
-        let source = self.rewrite_line(&line, &Self::builtin("rep", m.source_thread_kind()))?;
+        let source = self.rewrite_line(&line, &rep_name)?;
         if source.is_empty() {
             return Ok(true);
         }
