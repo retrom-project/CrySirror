@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import {
   abi,
   applyCanvasVideoMode,
+  create,
   isRuntimeMetadataPath,
   normalizeOverlayRoots,
+  normalizeTextHook,
   openDirectSyncGroups,
   syncPriority,
 } from "./bridge.mjs";
@@ -160,4 +163,139 @@ test("InputLatch keeps live coordinates during held drag and latches sub-tick ke
   const d4 = latch.consumeTick();
   assert.equal(d4.downLo, 0);
   assert.equal(d4.downHi, 0);
+});
+
+test("normalizeTextHook clones ArrayBuffer/ArrayBufferView including cross-realm and rejects invalid inputs", () => {
+  assert.equal(normalizeTextHook(null), null);
+  assert.equal(normalizeTextHook(undefined), null);
+
+  // Subarray slice preserves exact offset/length without mutating or aliasing caller buffer.
+  const backing = new Uint8Array([0, 1, 82, 84, 88, 84, 84, 72, 75, 49, 99]);
+  const sub = backing.subarray(2, 10);
+  const clonedSub = normalizeTextHook(sub);
+  assert.ok(clonedSub instanceof ArrayBuffer);
+  assert.notEqual(clonedSub, backing.buffer);
+  assert.deepEqual([...new Uint8Array(clonedSub)], [...sub]);
+  assert.equal(sub.byteLength, 8);
+
+  // Raw ArrayBuffer is cloned so transfer never neuters caller storage.
+  const rawBuf = new Uint8Array([82, 84, 88, 84]).buffer;
+  const clonedBuf = normalizeTextHook(rawBuf);
+  assert.ok(clonedBuf instanceof ArrayBuffer);
+  assert.notEqual(clonedBuf, rawBuf);
+  assert.deepEqual([...new Uint8Array(clonedBuf)], [82, 84, 88, 84]);
+  assert.equal(rawBuf.byteLength, 4);
+
+  // Cross-realm Uint8Array and ArrayBuffer (e.g. from iframe/vm sandbox).
+  const crossView = vm.runInNewContext("new Uint8Array([82, 84, 88, 84, 84, 72, 75, 49])");
+  const clonedCrossView = normalizeTextHook(crossView);
+  assert.deepEqual([...new Uint8Array(clonedCrossView)], [82, 84, 88, 84, 84, 72, 75, 49]);
+
+  const crossBuf = vm.runInNewContext("new Uint8Array([1, 2, 3, 4]).buffer");
+  const clonedCrossBuf = normalizeTextHook(crossBuf);
+  assert.deepEqual([...new Uint8Array(clonedCrossBuf)], [1, 2, 3, 4]);
+
+  // Empty, oversized, and non-buffer types fail fast with QLIE_TEXT_HOOK_INVALID.
+  assert.throws(() => normalizeTextHook(new Uint8Array(0)), /QLIE_TEXT_HOOK_INVALID/);
+  assert.throws(() => normalizeTextHook(new ArrayBuffer(0)), /QLIE_TEXT_HOOK_INVALID/);
+  assert.throws(
+    () => normalizeTextHook(new Uint8Array(64 * 1024 * 1024 + 1)),
+    /QLIE_TEXT_HOOK_INVALID/,
+  );
+  assert.throws(() => normalizeTextHook("RTXTTHK1"), /QLIE_TEXT_HOOK_INVALID/);
+  assert.throws(() => normalizeTextHook({}), /QLIE_TEXT_HOOK_INVALID/);
+  assert.throws(() => normalizeTextHook(42), /QLIE_TEXT_HOOK_INVALID/);
+});
+
+test("bridge create transfers cloned textHook to Worker without neutering caller Uint8Array", async () => {
+  const savedIsolated = Object.getOwnPropertyDescriptor(globalThis, "crossOriginIsolated");
+  const savedWorker = globalThis.Worker;
+  const savedFetch = globalThis.fetch;
+  const savedDocument = globalThis.document;
+  const posted = [];
+  class FakeWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg, transfer) {
+      posted.push({ msg, transfer });
+      if (msg.type === "start") {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { type: "started", frames: 1, progress: false, revision: "0", changed: false },
+          });
+        });
+      }
+    }
+    terminate() {}
+  }
+  Object.defineProperty(globalThis, "crossOriginIsolated", { value: true, configurable: true });
+  globalThis.Worker = FakeWorker;
+  globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([1, 2]).buffer });
+  globalThis.document = undefined;
+
+  const fakeCanvas = {
+    width: 640,
+    height: 480,
+    style: {},
+    parentElement: null,
+    ownerDocument: {
+      defaultView: {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      activeElement: null,
+    },
+    transferControlToOffscreen: () => ({ id: "offscreen" }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }),
+  };
+
+  try {
+    const callerHook = new Uint8Array([82, 84, 88, 84, 84, 72, 75, 49]);
+    const handle = await create({
+      canvas: fakeCanvas,
+      files: [{ path: "GameData/data0.pack", sizeBytes: 128 }],
+      readFile: async () => new Uint8Array(0),
+      workerURL: "https://example.test/qlie-worker.mjs",
+      wasmURL: "https://example.test/qlie_bg.wasm",
+      fontURL: "https://example.test/font.ttf",
+      identity: "test-text-hook",
+      textHook: callerHook,
+    });
+    const startPost = posted.find((entry) => entry.msg.type === "start");
+    assert.ok(startPost, "expected start message");
+    assert.ok(startPost.msg.textHook instanceof ArrayBuffer);
+    assert.notEqual(startPost.msg.textHook, callerHook.buffer);
+    assert.ok(startPost.transfer.includes(startPost.msg.textHook));
+    assert.deepEqual([...new Uint8Array(startPost.msg.textHook)], [...callerHook]);
+    assert.equal(callerHook.byteLength, 8, "caller buffer must not be neutered");
+    await handle.close();
+
+    await assert.rejects(
+      () =>
+        create({
+          canvas: fakeCanvas,
+          files: [],
+          readFile: async () => new Uint8Array(0),
+          workerURL: "https://example.test/qlie-worker.mjs",
+          wasmURL: "https://example.test/qlie_bg.wasm",
+          fontURL: "https://example.test/font.ttf",
+          identity: "bad-text-hook",
+          textHook: new Uint8Array(0),
+        }),
+      /QLIE_TEXT_HOOK_INVALID/,
+    );
+  } finally {
+    if (savedIsolated) {
+      Object.defineProperty(globalThis, "crossOriginIsolated", savedIsolated);
+    } else {
+      delete globalThis.crossOriginIsolated;
+    }
+    globalThis.Worker = savedWorker;
+    globalThis.fetch = savedFetch;
+    globalThis.document = savedDocument;
+  }
 });

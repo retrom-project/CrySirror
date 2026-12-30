@@ -84,6 +84,34 @@ function buildSyntheticPack(entries) {
   return out;
 }
 
+// Build a valid RTXTTHK1 binary translation table in pure JS.
+function buildTextHook({ flags = 0, speakers = [], byId = [], byText = [] }) {
+  const enc = new TextEncoder();
+  const chunks = [];
+  const u32 = (n) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, n >>> 0, true);
+    return b;
+  };
+  chunks.push(enc.encode("RTXTTHK1"), u32(1), u32(flags));
+  for (const entries of [speakers, byId, byText]) {
+    chunks.push(u32(entries.length));
+    for (const [k, v] of entries) {
+      const kb = enc.encode(k);
+      const vb = enc.encode(v);
+      chunks.push(u32(kb.length), kb, u32(vb.length), vb);
+    }
+  }
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
 const HARNESS_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"></head>
@@ -93,13 +121,21 @@ const HARNESS_HTML = `<!doctype html>
 </div>
 <script type="module">
 import { abi, create } from "/release/qlie.mjs";
+const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 globalThis.__bootTest = async (fixtureFiles, extraOptions = {}) => {
   const errors = [];
   const canvas = document.getElementById("screen");
   const bytesMap = new Map(
-    fixtureFiles.map((f) => [f.path, Uint8Array.from(atob(f.base64), (c) => c.charCodeAt(0))]),
+    fixtureFiles.map((f) => [f.path, fromB64(f.base64)]),
   );
   const files = fixtureFiles.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length }));
+  const opts = { ...extraOptions };
+  const waitForTextHookHits = Number(opts.waitForTextHookHits ?? 0);
+  delete opts.waitForTextHookHits;
+  if (typeof opts.textHookBase64 === "string") {
+    opts.textHook = fromB64(opts.textHookBase64);
+    delete opts.textHookBase64;
+  }
   const instance = await create({
     canvas,
     files,
@@ -115,16 +151,23 @@ globalThis.__bootTest = async (fixtureFiles, extraOptions = {}) => {
     identity: "browser-boot-qlie-fixture",
     onFailure: (err) => errors.push(String(err)),
     onExit: () => {},
-    ...extraOptions,
+    ...opts,
   });
   const deadline = performance.now() + 12000;
-  while (instance.frames() < 2 && performance.now() < deadline) {
+  let diagnostics = null;
+  while (performance.now() < deadline) {
+    if (instance.frames() >= 2) {
+      diagnostics = await instance.refreshDiagnostics();
+      if (!waitForTextHookHits || (diagnostics?.textHookHits ?? 0) >= waitForTextHookHits) {
+        break;
+      }
+    }
     await new Promise((r) => setTimeout(r, 30));
   }
   const frames = instance.frames();
   const size = instance.size();
   const status = instance.status();
-  const diagnostics = await instance.refreshDiagnostics();
+  diagnostics = await instance.refreshDiagnostics();
   const shot = await instance.screenshot();
   await instance.pause();
   await instance.resume();
@@ -233,6 +276,76 @@ test("boots built QLIE WebGPU/WebGL2 worker on synthetic FilePackVer1.0 fixture"
       result.diagnostics?.backend === "webgpu" || result.diagnostics?.backend === "webgl2",
       `unexpected GPU backend: ${JSON.stringify(result.diagnostics)}`,
     );
+    assert.equal(result.diagnostics?.textHookLoaded, false);
+    assert.equal(result.diagnostics?.textHookHits, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test("mounts RTXTTHK1 textHook with fontPriority, intercepts QLIE text, and fails fast on malformed payload", async () => {
+  const startupScript = [
+    "\uFEFF@@top",
+    "\\var,msg,m",
+    "\\scp,m",
+    "\\ts,0,0,600,400",
+    "\\o,\"[f,0][s,24,24][c,$FFFFFFFF]【アリス】[n]おはよう。\"",
+    "@@loop",
+    "\\clk,100",
+    "\\jmp,@@loop",
+    "",
+  ].join("\r\n");
+  const pack = buildSyntheticPack([
+    ["startup.s", startupScript],
+    ["system/etc/game.txt", "ScreenWidth=640\r\nScreenHeight=480\r\n"],
+  ]);
+  const fixtureFiles = [
+    { path: "GameData/data0.pack", base64: Buffer.from(pack).toString("base64") },
+  ];
+  const validHook = buildTextHook({
+    flags: 1, // FONT_PRIORITY
+    speakers: [["アリス", "爱丽丝"]],
+    byId: [],
+    byText: [["おはよう。", "早上好。"]],
+  });
+
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const result = await page.evaluate(
+      ({ files, textHookBase64 }) =>
+        globalThis.__bootTest(files, { textHookBase64, waitForTextHookHits: 1 }),
+      { files: fixtureFiles, textHookBase64: Buffer.from(validHook).toString("base64") },
+    );
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(pageErrors, []);
+    assert.ok(result.frames >= 2, `expected >= 2 rendered frames, got ${result.frames}`);
+    assert.equal(result.diagnostics?.textHookLoaded, true);
+    assert.equal(result.diagnostics?.textHookFontPriority, true);
+    assert.ok(
+      (result.diagnostics?.textHookHits ?? 0) >= 1,
+      `expected textHookHits >= 1, got ${JSON.stringify(result.diagnostics)}`,
+    );
+
+    // Malformed RTXTTHK1 payload must fail fast with QLIE_TEXT_HOOK_INVALID.
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const badErr = await page.evaluate(
+      async ({ files, textHookBase64 }) => {
+        try {
+          await globalThis.__bootTest(files, { textHookBase64 });
+          return null;
+        } catch (err) {
+          return String(err?.message ?? err);
+        }
+      },
+      {
+        files: fixtureFiles,
+        textHookBase64: Buffer.from("BAD_MAGIC_PAYLOAD_BYTES_1234567890").toString("base64"),
+      },
+    );
+    assert.match(String(badErr), /QLIE_TEXT_HOOK_INVALID/);
   } finally {
     await page.close();
   }

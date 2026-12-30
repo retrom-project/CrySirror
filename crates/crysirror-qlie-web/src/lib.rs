@@ -11,6 +11,20 @@ pub mod detect;
 mod gpu;
 pub mod storage;
 
+/// Strictly parses an optional `RTXTTHK1` binary translation payload, failing
+/// fast with `QLIE_TEXT_HOOK_INVALID` on malformed or out-of-bounds payloads.
+pub fn parse_optional_text_hook(
+    bytes: Option<&[u8]>,
+) -> anyhow::Result<Option<std::sync::Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>>
+{
+    let Some(raw) = bytes else {
+        return Ok(None);
+    };
+    let parsed = crysirror_translation::retrom_text_hook::RetromTextHook::parse(raw)
+        .map_err(|err| anyhow::anyhow!("QLIE_TEXT_HOOK_INVALID: {err}"))?;
+    Ok(Some(std::sync::Arc::new(parsed)))
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web_engine {
     use crate::{
@@ -70,6 +84,9 @@ mod web_engine {
         evb_count: usize,
         overlay_roots: Vec<String>,
         text_encoding: String,
+        text_hook_loaded: bool,
+        text_hook_font_priority: bool,
+        text_hook_ext_cjk: bool,
         last_pointer: [i32; 2],
         latched_press_pointer: Option<[i32; 2]>,
         pending_release_pointer: Option<[i32; 2]>,
@@ -84,6 +101,7 @@ mod web_engine {
         /// - `initial_saves_js`: JS Array of `[lowerPath: string, Uint8Array]`
         /// - `default_font`: pinned NotoSansSC TTF/OTF bytes
         /// - `overlay_font`: optional overlay font bytes overriding `"default"`
+        /// - `text_hook`: optional `RTXTTHK1` binary translation table
         #[wasm_bindgen(js_name = create)]
         pub async fn create(
             canvas: OffscreenCanvas,
@@ -92,6 +110,7 @@ mod web_engine {
             initial_saves_js: js_sys::Array,
             default_font: Vec<u8>,
             overlay_font: Option<Vec<u8>>,
+            text_hook: Option<Vec<u8>>,
         ) -> std::result::Result<QlieWebEngine, JsValue> {
             install_panic_hook();
             Self::create_inner(
@@ -101,6 +120,7 @@ mod web_engine {
                 initial_saves_js,
                 default_font,
                 overlay_font,
+                text_hook,
             )
             .await
             .map_err(js_error)
@@ -293,6 +313,10 @@ mod web_engine {
                 "evbCount": self.evb_count,
                 "overlayRoots": self.overlay_roots,
                 "textEncoding": self.text_encoding,
+                "textHookLoaded": self.text_hook_loaded,
+                "textHookFontPriority": self.text_hook_font_priority,
+                "textHookExtCjk": self.text_hook_ext_cjk,
+                "textHookHits": native["text_hook_hits"].as_u64().unwrap_or(0),
                 "hasFocusedTextField": self.has_focused_text_field(),
                 "exiting": self.is_exiting(),
                 "uiRevision": self.runtime.host.engine.ui.revision(),
@@ -312,7 +336,14 @@ mod web_engine {
             initial_saves_js: js_sys::Array,
             default_font: Vec<u8>,
             overlay_font: Option<Vec<u8>>,
+            text_hook_bytes: Option<Vec<u8>>,
         ) -> Result<Self> {
+            let text_hook = crate::parse_optional_text_hook(text_hook_bytes.as_deref())?;
+            let text_hook_loaded = text_hook.is_some();
+            let text_hook_font_priority =
+                text_hook.as_ref().is_some_and(|hook| hook.font_priority());
+            let text_hook_ext_cjk = text_hook.as_ref().is_some_and(|hook| hook.needs_ext_cjk());
+
             let config: LaunchConfig = if config_json.trim().is_empty() {
                 LaunchConfig::default()
             } else {
@@ -370,7 +401,7 @@ mod web_engine {
             } = detect_and_mount(&table, &config, initial_saves, None)?;
 
             let mut registry = AdapterRegistry::default();
-            crysirror_qlie::adapter::register(&mut registry)?;
+            crysirror_qlie::adapter::register_with_text_hook(&mut registry, text_hook)?;
 
             let mut clients: BTreeMap<ClientId, Arc<dyn ClientStorage>> = BTreeMap::new();
             clients.insert(ClientId(1), storage.clone());
@@ -421,21 +452,26 @@ mod web_engine {
                     .context("register QLIE bundled default asset font")?;
             }
 
-            // Register any valid loose fonts found in game / overlay folders.
-            for (alias, host) in loose_fonts {
-                if let Ok(bytes) =
-                    crysirror_resource::read_all(host.reader.as_ref(), 32 * 1024 * 1024)
-                {
+            // When `text_hook` requests `fontPriority`, keep `"default"` (explicit
+            // `overlayFontPath` if provided, else Retrom's Pan-CJK SC `font.ttf`)
+            // ahead of game-bundled JP fonts so Chinese glyphs never render as tofu.
+            if !text_hook_font_priority {
+                // Register any valid loose fonts found in game / overlay folders.
+                for (alias, host) in loose_fonts {
+                    if let Ok(bytes) =
+                        crysirror_resource::read_all(host.reader.as_ref(), 32 * 1024 * 1024)
+                    {
+                        let _ = runtime.host.text.add_font(&alias, bytes.clone());
+                        let _ = runtime.assets.text.add_font(&alias, bytes);
+                    }
+                }
+
+                // Register packed fonts declared via `system/font/fontdata.{txt,dat}` (`ExtFont[n]`)
+                // or bundled inside `system/font/*.{ttf,otf,ttc}` in pack archives.
+                for (alias, bytes) in packed_fonts {
                     let _ = runtime.host.text.add_font(&alias, bytes.clone());
                     let _ = runtime.assets.text.add_font(&alias, bytes);
                 }
-            }
-
-            // Register packed fonts declared via `system/font/fontdata.{txt,dat}` (`ExtFont[n]`)
-            // or bundled inside `system/font/*.{ttf,otf,ttc}` in pack archives.
-            for (alias, bytes) in packed_fonts {
-                let _ = runtime.host.text.add_font(&alias, bytes.clone());
-                let _ = runtime.assets.text.add_font(&alias, bytes);
             }
 
             let gpu_surface =
@@ -471,6 +507,9 @@ mod web_engine {
                 evb_count,
                 overlay_roots,
                 text_encoding,
+                text_hook_loaded,
+                text_hook_font_priority,
+                text_hook_ext_cjk,
                 last_pointer: [0, 0],
                 latched_press_pointer: None,
                 pending_release_pointer: None,
@@ -1102,5 +1141,34 @@ mod tests {
         assert_eq!(detected.packed_fonts.len(), 1);
         assert_eq!(detected.packed_fonts[0].0, "rounded-mgenplus-1p-regular");
         assert_eq!(detected.packed_fonts[0].1, fake_ttf);
+    }
+
+    #[test]
+    fn parse_optional_text_hook_validates_and_fails_fast() {
+        assert!(crate::parse_optional_text_hook(None).unwrap().is_none());
+
+        let err = crate::parse_optional_text_hook(Some(b"NOT_A_HOOK"))
+            .expect_err("malformed text hook must fail fast")
+            .to_string();
+        assert!(err.contains("QLIE_TEXT_HOOK_INVALID"), "got: {err}");
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(crysirror_translation::retrom_text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(
+            &crysirror_translation::retrom_text_hook::TEXT_HOOK_VERSION.to_le_bytes(),
+        );
+        payload.extend_from_slice(
+            &(crysirror_translation::retrom_text_hook::TEXT_HOOK_FLAG_FONT_PRIORITY
+                | crysirror_translation::retrom_text_hook::TEXT_HOOK_FLAG_EXT_CJK)
+                .to_le_bytes(),
+        );
+        for _ in 0..3 {
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let parsed = crate::parse_optional_text_hook(Some(&payload))
+            .unwrap()
+            .expect("valid text hook");
+        assert!(parsed.font_priority());
+        assert!(parsed.needs_ext_cjk());
     }
 }

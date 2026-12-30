@@ -359,6 +359,7 @@ async function start(message) {
     initialSaves,
     new Uint8Array(message.font),
     message.overlayFont ? new Uint8Array(message.overlayFont) : null,
+    message.textHook ? new Uint8Array(message.textHook) : null,
   );
 
   const dims = engine.canvasSize();

@@ -21,6 +21,24 @@ The authoritative baseline, ABI, and immutable release names are in `retrom-fork
   through `SaveStore` using lowercase sorted paths for Retrom `GAME_SAVE` checkpoints.
 - Overlay patches (`overlayRoots`, `overlayFontPath`, `textEncoding`, `gbkWrappers`,
   `relaxedRuby`) are applied with strict `.retrom/` isolation outside active overlay roots.
+- Universal Retrom `RTXTTHK1` text-hook translation tables (`options.textHook`, shared parser in
+  `crates/crysirror-translation/src/retrom_text_hook.rs`) are validated fail-fast
+  (`QLIE_TEXT_HOOK_INVALID`), cloned before Worker transfer so caller buffers are never neutered,
+  and mounted across QLIE scenario expansion (`by_id`, `speakers`, `by_text`, `^select` choices),
+  display messages (`msg`/`btn`/`sbtn` `\o`/`\t` preserving `[f,...]`/`[s,...]`/`[c,...]`/`[pc,...]`/
+  `[rb,...]`/`[n]`/`[w,...]` markup), backlog (`log \a`/`\o`/`\s` without breaking voice columns or
+  `cfg \?cv*` character voice lookup), save-slot previews (`sys \n`/`\n2`), modal dialogs (`dlgs`),
+  and window captions (`sys \tc`).
+  - Canonical `by_id` keys use `<canonical_script>#<line>` or `<canonical_script>\0<line>` (1-based
+    script line number, plus `:<choice_index>` for multi-choice `^select` lines); bare sequential
+    IDs and `.json` file paths are rejected from scoped `by_id` lookups to prevent MTool/GalTransl
+    collisions.
+  - When the `RTXTTHK1` `FONT_PRIORITY` flag (`1 << 0`) is set, `"default"` (`overlayFontPath` if
+    configured, otherwise Retrom's bundled Pan-CJK SC `font.ttf`) takes priority ahead of
+    game-bundled JP fonts (`ExtFont[n]` / `fontdata.txt` / loose `.ttf`) so Chinese glyphs never
+    render as tofu.
+  - Runtime diagnostics expose `textHookLoaded`, `textHookFontPriority`, `textHookExtCjk`, and
+    `textHookHits`.
 - Audio streams interleaved stereo 48 kHz f32 PCM from the Worker directly to
   `audio-worklet.mjs`.
 - CJK IME text input and `FileDialog` prompts render strictly inside the canvas container

@@ -11,6 +11,31 @@ export const abi = "qlie-host-v1";
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
 const FONT_CHUNK_BYTES = 1024 * 1024;
+const MAX_TEXT_HOOK_BYTES = 64 * 1024 * 1024;
+
+export function normalizeTextHook(raw) {
+  if (raw == null) return null;
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    if (raw.byteLength === 0 || raw.byteLength > MAX_TEXT_HOOK_BYTES) {
+      throw new Error(
+        `QLIE_TEXT_HOOK_INVALID: RTXTTHK1 payload size ${raw.byteLength} is out of bounds`,
+      );
+    }
+    return new Uint8Array(raw).slice().buffer;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0 || raw.byteLength > MAX_TEXT_HOOK_BYTES) {
+      throw new Error(
+        `QLIE_TEXT_HOOK_INVALID: RTXTTHK1 payload size ${raw.byteLength} is out of bounds`,
+      );
+    }
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+  }
+  throw new Error("QLIE_TEXT_HOOK_INVALID: textHook must be an ArrayBuffer or ArrayBufferView");
+}
 
 function normalizeSafeRelativePath(value, code) {
   if (typeof value !== "string") throw new Error(code);
@@ -170,6 +195,7 @@ export async function create(options) {
     throw new Error("QLIE_ISOLATION_REQUIRED");
   }
   const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
+  const textHook = normalizeTextHook(options.textHook);
   const shared = new SharedArrayBuffer(16 + 1024 * 1024);
   const state = new Int32Array(shared, 0, 4);
   const data = new Uint8Array(shared, 16);
@@ -338,6 +364,7 @@ export async function create(options) {
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [offscreen, fontBuffer];
     if (overlayFont) transfer.push(overlayFont);
+    if (textHook) transfer.push(textHook);
     if (audio?.port) {
       transfer.push(audio.port);
       untransferredPorts.push(audio.port);
@@ -362,6 +389,7 @@ export async function create(options) {
         syncGroups: directSync.syncGroups,
         font: fontBuffer,
         overlayFont,
+        textHook,
         overlayRoots,
         textEncoding: options.textEncoding ?? "auto",
         gbkWrappers: options.gbkWrappers,
