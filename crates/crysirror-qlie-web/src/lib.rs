@@ -73,6 +73,7 @@ mod web_engine {
         last_pointer: [i32; 2],
         latched_press_pointer: Option<[i32; 2]>,
         pending_release_pointer: Option<[i32; 2]>,
+        last_save_capture: Option<(u64, [u32; 2], Arc<dyn crysirror_core::service::AssetReader>)>,
     }
 
     #[wasm_bindgen]
@@ -231,6 +232,44 @@ mod web_engine {
         #[wasm_bindgen(js_name = presentedFrames)]
         pub fn presented_frames(&self) -> u32 {
             self.presented.min(u64::from(u32::MAX)) as u32
+        }
+
+        /// Consume the full-resolution gameplay RGBA frame captured by QLIE's
+        /// `begin_thumbnail` (`0x1300_0000`, rendered below System `tz` priority
+        /// without the Save Menu or Quick-Save toast).
+        /// Returns `[width_le: u32, height_le: u32, rgba...]` with opaque alpha,
+        /// or an empty buffer when no recent capture is available.
+        #[wasm_bindgen(js_name = takeSaveCapture)]
+        pub fn take_save_capture(&mut self) -> Vec<u8> {
+            let Some((capture_tick, [w, h], reader)) = self.last_save_capture.take() else {
+                return Vec::new();
+            };
+            if w == 0 || h == 0 || self.tick_count.saturating_sub(capture_tick) > 300 {
+                return Vec::new();
+            }
+            let Some(pixel_bytes) = usize::try_from(w)
+                .ok()
+                .and_then(|w| usize::try_from(h).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return Vec::new();
+            };
+            if pixel_bytes > 64 * 1024 * 1024 {
+                return Vec::new();
+            }
+            let mut out = vec![0u8; 8 + pixel_bytes];
+            out[0..4].copy_from_slice(&w.to_le_bytes());
+            out[4..8].copy_from_slice(&h.to_le_bytes());
+            match reader.read_at(0, &mut out[8..]) {
+                Ok(n) if n == pixel_bytes => {
+                    // Match native 24-bit RGB thumbnail semantics (opaque screenshot).
+                    for px in out[8..].chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    out
+                }
+                _ => Vec::new(),
+            }
         }
 
         #[wasm_bindgen(js_name = diagnosticSnapshot)]
@@ -435,6 +474,7 @@ mod web_engine {
                 last_pointer: [0, 0],
                 latched_press_pointer: None,
                 pending_release_pointer: None,
+                last_save_capture: None,
             })
         }
 
@@ -586,11 +626,33 @@ mod web_engine {
             }
 
             // Drive non-blocking async GPU readbacks (save thumbnails `dat\s` & screen captures `cap`).
+            const QLIE_SAVE_THUMBNAIL_SURFACE: u32 = 0x1300_0000;
+            let mut captured_save_frame: Option<(
+                [u32; 2],
+                Arc<dyn crysirror_core::service::AssetReader>,
+            )> = None;
             self.gpu_surface.renderer.poll_readbacks();
             let renderer = &mut self.gpu_surface.renderer;
             self.runtime.prepare_canvas_images(|request, assets| {
-                renderer.snapshot_readback(assets, request.client, request.size, &request.layers)
+                let reader = renderer.snapshot_readback(
+                    assets,
+                    request.client,
+                    request.size,
+                    &request.layers,
+                )?;
+                if let Some(ref ready) = reader {
+                    if request.surface == QLIE_SAVE_THUMBNAIL_SURFACE
+                        && request.size[0] > 0
+                        && request.size[1] > 0
+                    {
+                        captured_save_frame = Some((request.size, ready.clone()));
+                    }
+                }
+                Ok(reader)
             })?;
+            if let Some((size, reader)) = captured_save_frame {
+                self.last_save_capture = Some((self.tick_count, size, reader));
+            }
             if self.runtime.has_pending_target_images() {
                 self.runtime.prepare_target_images(|target, assets| {
                     renderer.render_target_readback(assets, target)

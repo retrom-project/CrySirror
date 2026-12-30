@@ -27,6 +27,7 @@ let tickTimer = 0;
 let tickRaf = 0;
 let lastTickMs = 0;
 let lastImeActive = false;
+let pendingFullResCapture = false;
 let syncReaders = [];
 const syncByFile = new Map();
 
@@ -57,7 +58,10 @@ globalThis.qlieReadAt = (fileId, offset, out) => {
 
 globalThis.qlieSaveWrite = (path, bytes) => {
   if (!store) return;
-  store.write(path, bytes, { allowProgress: hasUserInput });
+  const result = store.write(path, bytes, { allowProgress: hasUserInput });
+  if (hasUserInput && result.changed && result.isSlot && result.hasThumbnail) {
+    pendingFullResCapture = true;
+  }
   post({ type: "status", ...store.status(), frames });
 };
 
@@ -121,6 +125,90 @@ function flushAudio() {
   const pcm = engine.takeAudio();
   if (pcm && pcm.length > 0) {
     audioPort.postMessage(pcm, [pcm.buffer]);
+  }
+}
+
+const MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024;
+
+async function encodeThumbnailPng(thumbnail) {
+  if (!thumbnail) return undefined;
+  if (thumbnail.kind === "rgba") {
+    if (
+      typeof globalThis.OffscreenCanvas !== "function" ||
+      typeof globalThis.ImageData !== "function" ||
+      !(thumbnail.width > 0) ||
+      !(thumbnail.height > 0) ||
+      !(thumbnail.rgba instanceof Uint8Array) ||
+      thumbnail.rgba.byteLength !== thumbnail.width * thumbnail.height * 4
+    ) {
+      return undefined;
+    }
+    try {
+      const surface = new OffscreenCanvas(thumbnail.width, thumbnail.height);
+      const ctx = surface.getContext("2d", { alpha: false });
+      if (!ctx) return undefined;
+      ctx.putImageData(
+        new ImageData(new Uint8ClampedArray(thumbnail.rgba), thumbnail.width, thumbnail.height),
+        0,
+        0,
+      );
+      const png = await surface.convertToBlob({ type: "image/png" });
+      return png && png.size > 0 && png.size <= MAX_SCREENSHOT_BYTES ? png : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!thumbnail.bytes?.byteLength || thumbnail.bytes.byteLength > MAX_SCREENSHOT_BYTES) {
+    return undefined;
+  }
+  const source = new Blob([thumbnail.bytes], { type: thumbnail.type });
+  if (thumbnail.type === "image/png") {
+    return source;
+  }
+  if (
+    typeof globalThis.createImageBitmap === "function" &&
+    typeof globalThis.OffscreenCanvas === "function"
+  ) {
+    let bitmap;
+    try {
+      bitmap = await globalThis.createImageBitmap(source);
+      if (bitmap.width <= 0 || bitmap.height <= 0) {
+        return undefined;
+      }
+      const surface = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = surface.getContext("2d", { alpha: false });
+      if (!ctx) return source;
+      ctx.drawImage(bitmap, 0, 0);
+      const png = await surface.convertToBlob({ type: "image/png" });
+      if (png && png.size > 0 && png.size <= MAX_SCREENSHOT_BYTES) {
+        return png;
+      }
+      return undefined;
+    } catch {
+      // Undecodable embedded thumbnail falls back to live canvas capture.
+      return undefined;
+    } finally {
+      bitmap?.close();
+    }
+  }
+  return source;
+}
+
+function consumeFullResSaveCapture() {
+  if (!pendingFullResCapture || !engine || !store) return;
+  pendingFullResCapture = false;
+  try {
+    const raw = engine.takeSaveCapture();
+    if (!raw || raw.byteLength <= 8) return;
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const width = view.getUint32(0, true);
+    const height = view.getUint32(4, true);
+    const rgba = raw.subarray(8);
+    if (width > 0 && height > 0 && rgba.byteLength === width * height * 4) {
+      store.attachSlotCapture({ width, height, rgba });
+    }
+  } catch {
+    // Embedded IMOSAVE110 JPEG thumbnail remains attached as fallback.
   }
 }
 
@@ -212,6 +300,7 @@ function tick() {
       canvas.width,
       canvas.height,
     );
+    consumeFullResSaveCapture();
     flushAudio();
     if (presented) {
       frames = Math.max(frames + 1, engine.presentedFrames());
@@ -373,10 +462,18 @@ globalThis.onmessage = async (event) => {
           scheduleTick();
         }
         break;
-      case "export":
-        value = store.export();
+      case "export": {
+        consumeFullResSaveCapture();
+        const exported = store.export();
+        let screenshot;
+        if (!exported.screenshotUnchanged && exported.thumbnail) {
+          screenshot = await encodeThumbnailPng(exported.thumbnail);
+        }
+        const { thumbnail: _thumbnail, ...rest } = exported;
+        value = screenshot ? { ...rest, screenshot } : rest;
         post({ type: "status", ...store.status(), frames });
         break;
+      }
       case "acknowledge":
         store.acknowledge(message.revision);
         post({ type: "status", ...store.status(), frames });
