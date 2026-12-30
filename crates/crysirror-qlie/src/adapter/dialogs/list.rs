@@ -106,7 +106,14 @@ impl QlieVm {
             // Focus belongs to an editable row, not the close button: the
             // shared UI only admits focus on an editable text field.
             if picker.editable && picker.offset < picker.lines.len() {
-                self.submit(h, json!({"ui":[{"op":"focus","id":root + 32}]}))?;
+                let end = picker.lines[picker.offset].encode_utf16().count() as i64;
+                self.submit(
+                    h,
+                    json!({"ui":[
+                        {"op":"focus","id":root + 32},
+                        {"op":"set_text_selection","id":root + 32,"start":end,"end":end}
+                    ]}),
+                )?;
             }
             self.dialog = Some(TextDialog {
                 root,

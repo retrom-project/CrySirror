@@ -28,6 +28,7 @@ let tickRaf = 0;
 let lastTickMs = 0;
 let deltaAccumMs = 0;
 let lastImeActive = false;
+let lastImeRectKey = "";
 let pendingFullResCapture = false;
 let syncReaders = [];
 const syncByFile = new Map();
@@ -325,9 +326,16 @@ function tick() {
       flushPendingScreenshots();
     }
     const imeActive = engine.hasFocusedTextField();
-    if (imeActive !== lastImeActive) {
+    const imeRect =
+      imeActive && typeof engine.focusedTextFieldRect === "function"
+        ? engine.focusedTextFieldRect()
+        : null;
+    const rectArr = imeRect && imeRect.length === 4 ? Array.from(imeRect) : null;
+    const imeRectKey = rectArr ? rectArr.join(",") : "";
+    if (imeActive !== lastImeActive || (imeActive && imeRectKey !== lastImeRectKey)) {
       lastImeActive = imeActive;
-      post({ type: "ime", active: imeActive });
+      lastImeRectKey = imeActive ? imeRectKey : "";
+      post({ type: "ime", active: imeActive, rect: rectArr });
     }
     if (engine.isExiting()) {
       stopped = true;

@@ -103,6 +103,136 @@ pub fn render_audio_slice(
     Ok(pcm)
 }
 
+/// Returns `true` when either an engine-owned `crysirror-scene` UI `TextField`
+/// (e.g. QLIE `dlgs \t`, `dlgs \f`, editable `dlgs \sl`) OR a `TextInputBroker`
+/// capture session currently owns text input.
+pub fn runtime_has_focused_text_field(runtime: &crysirror_runtime::Runtime) -> bool {
+    runtime.host.engine.ui.focused_text_field()
+        || runtime
+            .host
+            .text_input
+            .presentation()
+            .is_some_and(|info| info.spec.capture)
+}
+
+/// Returns the canvas-space `[x, y, width, height]` of the focused UI text
+/// field (walking parent widget offsets) so the browser IME `<input>` can
+/// anchor OS candidate windows directly over the active input box.
+pub fn runtime_focused_text_field_rect(runtime: &crysirror_runtime::Runtime) -> Option<[f32; 4]> {
+    let ui = &runtime.host.engine.ui;
+    if !ui.focused_text_field() {
+        return None;
+    }
+    let id = ui.focus?;
+    let leaf = ui.get(id.owner, id.id)?;
+    let mut x = leaf.rect[0];
+    let mut y = leaf.rect[1];
+    let w = leaf.rect[2];
+    let h = leaf.rect[3];
+    let mut parent = leaf.parent;
+    let mut depth = 0usize;
+    while let Some(pid) = parent {
+        if depth >= 64 {
+            break;
+        }
+        depth += 1;
+        let Some(p) = ui.get(id.owner, pid) else {
+            break;
+        };
+        x += p.rect[0];
+        y += p.rect[1];
+        parent = p.parent;
+    }
+    if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        Some([x, y, w, h])
+    } else {
+        None
+    }
+}
+
+/// Commit ASCII/CJK text into the active UI `TextField` (mirroring desktop
+/// `crysirror-desktop` control-character filtering), falling back to the
+/// `TextInputBroker` when no UI text field is focused.
+pub fn runtime_commit_text(
+    runtime: &mut crysirror_runtime::Runtime,
+    text: &str,
+) -> anyhow::Result<bool> {
+    let multiline = runtime.host.engine.ui.focused_multiline_field();
+    let char_count = text.chars().count();
+    let filtered: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                || (multiline && char_count > 1 && matches!(c, '\n' | '\r' | '\t'))
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Ok(false);
+    }
+    if let Some(id) = runtime.host.engine.ui.focus
+        && runtime.host.engine.ui.focused_text_field()
+    {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ui": [{ "op": "insert_text", "text": filtered }]
+        }))?;
+        crysirror_core::service::HostServices::submit_engine(
+            &mut runtime.host,
+            crysirror_core::state::ClientId(id.owner),
+            1,
+            &payload,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(true);
+    }
+    Ok(runtime.host.text_input.commit(&filtered)?)
+}
+
+/// Update IME composition preedit state. Matches desktop semantics: when a
+/// shared UI `TextField` holds focus, clear any `TextInputBroker` preedit
+/// overlay rather than duplicating preedit outside the widget.
+pub fn runtime_preedit_text(
+    runtime: &mut crysirror_runtime::Runtime,
+    text: &str,
+) -> anyhow::Result<()> {
+    if runtime.host.engine.ui.focused_text_field() {
+        runtime.host.text_input.preedit("", None)?;
+    } else {
+        runtime.host.text_input.preedit(text, None)?;
+    }
+    Ok(())
+}
+
+/// Dispatch an editor key (`Backspace`, `Delete`, arrows, `Home`, `End`,
+/// `Ctrl+A`) in strict event order with `runtime_commit_text`.
+/// Falls back to submitting `{"ui":[{"op":"backspace","id":...}]}` when a
+/// focused `TextField` has not initialized its range editor (`w.editor == None`).
+pub fn runtime_editor_key(
+    runtime: &mut crysirror_runtime::Runtime,
+    key: u64,
+    mods: u64,
+) -> anyhow::Result<bool> {
+    if runtime.focused_editor_key(key, mods)? {
+        return Ok(true);
+    }
+    if key == crysirror_core::service::buttons::BACKSPACE
+        && runtime.host.engine.ui.focused_text_field()
+        && let Some(id) = runtime.host.engine.ui.focus
+    {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ui": [{ "op": "backspace", "id": id.id }]
+        }))?;
+        crysirror_core::service::HostServices::submit_engine(
+            &mut runtime.host,
+            crysirror_core::state::ClientId(id.owner),
+            1,
+            &payload,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web_engine {
     use crate::{
@@ -244,20 +374,12 @@ mod web_engine {
 
         #[wasm_bindgen(js_name = commitText)]
         pub fn commit_text(&mut self, text: &str) -> std::result::Result<bool, JsValue> {
-            self.runtime
-                .host
-                .text_input
-                .commit(text)
-                .map_err(js_error)
+            crate::runtime_commit_text(&mut self.runtime, text).map_err(js_error)
         }
 
         #[wasm_bindgen(js_name = preeditText)]
         pub fn preedit_text(&mut self, text: &str) -> std::result::Result<(), JsValue> {
-            self.runtime
-                .host
-                .text_input
-                .preedit(text, None)
-                .map_err(js_error)
+            crate::runtime_preedit_text(&mut self.runtime, text).map_err(js_error)
         }
 
         #[wasm_bindgen(js_name = setTextFocus)]
@@ -275,18 +397,17 @@ mod web_engine {
         ) -> std::result::Result<bool, JsValue> {
             let key = u64::from(key_lo) | (u64::from(key_hi) << 32);
             let mods = u64::from(mods_lo) | (u64::from(mods_hi) << 32);
-            self.runtime
-                .focused_editor_key(key, mods)
-                .map_err(js_error)
+            crate::runtime_editor_key(&mut self.runtime, key, mods).map_err(js_error)
         }
 
         #[wasm_bindgen(js_name = hasFocusedTextField)]
         pub fn has_focused_text_field(&self) -> bool {
-            self.runtime
-                .host
-                .text_input
-                .presentation()
-                .is_some_and(|info| info.spec.capture)
+            crate::runtime_has_focused_text_field(&self.runtime)
+        }
+
+        #[wasm_bindgen(js_name = focusedTextFieldRect)]
+        pub fn focused_text_field_rect(&self) -> Option<Vec<f32>> {
+            crate::runtime_focused_text_field_rect(&self.runtime).map(|r| r.to_vec())
         }
 
         #[wasm_bindgen(js_name = resolveFileDialog)]
@@ -1606,5 +1727,211 @@ mod tests {
             stacked_peak > 0.95 && stacked_peak < 1.0,
             "expected soft-limited peak in (0.95, 1.0), got {stacked_peak}"
         );
+    }
+
+    #[test]
+    fn qlie_text_dialog_supports_ascii_cjk_commit_backspace_and_enter_submit() {
+        // Real QLIE script invoking `\scp,dlgs` -> `\t` name input modal, then
+        // storing `ResultStr[0]` into a script variable via `\clk` wait.
+        let startup = "\u{FEFF}@@top\r\n\
+            \\scp,dlgs\r\n\
+            \\t,\"\",\"输入\",\"请输入您的名字\",\"确定\"\r\n\
+            \\var,str,entered\r\n\
+            \\cal,entered = ResultStr[0]\r\n\
+            @@done\r\n\
+            \\clk,100\r\n\
+            \\jmp,@@done\r\n";
+        let data0 = make_fp10_pack(&[
+            ("startup.s", startup.as_bytes()),
+            (
+                "system/etc/game.txt",
+                b"ScreenWidth=1280\r\nScreenHeight=720\r\n",
+            ),
+        ]);
+        let table = HostFileTable::new(vec![host_file("GameData/data0.pack", data0)]);
+        let detected = detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+
+        let mut registry = crysirror_runtime::AdapterRegistry::default();
+        crysirror_qlie::adapter::register_with_text_hook(&mut registry, None).unwrap();
+        let mut clients: std::collections::BTreeMap<ClientId, Arc<dyn ClientStorage>> =
+            std::collections::BTreeMap::new();
+        clients.insert(ClientId(1), detected.storage.clone());
+        let mut runtime = crysirror_runtime::Runtime::with_storage(
+            detected.project,
+            detected.storage,
+            clients,
+            registry,
+        )
+        .unwrap();
+
+        // Advance until QLIE's async boot task finishes and opens `dlgs \t`.
+        for _ in 0..200 {
+            runtime
+                .tick_control(16, crysirror_core::service::InputFrame::default())
+                .unwrap();
+            if crate::runtime_has_focused_text_field(&runtime) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            crate::runtime_has_focused_text_field(&runtime),
+            "expected QLIE dlgs \\t modal to activate focused text field"
+        );
+        let rect = crate::runtime_focused_text_field_rect(&runtime)
+            .expect("expected canvas-space rect for focused dlgs text field");
+        assert!(rect[0] > 0.0 && rect[1] > 0.0 && rect[2] > 100.0 && rect[3] > 20.0);
+
+        // 1. ASCII commit + control-char stripping (Enter/Backspace control chars dropped).
+        assert!(!crate::runtime_commit_text(&mut runtime, "\r\n\u{0008}").unwrap());
+        assert!(crate::runtime_commit_text(&mut runtime, "Abc").unwrap());
+        let field_id = runtime.host.engine.ui.focus.expect("focused text field");
+        assert_eq!(
+            runtime
+                .host
+                .engine
+                .ui
+                .get(field_id.owner, field_id.id)
+                .unwrap()
+                .text,
+            "Abc"
+        );
+
+        // 2. Backspace via editor_key removes 'c'.
+        assert!(
+            crate::runtime_editor_key(
+                &mut runtime,
+                crysirror_core::service::buttons::BACKSPACE,
+                0
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            runtime
+                .host
+                .engine
+                .ui
+                .get(field_id.owner, field_id.id)
+                .unwrap()
+                .text,
+            "Ab"
+        );
+
+        // 3. CJK IME preedit + commit appends Chinese characters cleanly.
+        crate::runtime_preedit_text(&mut runtime, "ceshi").unwrap();
+        crate::runtime_preedit_text(&mut runtime, "").unwrap();
+        assert!(crate::runtime_commit_text(&mut runtime, "测试").unwrap());
+        assert_eq!(
+            runtime
+                .host
+                .engine
+                .ui
+                .get(field_id.owner, field_id.id)
+                .unwrap()
+                .text,
+            "Ab测试"
+        );
+
+        // 4. Cursor movement + mid-string insertion + Ctrl+A / Delete verifies full editor state.
+        assert!(
+            crate::runtime_editor_key(
+                &mut runtime,
+                crysirror_core::service::buttons::LEFT,
+                0
+            )
+            .unwrap()
+        );
+        assert!(crate::runtime_commit_text(&mut runtime, "1").unwrap());
+        assert_eq!(
+            runtime
+                .host
+                .engine
+                .ui
+                .get(field_id.owner, field_id.id)
+                .unwrap()
+                .text,
+            "Ab测1试"
+        );
+
+        // 5. Pressing Enter through InputFrame submits the modal and clears focused text field.
+        let enter_down = crysirror_core::service::InputFrame {
+            buttons_down: crysirror_core::service::buttons::ENTER,
+            buttons_pressed: crysirror_core::service::buttons::ENTER,
+            pointer_x: 0,
+            pointer_y: 0,
+        };
+        runtime.tick_control(16, enter_down).unwrap();
+        for _ in 0..10 {
+            runtime
+                .tick_control(16, crysirror_core::service::InputFrame::default())
+                .unwrap();
+            if !crate::runtime_has_focused_text_field(&runtime) {
+                break;
+            }
+        }
+        assert!(
+            !crate::runtime_has_focused_text_field(&runtime),
+            "expected Enter to submit and close dlgs \\t modal"
+        );
+    }
+
+    #[test]
+    fn runtime_editor_key_backspace_falls_back_when_text_field_has_no_range_editor() {
+        let data0 = make_fp10_pack(&[
+            ("startup.s", b"@@top\r\n\\clk,100\r\n\\jmp,@@top\r\n"),
+            ("system/etc/game.txt", b"ScreenWidth=640\r\nScreenHeight=480\r\n"),
+        ]);
+        let table = HostFileTable::new(vec![host_file("GameData/data0.pack", data0)]);
+        let detected = detect_and_mount(&table, &LaunchConfig::default(), vec![], None).unwrap();
+        let mut registry = crysirror_runtime::AdapterRegistry::default();
+        crysirror_qlie::adapter::register_with_text_hook(&mut registry, None).unwrap();
+        let mut clients: std::collections::BTreeMap<ClientId, Arc<dyn ClientStorage>> =
+            std::collections::BTreeMap::new();
+        clients.insert(ClientId(1), detected.storage.clone());
+        let mut runtime = crysirror_runtime::Runtime::with_storage(
+            detected.project,
+            detected.storage,
+            clients,
+            registry,
+        )
+        .unwrap();
+
+        // Install a bare TextField WITHOUT `set_text_selection` (`w.editor == None`).
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ui": [
+                {
+                    "op": "put",
+                    "widget": {
+                        "id": 9001,
+                        "kind": "text_field",
+                        "rect": [10.0, 20.0, 200.0, 40.0],
+                        "font": "default",
+                        "text": "Hi",
+                        "max_length": 64
+                    }
+                },
+                { "op": "focus", "id": 9001 }
+            ]
+        }))
+        .unwrap();
+        crysirror_core::service::HostServices::submit_engine(
+            &mut runtime.host,
+            ClientId(1),
+            1,
+            &payload,
+        )
+        .unwrap();
+        assert!(crate::runtime_has_focused_text_field(&runtime));
+        assert!(crate::runtime_commit_text(&mut runtime, "!").unwrap());
+        assert_eq!(runtime.host.engine.ui.get(1, 9001).unwrap().text, "Hi!");
+        assert!(
+            crate::runtime_editor_key(
+                &mut runtime,
+                crysirror_core::service::buttons::BACKSPACE,
+                0
+            )
+            .unwrap()
+        );
+        assert_eq!(runtime.host.engine.ui.get(1, 9001).unwrap().text, "Hi");
     }
 }

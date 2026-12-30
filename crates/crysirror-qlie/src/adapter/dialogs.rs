@@ -68,6 +68,8 @@ impl QlieVm {
                 widgets.push(json!({"op":"put","widget":{"id":cancel,"parent":root,"rect":[width-156.,height-68.,136,44],"kind":"button","text":cancel_caption,"font":"default","text_size":22}}));
             }
             widgets.push(json!({"op":"focus","id":field}));
+            let end = a[0].text().encode_utf16().count() as i64;
+            widgets.push(json!({"op":"set_text_selection","id":field,"start":end,"end":end}));
             self.submit(h, json!({"ui":widgets}))?;
             self.dialog = Some(TextDialog {
                 root,

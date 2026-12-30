@@ -306,7 +306,7 @@ export async function create(options) {
             failure(error);
           }
         } else if (message.type === "ime") {
-          inputHandle?.setImeActive(Boolean(message.active));
+          inputHandle?.setImeActive(Boolean(message.active), message.rect ?? null);
         } else if (message.type === "file-dialog") {
           inputHandle?.setImeActive(false);
           dialogHost.open(message.id, message.request, message.saveFiles);

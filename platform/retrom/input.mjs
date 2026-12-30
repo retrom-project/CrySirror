@@ -322,6 +322,53 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     return null;
   };
 
+  const positionImeInput = (rect) => {
+    if (!imeInput) return;
+    if (
+      Array.isArray(rect) &&
+      rect.length === 4 &&
+      rect.every((n) => typeof n === "number" && Number.isFinite(n)) &&
+      rect[2] > 0 &&
+      rect[3] > 0
+    ) {
+      const logical = getLogicalSize();
+      const canvasRect = canvas.getBoundingClientRect?.();
+      const parentRect = canvas.parentElement?.getBoundingClientRect?.();
+      const cssW = canvasRect?.width || canvas.clientWidth || logical.width;
+      const cssH = canvasRect?.height || canvas.clientHeight || logical.height;
+      const originX =
+        canvasRect && parentRect ? canvasRect.left - parentRect.left : canvas.offsetLeft || 0;
+      const originY =
+        canvasRect && parentRect ? canvasRect.top - parentRect.top : canvas.offsetTop || 0;
+      const scaleX = logical.width > 0 ? cssW / logical.width : 1;
+      const scaleY = logical.height > 0 ? cssH / logical.height : 1;
+      imeInput.style.left = `${Math.max(0, Math.round(originX + rect[0] * scaleX))}px`;
+      imeInput.style.top = `${Math.max(0, Math.round(originY + rect[1] * scaleY))}px`;
+      imeInput.style.width = `${Math.max(1, Math.round(rect[2] * scaleX))}px`;
+      imeInput.style.height = `${Math.max(1, Math.round(rect[3] * scaleY))}px`;
+    } else {
+      imeInput.style.left = "0";
+      imeInput.style.top = "0";
+      imeInput.style.width = "1px";
+      imeInput.style.height = "1px";
+    }
+  };
+
+  const ensureImeFocus = () => {
+    if (
+      imeActive &&
+      !isDialogOpen?.() &&
+      imeInput &&
+      canvas.ownerDocument?.activeElement !== imeInput
+    ) {
+      imeInput.focus({ preventScroll: true });
+    }
+  };
+
+  const onCanvasFocus = () => {
+    ensureImeFocus();
+  };
+
   const onPointerDown = (event) => {
     if (isDialogOpen?.()) return;
     onUserGesture?.();
@@ -334,6 +381,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       } catch {}
       setBitDown(bit, true);
     }
+    ensureImeFocus();
   };
 
   const onPointerUp = (event) => {
@@ -368,31 +416,48 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     let lo = 0;
     let hi = 0;
     if (event.shiftKey) lo |= bitToPair(BUTTON_BITS.SHIFT)[0];
-    if (event.ctrlKey) lo |= bitToPair(BUTTON_BITS.CTRL)[0];
+    if (event.ctrlKey || event.metaKey) lo |= bitToPair(BUTTON_BITS.CTRL)[0];
     if (event.altKey) hi |= bitToPair(BUTTON_BITS.ALT)[1];
     return [lo >>> 0, hi >>> 0];
   };
 
+  const EDITOR_ONLY_BITS = new Set([
+    BUTTON_BITS.BACKSPACE,
+    BUTTON_BITS.DELETE,
+    BUTTON_BITS.LEFT,
+    BUTTON_BITS.RIGHT,
+    BUTTON_BITS.UP,
+    BUTTON_BITS.DOWN,
+    BUTTON_BITS.HOME,
+    BUTTON_BITS.END,
+  ]);
+  const IME_DIALOG_BITS = new Set([
+    BUTTON_BITS.ENTER,
+    BUTTON_BITS.ESCAPE,
+    BUTTON_BITS.TAB,
+  ]);
+
   const onKeyDown = (event) => {
     if (isDialogOpen?.()) return;
-    if (composing) return;
+    if (composing || event.isComposing || event.keyCode === 229) return;
     onUserGesture?.();
     const bit = mapKeyCodeToBit(event.code);
     if (imeActive && imeInput && event.target === imeInput) {
-      if (bit !== null && [
-        BUTTON_BITS.BACKSPACE,
-        BUTTON_BITS.DELETE,
-        BUTTON_BITS.LEFT,
-        BUTTON_BITS.RIGHT,
-        BUTTON_BITS.HOME,
-        BUTTON_BITS.END,
-        BUTTON_BITS.ENTER,
-        BUTTON_BITS.ESCAPE,
-      ].includes(bit)) {
+      const isSelectAll = (event.ctrlKey || event.metaKey) && bit === BUTTON_BITS.KEY_A;
+      if (bit !== null && (EDITOR_ONLY_BITS.has(bit) || isSelectAll)) {
+        event.preventDefault();
         const [klo, khi] = bitToPair(bit);
         const [mlo, mhi] = modifierMask(event);
         onEditorKey?.(klo, khi, mlo, mhi);
+        return;
       }
+      if (bit !== null && IME_DIALOG_BITS.has(bit)) {
+        event.preventDefault();
+        setBitDown(bit, true);
+        return;
+      }
+      // Leave printable keys, Space, and Ctrl+V paste untouched for native
+      // `imeInput` insertion (`input` -> `onTextCommit`).
       return;
     }
     if (bit !== null) {
@@ -404,9 +469,13 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   };
 
   const onKeyUp = (event) => {
+    if (composing || event.isComposing || event.keyCode === 229) return;
     const bit = mapKeyCodeToBit(event.code);
     if (bit !== null) {
-      setBitDown(bit, false);
+      const [lo, hi] = bitToPair(bit);
+      if ((downLo & lo) !== 0 || (downHi & hi) !== 0) {
+        setBitDown(bit, false);
+      }
     }
   };
 
@@ -444,6 +513,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   canvas.addEventListener("pointercancel", onPointerUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
+  canvas.addEventListener("focus", onCanvasFocus);
   win.addEventListener("keydown", onKeyDown);
   win.addEventListener("keyup", onKeyUp);
   win.addEventListener("blur", onBlur);
@@ -455,14 +525,23 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   }
 
   return {
-    setImeActive: (active) => {
+    setImeActive: (active, rect = null) => {
       const next = Boolean(active) && !isDialogOpen?.();
-      if (next === imeActive) return;
+      if (next) {
+        positionImeInput(rect);
+      }
+      if (next === imeActive) {
+        if (imeActive) ensureImeFocus();
+        return;
+      }
       imeActive = next;
       if (!imeInput) return;
       if (imeActive) {
         imeInput.focus({ preventScroll: true });
       } else {
+        composing = false;
+        imeInput.value = "";
+        positionImeInput(null);
         imeInput.blur();
         canvas.focus({ preventScroll: true });
       }
@@ -474,6 +553,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       canvas.removeEventListener("pointercancel", onPointerUp);
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("contextmenu", onContextMenu);
+      canvas.removeEventListener("focus", onCanvasFocus);
       win.removeEventListener("keydown", onKeyDown);
       win.removeEventListener("keyup", onKeyUp);
       win.removeEventListener("blur", onBlur);

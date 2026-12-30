@@ -85,6 +85,7 @@ impl QlieVm {
             } else {
                 a[1].text()
             };
+            let font_end = font.encode_utf16().count() as i64;
             self.submit(h,json!({"ui":[
                 {"op":"put","widget":{"id":root,"kind":"panel","rect":[x,y,width,height],"modal":true,"z":i32::MAX,"color":[36,40,48,255],"keyboard_focusable":false}},
                 {"op":"put","widget":{"id":root+1,"parent":root,"kind":"label","rect":[20,12,width-40.,32],"text":title,"font":"default","text_size":24,"keyboard_focusable":false}},
@@ -107,7 +108,8 @@ impl QlieVm {
                 {"op":"put","widget":{"id":root+8,"parent":root,"kind":"label","rect":[20,height-88.,width-40.,24],"font":"default","text":"","text_color":[255,128,128,255],"text_size":18,"keyboard_focusable":false}},
                 {"op":"put","widget":{"id":button,"parent":root,"kind":"button","rect":[width-288.,height-52.,124,36],"text":a[2].text(),"font":"default","text_size":20}},
                 {"op":"put","widget":{"id":root+5,"parent":root,"kind":"button","rect":[width-152.,height-52.,132,36],"text":a[3].text(),"font":"default","text_size":20}},
-                {"op":"focus","id":field}
+                {"op":"focus","id":field},
+                {"op":"set_text_selection","id":field,"start":font_end,"end":font_end}
             ]}))?;
             self.dialog = Some(TextDialog {
                 root,
