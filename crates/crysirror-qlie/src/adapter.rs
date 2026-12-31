@@ -565,8 +565,28 @@ impl QlieVm {
         if let Some(actual) = self.resolve_catalog(m, name)? {
             return Ok(actual);
         }
-        crate::program::canonical(name)
-            .with_context(|| format!("QLIE resource name {name} at {}", m.frame.path))
+        self.resolve_fallback_path(m, name, "resource name")
+    }
+    /// Normalize an uncatalogued path while preserving bare root-relative
+    /// spellings (used by loose assets and save-root probes) and allowing
+    /// valid script-relative `..` traversals that stay inside the game root.
+    /// Paths that escape the game root or leave the asset capability still
+    /// fail closed.
+    fn resolve_fallback_path(
+        &self,
+        m: &Machine,
+        name: &str,
+        context_label: &str,
+    ) -> Result<String> {
+        match crate::program::canonical(name) {
+            Ok(path) => Ok(path),
+            Err(err) => {
+                if let Some(candidate) = self.resource_candidates(m, name)?.into_iter().next() {
+                    return Ok(candidate);
+                }
+                Err(err).with_context(|| format!("QLIE {context_label} {name} at {}", m.frame.path))
+            }
+        }
     }
     /// Catalog mapping only (composed kana, case or storage spelling). `fexs`
     /// needs this strict form to answer whether the pack owns the name.
@@ -657,8 +677,7 @@ impl QlieVm {
         if let Some(actual) = self.resolve_movie_catalog(m, name)? {
             return Ok(actual);
         }
-        crate::program::canonical(name)
-            .with_context(|| format!("QLIE movie name {name} at {}", m.frame.path))
+        self.resolve_fallback_path(m, name, "movie name")
     }
     /// A process halt ends any System reader too: reset the input owner and
     /// the paused game clocks so a later boot in the same host starts clean
@@ -1481,7 +1500,7 @@ impl QlieVm {
                 {
                     m.result(0, Value::Int(1));
                 } else {
-                    let path = crate::program::canonical(&name)?;
+                    let path = self.resolve_fallback_path(m, &name, "file-existence path")?;
                     if self.file_query.is_none() {
                         if let Some(cached) = self.save_slot_cache.get(&path) {
                             let found = !matches!(cached, save_metadata::SlotCacheEntry::Missing);
@@ -2532,6 +2551,114 @@ mod dispatch_slot_tests {
         assert_eq!(
             machine.value("resultint[0]").unwrap().integer().unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn missing_relative_resource_and_movie_fallback_stays_in_root_and_rejects_escape() {
+        use crysirror_core::{
+            path::VfsPath,
+            service::{FileSystem, HostServices},
+            state::{ClientId, Command},
+            Result as CoreResult,
+        };
+        use std::{collections::BTreeMap, sync::Arc};
+
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> CoreResult<Vec<u8>> {
+                unreachable!()
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> CoreResult<()> {
+                unreachable!()
+            }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> CoreResult<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let prog = Arc::new(
+            crate::program::Program::parse(
+                "script/config/page_config.s",
+                b"@@top\n\t\\l,\"..\\..\\sound\\missing_se.ogg\"\n",
+            )
+            .unwrap(),
+        );
+        let mut machine = super::Machine::new(
+            BTreeMap::from([("script/config/page_config.s".into(), prog.clone())]),
+            "script/config/page_config.s",
+        )
+        .unwrap();
+        let mut vm = test_vm();
+
+        // Missing in-root relative assets resolve cleanly to their normalized in-root path.
+        assert_eq!(
+            vm.resolve(&machine, "..\\..\\sound\\missing_se.ogg").unwrap(),
+            "sound/missing_se.ogg"
+        );
+        assert_eq!(
+            vm.resolve_movie(&machine, "..\\..\\movie\\missing_op.omv")
+                .unwrap(),
+            "movie/missing_op.omv"
+        );
+        // Bare root-relative names (including save-root probes in \fexs) keep their root spelling.
+        assert_eq!(
+            vm.resolve_fallback_path(&machine, "save\\slot01.dat", "file-existence path")
+                .unwrap(),
+            "save/slot01.dat"
+        );
+        assert_eq!(
+            vm.resolve_fallback_path(
+                &machine,
+                "..\\..\\sound\\missing_se.ogg",
+                "file-existence path"
+            )
+            .unwrap(),
+            "sound/missing_se.ogg"
+        );
+        assert_eq!(vm.resolve(&machine, "").unwrap(), "");
+
+        // Genuinely root-escaping and out-of-capability paths still fail closed.
+        let escape_err = vm
+            .resolve(&machine, "..\\..\\..\\outside.ogg")
+            .unwrap_err();
+        assert!(format!("{escape_err:#}").contains("QLIE path escapes game root"));
+        let movie_escape = vm
+            .resolve_movie(&machine, "..\\..\\..\\outside.omv")
+            .unwrap_err();
+        assert!(format!("{movie_escape:#}").contains("QLIE path escapes game root"));
+        let fexs_escape = vm
+            .resolve_fallback_path(&machine, "..\\..\\..\\outside.ogg", "file-existence path")
+            .unwrap_err();
+        assert!(format!("{fexs_escape:#}").contains("QLIE path escapes game root"));
+        assert!(vm.resolve(&machine, "/etc/passwd").is_err());
+
+        // End-to-end snd \l with an absent in-root relative path sets the normalized
+        // asset path so playback degrades cleanly instead of crashing the VM.
+        vm.objects.insert(
+            "se_test".into(),
+            super::Object {
+                kind: "snd".into(),
+                ..Default::default()
+            },
+        );
+        machine.object_types.insert("se_test".into(), "snd".into());
+        machine.scope = "se_test".into();
+        machine.frame.selection = vec!["se_test".into()];
+        vm.selection = vec!["se_test".into()];
+        let mut host = NoopHost;
+        assert!(vm.native(&mut host, &mut machine, &prog.code[0]).unwrap());
+        assert_eq!(
+            vm.objects["se_test"].asset.as_deref(),
+            Some("sound/missing_se.ogg")
         );
     }
 

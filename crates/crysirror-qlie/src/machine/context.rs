@@ -257,23 +257,27 @@ impl Machine {
             .as_ref()
             .context("QLIE tsub has no suspended game reader")?;
         let mut seen = BTreeSet::new();
-        let explicit = file.filter(|value| !value.is_empty() && *value != "self");
-        let selected = if let Some(file) = explicit {
-            let direct = program::canonical(file)?;
-            let relative = program::canonical(&format!(
-                "{}/{}",
-                Self::frame_reader_path(&game.frame)
-                    .rsplit_once('/')
-                    .map(|v| v.0)
-                    .unwrap_or(""),
-                file
-            ))?;
-            let path = if self.programs.contains_key(&direct) {
-                direct
+        let resolve_game_script = |file: &str| -> Result<String> {
+            if let Ok(direct) = program::canonical(file)
+                && self.programs.contains_key(&direct)
+            {
+                return Ok(direct);
+            }
+            let prefix = Self::frame_reader_path(&game.frame)
+                .rsplit_once('/')
+                .map(|v| v.0)
+                .unwrap_or("");
+            let joined = if prefix.is_empty() {
+                file.to_owned()
             } else {
-                relative
+                format!("{prefix}/{file}")
             };
-            self.find_label(&path, label, &mut seen)?
+            program::canonical(&joined)
+        };
+        let explicit = file.filter(|value| !value.is_empty() && *value != "self");
+        let resolved_explicit = explicit.map(resolve_game_script).transpose()?;
+        let selected = if let Some(path) = resolved_explicit.as_deref() {
+            self.find_label(path, label, &mut seen)?
         } else {
             let mut found = None;
             for frame in std::iter::once(&game.frame).chain(game.stack.iter().rev()) {
@@ -286,23 +290,8 @@ impl Machine {
         };
         let (path, _) =
             selected.with_context(|| format!("QLIE game routine not found: {label}"))?;
-        let reader_path = if let Some(file) = explicit {
-            let direct = program::canonical(file)?;
-            if self.programs.contains_key(&direct) {
-                direct
-            } else {
-                program::canonical(&format!(
-                    "{}/{}",
-                    Self::frame_reader_path(&game.frame)
-                        .rsplit_once('/')
-                        .map(|v| v.0)
-                        .unwrap_or(""),
-                    file
-                ))?
-            }
-        } else {
-            Self::frame_reader_path(&game.frame).to_owned()
-        };
+        let reader_path = resolved_explicit
+            .unwrap_or_else(|| Self::frame_reader_path(&game.frame).to_owned());
         let return_label = game.frame.call_label.clone();
         let game_scope = game.scope.clone();
         let caller_scope = self.scope.clone();
