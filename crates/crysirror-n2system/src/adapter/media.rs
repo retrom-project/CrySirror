@@ -292,7 +292,16 @@ impl N2SystemVm {
             Builtin::CreateSound => {
                 // AudioEntity(77a93db4) retains the source identity and opens
                 // playback lazily. Do not snapshot every BGM at startup.
-                let source = self.resolve_asset(&args.string(2)?)?;
+                let requested = args.string(2)?;
+                let Ok(source) = self.resolve_asset(&requested) else {
+                    log::warn!("N2System CreateSound skipped missing asset {requested:?}");
+                    host.append_log(
+                        self.client,
+                        &format!("N2System: CreateSound has no audio source {requested:?}; nothing created"),
+                    )?;
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                };
                 let kind = args.constant(1)?;
                 ensure!(
                     matches!(kind, "BGM" | "SE" | "Voice"),
@@ -317,7 +326,16 @@ impl N2SystemVm {
                 let id = if let Some(id) = state.movie_init {
                     id
                 } else {
-                    let source = self.resolve_asset(&args.string(6)?)?;
+                    let requested = args.string(6)?;
+                    let Ok(source) = self.resolve_asset(&requested) else {
+                        log::warn!("N2System CreateMovie skipped missing asset {requested:?}");
+                        host.append_log(
+                            self.client,
+                            &format!("N2System: CreateMovie has no video source {requested:?}; nothing created"),
+                        )?;
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    };
                     let alpha = args.truth(5)?;
                     let looping = args.truth(4)?;
                     let gain = if args.len() > 7 {
@@ -397,8 +415,11 @@ impl N2SystemVm {
             }
             Builtin::SetPan => {
                 let duration = args.time(1)?;
-                let pan = (args.integer(2)? as f32 / 100. + 1.) * 0.5;
-                ensure!((0. ..=1.).contains(&pan), "N2System pan range");
+                // Native N2System pan uses milli-units `[-1000, 1000]` (matching
+                // `SetVolume`/`Fade`/`Zoom`); clamp to `[0.0, 1.0]` rather than
+                // aborting playback on out-of-range script values.
+                let pan = ((args.integer(2)? as f32 / 1000.) + 1.) * 0.5;
+                let pan = pan.clamp(0., 1.);
                 for id in self.query(current, &args.string(0)?)? {
                     if let Some(resource) = self.sound_resources.get_mut(&id) {
                         resource.pan = pan;

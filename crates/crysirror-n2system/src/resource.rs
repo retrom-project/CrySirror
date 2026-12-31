@@ -73,6 +73,25 @@ pub fn catalog(storage: &dyn ClientStorage, cancel: &Cancellation) -> Result<Cat
             if metadata.is_directory {
                 todo.push((path.relative().into(), depth + 1));
             } else {
+                // Defense in depth: if an overlay archive carries a zero-size or
+                // metadata-less entry colliding with a base archive directory,
+                // still traverse the directory children rather than hiding them.
+                let children = if metadata.size.is_none()
+                    || !path
+                        .relative()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .contains('.')
+                {
+                    storage.list(Mount::Asset, path.relative()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !children.is_empty() {
+                    todo.push((path.relative().into(), depth + 1));
+                    continue;
+                }
                 let key = asset_key(path.relative())?;
                 if let Some(prev) = result.insert(key, path.relative().into()) {
                     log::warn!(
@@ -163,39 +182,57 @@ fn transcode_candidates(candidate: &str) -> Vec<String> {
     out
 }
 
+fn try_lookup_with_bank_fallbacks(
+    catalog: &Catalog,
+    key: &str,
+    voice_prefix: Option<&str>,
+) -> Option<String> {
+    if let Some(found) = try_lookup_key(catalog, key, voice_prefix) {
+        return Some(found);
+    }
+    // Numbered bank fallback: multi-volume NPA archives (`cg2.npa`, `cg3.npa`,
+    // `sound2.npa`, `voice2.npa`, `ex2.npa`) mount into their base bank prefix
+    // (`cg/`, `sound/`, `voice/`, `ex/`) while scripts may reference `sound2/...`
+    // or `cg2/...` explicitly.
+    let mut normalized_key = None;
+    if let Some((first, rest)) = key.split_once('/') {
+        let base = first.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !base.is_empty() && base.len() < first.len() {
+            let alt = format!("{base}/{rest}");
+            if let Some(found) = try_lookup_key(catalog, &alt, voice_prefix) {
+                return Some(found);
+            }
+            normalized_key = Some(alt);
+        }
+    }
+    let effective = normalized_key.as_deref().unwrap_or(key);
+    // Cross-bank fallback (`cg/` <-> `ex/`).
+    if let Some(rest) = effective.strip_prefix("cg/") {
+        if let Some(found) = try_lookup_key(catalog, &format!("ex/{rest}"), voice_prefix) {
+            return Some(found);
+        }
+    } else if let Some(rest) = effective.strip_prefix("ex/") {
+        if let Some(found) = try_lookup_key(catalog, &format!("cg/{rest}"), voice_prefix) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn try_resolve_candidate(
     catalog: &Catalog,
     candidate: &str,
     voice_prefix: Option<&str>,
 ) -> Option<String> {
     if let Ok(key) = asset_key(candidate) {
-        if let Some(found) = try_lookup_key(catalog, &key, voice_prefix) {
+        if let Some(found) = try_lookup_with_bank_fallbacks(catalog, &key, voice_prefix) {
             return Some(found);
-        }
-        // Cross-bank fallback (`cg/` <-> `ex/`).
-        if let Some(rest) = key.strip_prefix("cg/") {
-            if let Some(found) = try_lookup_key(catalog, &format!("ex/{rest}"), voice_prefix) {
-                return Some(found);
-            }
-        } else if let Some(rest) = key.strip_prefix("ex/") {
-            if let Some(found) = try_lookup_key(catalog, &format!("cg/{rest}"), voice_prefix) {
-                return Some(found);
-            }
         }
     }
     for alt in transcode_candidates(candidate) {
         if let Ok(key) = asset_key(&alt) {
-            if let Some(found) = try_lookup_key(catalog, &key, voice_prefix) {
+            if let Some(found) = try_lookup_with_bank_fallbacks(catalog, &key, voice_prefix) {
                 return Some(found);
-            }
-            if let Some(rest) = key.strip_prefix("cg/") {
-                if let Some(found) = try_lookup_key(catalog, &format!("ex/{rest}"), voice_prefix) {
-                    return Some(found);
-                }
-            } else if let Some(rest) = key.strip_prefix("ex/") {
-                if let Some(found) = try_lookup_key(catalog, &format!("cg/{rest}"), voice_prefix) {
-                    return Some(found);
-                }
             }
         }
     }
@@ -298,6 +335,13 @@ fn score_sjis_vs_gbk(sjis: &str, gbk: &str) -> (i64, i64) {
             _ => {}
         }
     }
+    // Hybrid CN-patched scripts (e.g. SJIS comments + GBK UI/dialogue strings)
+    // have invalid Shift-JIS sequences + halfwidth-katakana GBK artifacts while
+    // decoding cleanly with 0 errors in GB18030. Pure JP Shift-JIS has 0 errors
+    // and ~0 halfwidth katakana.
+    if sjis_rep > 0 && gbk_rep == 0 && sjis_hw_kana >= 8 {
+        return (0, 1_000_000 + gbk_cjk);
+    }
     // Strong pure Japanese Shift-JIS signature: substantial fullwidth kana,
     // no decoding errors, and very few halfwidth katakana (which GBK text produces when misdecoded as SJIS).
     if sjis_kana >= 8 && sjis_rep == 0 && sjis_hw_kana * 6 <= sjis_kana {
@@ -306,6 +350,131 @@ fn score_sjis_vs_gbk(sjis: &str, gbk: &str) -> (i64, i64) {
     let s_score = sjis_kana * 6 + sjis_cjk - sjis_hw_kana * 8 - sjis_rep * 25 - sjis_ctrl * 15;
     let g_score = gbk_cjk * 2 + gbk_punct * 2 - gbk_rep * 25 - gbk_ctrl * 15 - gbk_pua * 6;
     (s_score, g_score)
+}
+
+/// Resolve a single game-wide ANSI codepage (`"gbk"`, `"shift-jis"`, or `"utf-8"`)
+/// when `configured` is `"auto"`. Windows N2System executes an entire game under
+/// one process codepage; mixing Shift-JIS in `boot.nss` and GBK in scenario
+/// scripts would break cross-module entity, variable, and function names.
+pub fn detect_game_encoding(
+    storage: &dyn ClientStorage,
+    catalog: &Catalog,
+    script_root: &str,
+    entry: &str,
+    configured: &str,
+    cancel: &Cancellation,
+) -> Result<String> {
+    if parse_encoding(configured)? != EncodingProfile::Auto {
+        return Ok(configured.to_owned());
+    }
+    let mut sample_paths: Vec<String> = Vec::new();
+    let entry_mod = module_name(entry).unwrap_or_else(|_| entry.to_owned());
+    let entry_rel = if script_root.is_empty() {
+        format!("{entry_mod}.nss")
+    } else {
+        format!("{script_root}/{entry_mod}.nss")
+    };
+    if let Ok(resolved) = resolve(catalog, &entry_rel) {
+        sample_paths.push(resolved);
+    }
+    let prefix = if script_root.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", script_root.trim_end_matches('/').to_ascii_lowercase())
+    };
+    let all_nss: Vec<&String> = catalog
+        .iter()
+        .filter(|(k, _)| {
+            k.ends_with(".nss") && (prefix.is_empty() || k.starts_with(&prefix))
+        })
+        .map(|(_, actual)| actual)
+        .collect();
+    if !all_nss.is_empty() {
+        let want = 11usize.min(all_nss.len());
+        let step = (all_nss.len() / want).max(1);
+        for i in (0..all_nss.len()).step_by(step).take(want) {
+            let p = all_nss[i];
+            if !sample_paths.iter().any(|s| s == p) {
+                sample_paths.push(p.clone());
+            }
+        }
+    }
+
+    let mut non_ascii_samples = 0usize;
+    let mut utf8_valid = 0usize;
+    let mut gbk_only_files = 0usize;
+    let mut sjis_clean_files = 0usize;
+
+    for path in sample_paths {
+        cancel.check()?;
+        let Ok(vfs) = VfsPath::new(Mount::Asset, &path) else {
+            continue;
+        };
+        let Ok(reader) = storage.open_read(&vfs) else {
+            continue;
+        };
+        let Ok(len) = reader.len() else {
+            continue;
+        };
+        if len == 0 || len > 512 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = crysirror_resource::read_all(reader.as_ref(), len) else {
+            continue;
+        };
+        let mut body = bytes.as_slice();
+        if let Some((bom_enc, _)) = encoding_rs::Encoding::for_bom(body) {
+            if std::ptr::eq(bom_enc, encoding_rs::UTF_8) {
+                non_ascii_samples += 1;
+                utf8_valid += 1;
+            }
+            continue;
+        }
+        while body.last().is_some_and(|&b| b == 0 || b == 0x1a) {
+            body = &body[..body.len() - 1];
+        }
+        if body.is_ascii() || is_probably_binary(body) {
+            continue;
+        }
+        non_ascii_samples += 1;
+        if std::str::from_utf8(body).is_ok() {
+            utf8_valid += 1;
+            continue;
+        }
+        let (sjis, _) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(body);
+        let (gbk, _) = encoding_rs::GB18030.decode_without_bom_handling(body);
+        let sjis_rep = sjis.chars().filter(|&c| c == '\u{FFFD}').count();
+        let gbk_rep = gbk.chars().filter(|&c| c == '\u{FFFD}').count();
+        let sjis_kana = sjis
+            .chars()
+            .filter(|&c| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{30FC}'))
+            .count();
+        let sjis_hw_kana = sjis
+            .chars()
+            .filter(|&c| matches!(c, '\u{FF61}'..='\u{FF9F}'))
+            .count();
+        let gbk_cjk = gbk
+            .chars()
+            .filter(|&c| matches!(c, '\u{4E00}'..='\u{9FFF}'))
+            .count();
+        if (sjis_rep > 0 && gbk_rep < sjis_rep && gbk_cjk > 0)
+            || (sjis_hw_kana >= 16 && sjis_hw_kana * 4 > sjis_kana && gbk_rep == 0 && gbk_cjk > 0)
+        {
+            gbk_only_files += 1;
+        } else if sjis_rep == 0 && sjis_hw_kana * 6 <= sjis_kana.max(1) {
+            sjis_clean_files += 1;
+        }
+    }
+
+    if gbk_only_files > 0 {
+        Ok("gbk".into())
+    } else if non_ascii_samples > 0 && utf8_valid == non_ascii_samples {
+        Ok("utf-8".into())
+    } else if sjis_clean_files > 0 {
+        Ok("shift-jis".into())
+    } else {
+        Ok("auto".into())
+    }
 }
 
 /// Decode NSS script or text file bytes according to the configured encoding
@@ -423,22 +592,40 @@ pub fn modules(
     existing: BTreeSet<String>,
     cancel: &Cancellation,
 ) -> Result<Vec<(String, Module)>> {
-    let mut todo = vec![module_name(entry)?];
+    let mut todo = vec![(module_name(entry)?, true)];
     let mut seen = existing;
     let mut result = Vec::new();
     let mut bytes_total = 0usize;
-    while let Some(name) = todo.pop() {
+    while let Some((name, is_entry)) = todo.pop() {
         cancel.check()?;
         if !seen.insert(name.clone()) {
             continue;
         }
         ensure!(seen.len() <= 4096, "N2System script module capacity");
-        let source = if script_root.is_empty() {
+        let primary = if script_root.is_empty() {
             format!("{name}.nss")
         } else {
             format!("{script_root}/{name}.nss")
         };
-        let source = resolve(&catalog, &source)?;
+        let resolved = resolve(&catalog, &primary).or_else(|err| {
+            if !script_root.is_empty() && name.contains('/') {
+                resolve(&catalog, &format!("{name}.nss"))
+            } else {
+                Err(err)
+            }
+        });
+        let source = match resolved {
+            Ok(path) => path,
+            Err(err) if !is_entry => {
+                // Retail Nitroplus NPA builds commonly omit optional dev/debug
+                // `#include` scripts (e.g. `nss/function_debug.nss`,
+                // `nss/function_rm.nss`, `nssex/function_tokuten.nss`). Native
+                // N2System ignores unresolved includes unless a symbol is called.
+                log::warn!("N2System skipping missing optional #include {primary}: {err:#}");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let reader = storage.open_read(&VfsPath::new(Mount::Asset, &source)?)?;
         let len = usize::try_from(reader.len()?).context("N2System NSS source length")?;
         ensure!(
@@ -454,7 +641,7 @@ pub fn modules(
         let module =
             Module::compile(parsed).with_context(|| format!("N2System compile {source}"))?;
         for import in &module.imports {
-            todo.push(module_name(import)?);
+            todo.push((module_name(import)?, false));
         }
         result.push((name, module));
     }

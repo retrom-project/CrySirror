@@ -411,7 +411,7 @@ impl Cpz7Bits<'_> {
 }
 
 const CPZ7_MASK_NODES: usize = 511 - 256;
-const CPZ7_MASK_BYTES: usize = 0x3ff;
+pub(super) const CPZ7_MASK_BYTES: usize = 0x3ff;
 
 fn cpz7_mask_node(
     bits: &mut Cpz7Bits<'_>,
@@ -434,7 +434,7 @@ fn cpz7_mask_node(
 }
 
 /// Expand the checked mask block stored between the index and member data.
-fn cpz7_index_mask(block: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn cpz7_index_mask(block: &[u8]) -> Result<Vec<u8>> {
     ensure!(block.len() >= 24, "CPZ7 index mask header");
     let digest = crysirror_resource::md5_with_iv(
         &block[16..],
@@ -1007,14 +1007,15 @@ mod nitroplus {
         }
         let mut rows = Vec::with_capacity(decoded_entries.len());
         for (entry, path, norm) in decoded_entries {
-            // Skip bogus directory entries tagged kind==2 with zero payload
-            // (seen in real fan-repacked and shipped NPA archives).
+            // Skip bogus directory entries tagged kind==2 with zero stored payload
+            // (seen in real fan-repacked and shipped NPA archives, where packers
+            // sometimes leave a stale cumulative offset in `orig` while `stored == 0`).
             if entry.stored == 0
-                && (entry.orig == 0
-                    && (norm.is_empty()
-                        || path.ends_with(['/', '\\'])
-                        || dir_prefixes.contains(&norm)
-                        || comp))
+                && (norm.is_empty()
+                    || path.ends_with(['/', '\\'])
+                    || dir_prefixes.contains(&norm)
+                    || entry.orig > 0
+                    || comp)
             {
                 continue;
             }
@@ -1876,11 +1877,79 @@ mod n2system_archive_tests {
         assert_eq!(sjis_mounted.entries().len(), 1);
         assert_eq!(sjis_mounted.entries()[0].path, "voice\\日本語イベント.ogg");
     }
+
+    #[test]
+    fn npa_skips_zero_stored_directory_entries_with_nonzero_orig() {
+        let k1 = 0x0001_3a28u32;
+        let k2 = 0x0002_7e51u32;
+        let nk = k1.wrapping_mul(k2);
+        let enc_name = |raw: &[u8], idx: usize| -> Vec<u8> {
+            raw.iter()
+                .enumerate()
+                .map(|(j, &b)| {
+                    let key = (j as u32)
+                        .wrapping_mul(0xfc)
+                        .wrapping_sub(nk >> 24)
+                        .wrapping_sub(nk >> 16)
+                        .wrapping_sub(nk >> 8)
+                        .wrapping_sub(nk & 255)
+                        .wrapping_sub((idx >> 24) as u32)
+                        .wrapping_sub((idx >> 16) as u32)
+                        .wrapping_sub((idx >> 8) as u32)
+                        .wrapping_sub(idx as u32);
+                    b.wrapping_sub(key as u8)
+                })
+                .collect()
+        };
+        let payload = b"hello".to_vec();
+        let entries: Vec<(&[u8], u32, u32, u32)> = vec![
+            // Bogus directory node tagged kind==2, stored==0, stale nonzero orig
+            (b"sys\\title", 0, 0, 3_465_385),
+            // Real file beneath sys\title
+            (b"sys\\title\\logo.png", 0, payload.len() as u32, payload.len() as u32),
+            // Legitimate empty uncompressed file not colliding with any directory prefix
+            (b"readme.txt", payload.len() as u32, 0, 0),
+        ];
+        let mut table = Vec::new();
+        for (idx, &(raw, at, stored, orig)) in entries.iter().enumerate() {
+            let enc = enc_name(raw, idx);
+            table.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+            table.extend_from_slice(&enc);
+            table.push(2);
+            table.extend_from_slice(&0u32.to_le_bytes());
+            table.extend_from_slice(&at.to_le_bytes());
+            table.extend_from_slice(&stored.to_le_bytes());
+            table.extend_from_slice(&orig.to_le_bytes());
+        }
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"NPA\x01\0\0\0");
+        blob.extend_from_slice(&k1.to_le_bytes());
+        blob.extend_from_slice(&k2.to_le_bytes());
+        blob.push(0); // uncompressed
+        blob.push(0); // unencrypted
+        blob.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&table);
+        blob.extend_from_slice(&payload);
+
+        let fmt = crate::legacy_archive("nitroplus/npa").expect("nitroplus/npa");
+        let cx = DecodeContext::new(ClientId(1));
+        let arc = fmt
+            .open(Arc::new(MemoryAssetReader(Arc::from(blob))), &cx)
+            .unwrap();
+        let mounted = crysirror_resource::ArchiveMount::new(arc, cx).unwrap();
+        let paths: Vec<&str> = mounted.entries().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["sys\\title\\logo.png", "readme.txt"]);
+    }
 }
 
 #[cfg(all(test, feature = "all-formats"))]
 mod cpz7_tests {
-    use super::*;
+    use super::other::{CPZ7_MASK_BYTES, cpz7_index_mask};
 
     fn block(bits: &[u32], expanded: u32) -> Vec<u8> {
         let mut words = vec![0u32; bits.len().div_ceil(32)];

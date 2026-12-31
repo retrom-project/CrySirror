@@ -560,8 +560,18 @@ impl N2SystemVm {
                                 easing,
                             )?,
                         };
-                        for property in ["x", "y"] {
-                            changes.push(json!({"op":"end_motion","id":id,"property":property}));
+                        let motion: Json = serde_json::from_slice(
+                            &host.query_engine(self.client, EngineQuery::LayerMotion(id))?,
+                        )?;
+                        if let Some(tracks) = motion["tracks"].as_array() {
+                            for property in ["x", "y"] {
+                                if tracks
+                                    .iter()
+                                    .any(|t| t["property"].as_str() == Some(property))
+                                {
+                                    changes.push(json!({"op":"end_motion","id":id,"property":property}));
+                                }
+                            }
                         }
                         self.record_blur_path(id, &track)?;
                         self.paths.insert(id, track);
@@ -614,7 +624,7 @@ impl N2SystemVm {
             if call.function == Builtin::Rotate { self.sample_cameras(host)?; }
             if call.function == Builtin::BezierMove {
                 self.sample_paths(host)?;
-                if args.truth(4)? {
+                if args.len() > 4 && args.truth(4)? {
                     state.wait = Wait::Motion {
                         ids: ids.into_iter().collect(),
                         properties: vec!["x", "y"],

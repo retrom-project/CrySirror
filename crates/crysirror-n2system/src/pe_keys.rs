@@ -523,9 +523,16 @@ pub fn unique_complement_cube_root(effective: &[u8; 256]) -> Option<[u8; 256]> {
 }
 
 /// Tier 2 generic known-header algebraic bijection solver over uncompressed encrypted
-/// `.ogg`/`.png` entries in mounted `NPA\x01` archives. Reads only 80 bytes per sampled
-/// entry (never full archives) and verifies uniqueness across all 256 `dk_byte` candidates.
+/// `.ogg`/`.png` entries in mounted `NPA\x01` archives. Reads small contiguous 80-byte
+/// prefixes in incremental batches sorted by archive offset and stops immediately once
+/// `(dk_byte, E)` is uniquely solved, keeping on-demand Range I/O strictly bounded.
 pub fn solve_from_npa_readers(archives: &[&dyn AssetReader]) -> Result<ExtractedArchiveKeys> {
+    struct Candidate {
+        dk: u8,
+        e_map: [Option<u8>; 256],
+        inv_map: [Option<u8>; 256],
+        filled: usize,
+    }
     struct Sample {
         k1: u32,
         k2: u32,
@@ -535,90 +542,10 @@ pub fn solve_from_npa_readers(archives: &[&dyn AssetReader]) -> Result<Extracted
         head: [u8; 80],
         known: &'static [(usize, u8)],
     }
-    const MAX_PER_ARCHIVE: usize = 250;
-    let mut samples = Vec::new();
-    let mut system_ini_check: Option<(u32, u32, Vec<u8>, u64, bool, Vec<u8>)> = None;
 
-    for &reader in archives {
-        let Some(parsed) = parse_npa_index_reader(reader)? else {
-            continue;
-        };
-        if system_ini_check.is_none() && parsed.encrypted {
-            for e in &parsed.entries {
-                if e.kind == 2
-                    && e.stored > 0
-                    && e.stored <= 256 * 1024
-                    && e.raw_name.eq_ignore_ascii_case(b"system.ini")
-                {
-                    let mut raw = vec![0u8; e.stored as usize];
-                    if read_exact_at(reader, e.offset, &mut raw).is_ok() {
-                        system_ini_check = Some((
-                            parsed.k1,
-                            parsed.k2,
-                            e.raw_name.clone(),
-                            e.orig,
-                            parsed.compressed,
-                            raw,
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
-        if parsed.compressed || !parsed.encrypted {
-            continue;
-        }
-        let mut seen_mod = [false; 256];
-        let mut picked = Vec::new();
-        let mut rest = Vec::new();
-        for e in &parsed.entries {
-            if e.kind != 2 || e.stored < 80 {
-                continue;
-            }
-            let known = if raw_name_ends_with_ascii_ci(&e.raw_name, b".ogg") {
-                OGG_KNOWN
-            } else if raw_name_ends_with_ascii_ci(&e.raw_name, b".png") {
-                PNG_KNOWN
-            } else {
-                continue;
-            };
-            let m = (e.orig & 0xff) as usize;
-            if !seen_mod[m] {
-                seen_mod[m] = true;
-                picked.push((e, known));
-            } else if rest.len() < MAX_PER_ARCHIVE {
-                rest.push((e, known));
-            }
-        }
-        for (e, known) in picked.into_iter().chain(rest).take(MAX_PER_ARCHIVE) {
-            let mut head = [0u8; 80];
-            if read_exact_at(reader, e.offset, &mut head).is_err() {
-                continue;
-            }
-            let name_sum = e.raw_name.iter().map(|&b| u32::from(b)).sum();
-            samples.push(Sample {
-                k1: parsed.k1,
-                k2: parsed.k2,
-                name_sum,
-                name_len: e.raw_name.len() as u32,
-                orig: e.orig as u32,
-                head,
-                known,
-            });
-        }
-    }
-
-    if samples.is_empty() {
-        return Ok(ExtractedArchiveKeys::default());
-    }
-
-    let mut winners: Vec<(u8, [u8; 256])> = Vec::new();
-    for dk in 0..=255u8 {
-        let mut e_map = [None::<u8>; 256];
-        let mut inv_map = [None::<u8>; 256];
-        let mut ok = true;
-        for sample in &samples {
-            let k = (u32::from(dk)
+    fn apply_sample(candidates: &mut Vec<Candidate>, sample: &Sample) {
+        candidates.retain_mut(|cand| {
+            let k = (u32::from(cand.dk)
                 .wrapping_sub(sample.name_sum)
                 .wrapping_mul(sample.name_len)
                 .wrapping_add(sample.k1.wrapping_mul(sample.k2))
@@ -627,75 +554,233 @@ pub fn solve_from_npa_readers(archives: &[&dyn AssetReader]) -> Result<Extracted
             for &(pos, plain) in sample.known {
                 let c = sample.head[pos] as usize;
                 let target = plain.wrapping_add(k).wrapping_add(pos as u8);
-                match e_map[c] {
+                match cand.e_map[c] {
                     None => {
-                        if inv_map[target as usize].is_some() {
-                            ok = false;
-                            break;
+                        if cand.inv_map[target as usize].is_some() {
+                            return false;
                         }
-                        e_map[c] = Some(target);
-                        inv_map[target as usize] = Some(c as u8);
+                        cand.e_map[c] = Some(target);
+                        cand.inv_map[target as usize] = Some(c as u8);
+                        cand.filled += 1;
                     }
-                    Some(prev) if prev != target => {
-                        ok = false;
-                        break;
-                    }
+                    Some(prev) if prev != target => return false,
                     Some(_) => {}
                 }
             }
-            if !ok {
+            true
+        });
+    }
+
+    let mut candidates: Vec<Candidate> = (0..=255u8)
+        .map(|dk| Candidate {
+            dk,
+            e_map: [None; 256],
+            inv_map: [None; 256],
+            filled: 0,
+        })
+        .collect();
+
+    const BATCH_SIZE: usize = 12;
+    const MAX_PER_ARCHIVE: usize = 96;
+    let mut system_ini_loc: Option<(&dyn AssetReader, u32, u32, Vec<u8>, u64, u64, u64, bool)> =
+        None;
+    let mut sampled_any = false;
+
+    for &reader in archives {
+        let Some(parsed) = parse_npa_index_reader(reader)? else {
+            continue;
+        };
+        if system_ini_loc.is_none() && parsed.encrypted {
+            for e in &parsed.entries {
+                if e.kind == 2
+                    && e.stored > 0
+                    && e.stored <= 256 * 1024
+                    && e.raw_name.eq_ignore_ascii_case(b"system.ini")
+                {
+                    system_ini_loc = Some((
+                        reader,
+                        parsed.k1,
+                        parsed.k2,
+                        e.raw_name.clone(),
+                        e.offset,
+                        e.stored,
+                        e.orig,
+                        parsed.compressed,
+                    ));
+                    break;
+                }
+            }
+        }
+        if parsed.compressed || !parsed.encrypted {
+            continue;
+        }
+        // Prefer `.ogg` entries (55 known bytes each -> full 256-byte table in
+        // ~20-36 entries) over `.png` (16 known bytes), sorted by file offset so
+        // on-demand HTTP Range requests stay clustered in a tiny contiguous prefix.
+        let mut ogg_entries: Vec<&NpaIndexEntry> = Vec::new();
+        let mut png_entries: Vec<&NpaIndexEntry> = Vec::new();
+        for e in &parsed.entries {
+            if e.kind != 2 || e.stored < 80 {
+                continue;
+            }
+            if raw_name_ends_with_ascii_ci(&e.raw_name, b".ogg") {
+                ogg_entries.push(e);
+            } else if raw_name_ends_with_ascii_ci(&e.raw_name, b".png") {
+                png_entries.push(e);
+            }
+        }
+        ogg_entries.sort_by_key(|e| e.offset);
+        png_entries.sort_by_key(|e| e.offset);
+
+        // Build contiguous reading order: prefer OGG first (or PNG if no OGG).
+        // Promote up to 2 odd-length entries first so mod-2 `dk` vs `dk^0x80`
+        // degeneracies resolve immediately without needing `system.ini`.
+        let mut ordered: Vec<(&NpaIndexEntry, &'static [(usize, u8)])> = Vec::new();
+        for (list, known) in [(ogg_entries, OGG_KNOWN), (png_entries, PNG_KNOWN)] {
+            let mut odd_promoted = 0usize;
+            let mut rest = Vec::with_capacity(list.len());
+            for e in list {
+                if odd_promoted < 2 && (e.raw_name.len() & 1) == 1 && (e.orig & 1) == 1 {
+                    ordered.push((e, known));
+                    odd_promoted += 1;
+                } else {
+                    rest.push(e);
+                }
+            }
+            for e in rest {
+                ordered.push((e, known));
+            }
+        }
+
+        let mut taken = 0usize;
+        for chunk in ordered.chunks(BATCH_SIZE) {
+            if taken >= MAX_PER_ARCHIVE || candidates.is_empty() {
+                break;
+            }
+            for &(e, known) in chunk {
+                if taken >= MAX_PER_ARCHIVE || candidates.is_empty() {
+                    break;
+                }
+                let mut head = [0u8; 80];
+                if read_exact_at(reader, e.offset, &mut head).is_err() {
+                    continue;
+                }
+                taken += 1;
+                sampled_any = true;
+                let name_sum = e.raw_name.iter().map(|&b| u32::from(b)).sum();
+                let sample = Sample {
+                    k1: parsed.k1,
+                    k2: parsed.k2,
+                    name_sum,
+                    name_len: e.raw_name.len() as u32,
+                    orig: e.orig as u32,
+                    head,
+                    known,
+                };
+                apply_sample(&mut candidates, &sample);
+                if candidates.len() == 1 && candidates[0].filled == 256 {
+                    break;
+                }
+            }
+            if candidates.len() == 1 && candidates[0].filled == 256 {
                 break;
             }
         }
-        if ok && e_map.iter().all(Option::is_some) {
-            let table = std::array::from_fn(|i| e_map[i].unwrap());
-            winners.push((dk, table));
+        if candidates.len() == 1 && candidates[0].filled == 256 {
+            break;
         }
     }
+
+    if !sampled_any {
+        return Ok(ExtractedArchiveKeys::default());
+    }
+
+    let mut winners: Vec<(u8, [u8; 256])> = candidates
+        .into_iter()
+        .filter(|c| c.filled == 256)
+        .map(|c| (c.dk, std::array::from_fn(|i| c.e_map[i].unwrap())))
+        .collect();
 
     if winners.is_empty() {
         return Ok(ExtractedArchiveKeys::default());
     }
 
-    // Filter candidates against encrypted `system.ini` (when present) before
-    // enforcing uniqueness — this also breaks any mod-2 `dk` degeneracy if
-    // every sampled media filename happened to have even length.
-    if let Some((k1, k2, raw_name, orig, compressed, raw_buf)) = system_ini_check {
-        let name_sum: u32 = raw_name.iter().map(|&b| u32::from(b)).sum();
-        winners.retain(|&(dk_byte, e_table)| {
-            let mut buf = raw_buf.clone();
-            let k = (u32::from(dk_byte)
-                .wrapping_sub(name_sum)
-                .wrapping_mul(raw_name.len() as u32)
-                .wrapping_add(k1.wrapping_mul(k2))
-                .wrapping_mul(orig as u32)
-                & 0xff) as u8;
-            for (p, b) in buf.iter_mut().take(0x1000 + raw_name.len()).enumerate() {
-                *b = e_table[*b as usize].wrapping_sub(k).wrapping_sub(p as u8);
-            }
-            let plain = if compressed {
-                let input: Arc<dyn AssetReader> =
-                    Arc::new(crysirror_core::service::MemoryAssetReader(Arc::from(buf)));
-                let mut spec = crysirror_resource::TransformSpec::new("zlib");
-                spec.expected_size = Some(orig);
-                let ctx = crysirror_resource::DecodeContext::new(crysirror_core::state::ClientId(0));
-                let Ok(decoded) = crysirror_resource::TransformRegistry::default().apply(
-                    &spec,
-                    input,
-                    &serde_json::Value::Null,
-                    &ctx,
-                ) else {
-                    return false;
+    // Lazily read & check `system.ini` only if >1 candidate survived (e.g. every
+    // sampled media filename had even length -> mod-2 `dk` vs `dk ^ 0x80` tie).
+    if winners.len() > 1 {
+        if system_ini_loc.is_none() {
+            for &reader in archives {
+                let Some(parsed) = parse_npa_index_reader(reader)? else {
+                    continue;
                 };
-                match crysirror_resource::read_all(decoded.as_ref(), orig) {
-                    Ok(p) => p,
-                    Err(_) => return false,
+                if !parsed.encrypted {
+                    continue;
                 }
-            } else {
-                buf
-            };
-            plain.contains(&b'[') && plain.contains(&b'=')
-        });
+                for e in &parsed.entries {
+                    if e.kind == 2
+                        && e.stored > 0
+                        && e.stored <= 256 * 1024
+                        && e.raw_name.eq_ignore_ascii_case(b"system.ini")
+                    {
+                        system_ini_loc = Some((
+                            reader,
+                            parsed.k1,
+                            parsed.k2,
+                            e.raw_name.clone(),
+                            e.offset,
+                            e.stored,
+                            e.orig,
+                            parsed.compressed,
+                        ));
+                        break;
+                    }
+                }
+                if system_ini_loc.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some((reader, k1, k2, raw_name, offset, stored, orig, compressed)) = system_ini_loc {
+            let mut raw_buf = vec![0u8; stored as usize];
+            if read_exact_at(reader, offset, &mut raw_buf).is_ok() {
+                let name_sum: u32 = raw_name.iter().map(|&b| u32::from(b)).sum();
+                winners.retain(|&(dk_byte, e_table)| {
+                    let mut buf = raw_buf.clone();
+                    let k = (u32::from(dk_byte)
+                        .wrapping_sub(name_sum)
+                        .wrapping_mul(raw_name.len() as u32)
+                        .wrapping_add(k1.wrapping_mul(k2))
+                        .wrapping_mul(orig as u32)
+                        & 0xff) as u8;
+                    for (p, b) in buf.iter_mut().take(0x1000 + raw_name.len()).enumerate() {
+                        *b = e_table[*b as usize].wrapping_sub(k).wrapping_sub(p as u8);
+                    }
+                    let plain = if compressed {
+                        let input: Arc<dyn AssetReader> =
+                            Arc::new(crysirror_core::service::MemoryAssetReader(Arc::from(buf)));
+                        let mut spec = crysirror_resource::TransformSpec::new("zlib");
+                        spec.expected_size = Some(orig);
+                        let ctx =
+                            crysirror_resource::DecodeContext::new(crysirror_core::state::ClientId(0));
+                        let Ok(decoded) = crysirror_resource::TransformRegistry::default().apply(
+                            &spec,
+                            input,
+                            &serde_json::Value::Null,
+                            &ctx,
+                        ) else {
+                            return false;
+                        };
+                        match crysirror_resource::read_all(decoded.as_ref(), orig) {
+                            Ok(p) => p,
+                            Err(_) => return false,
+                        }
+                    } else {
+                        buf
+                    };
+                    plain.contains(&b'[') && plain.contains(&b'=')
+                });
+            }
+        }
     }
 
     if winners.len() != 1 {

@@ -109,6 +109,7 @@ struct Boot {
     catalog: Arc<Catalog>,
     modules: Vec<(String, Module)>,
     common: Option<storage::Common>,
+    resolved_encoding: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Image {
@@ -277,6 +278,7 @@ pub struct N2SystemVm {
     /// Request NoLog: dialogue text of this page is not recorded in the backlog.
     no_log: BTreeSet<u32>,
     shortcuts: BTreeMap<u64, String>,
+    named_shortcuts: BTreeMap<String, String>,
     shortcut_job: Option<(String, Task<Vec<(String, Module)>>)>,
     interrupt: Option<u32>,
     fullscreen: Option<bool>,
@@ -400,6 +402,7 @@ impl N2SystemVm {
             particles: BTreeMap::new(),
             no_log: BTreeSet::new(),
             shortcuts: BTreeMap::new(),
+            named_shortcuts: BTreeMap::new(),
             shortcut_job: None,
             interrupt: None,
             fullscreen: None,
@@ -455,6 +458,7 @@ impl N2SystemVm {
     }
     pub(super) fn effective_font_priority(&self) -> bool {
         self.config.font_priority
+            || self.config.encoding.eq_ignore_ascii_case("gbk")
             || self
                 .text_hook
                 .as_ref()
@@ -562,12 +566,20 @@ impl N2SystemVm {
             let config = self.config.clone();
             self.boot = Some(self.pool.as_ref().unwrap().spawn(move |cancel| {
                 let catalog = Arc::new(resource::catalog(storage.as_ref(), &cancel)?);
+                let resolved_encoding = resource::detect_game_encoding(
+                    storage.as_ref(),
+                    catalog.as_ref(),
+                    &config.script_root,
+                    &config.entry,
+                    &config.encoding,
+                    &cancel,
+                )?;
                 let modules = resource::modules(
                     storage.clone(),
                     catalog.clone(),
                     &config.script_root,
                     &config.entry,
-                    &config.encoding,
+                    &resolved_encoding,
                     BTreeSet::new(),
                     &cancel,
                 )?;
@@ -580,12 +592,14 @@ impl N2SystemVm {
                     catalog,
                     modules,
                     common,
+                    resolved_encoding,
                 })
             })?);
         }
         let Some(boot) = self.boot.as_mut().unwrap().try_take()? else {
             return Ok(false);
         };
+        self.config.encoding = boot.resolved_encoding;
         let mut machine = Machine::default();
         for (name, module) in boot.modules {
             machine.insert(&name, module)?;
@@ -2666,12 +2680,60 @@ impl VmAdapter for N2SystemVm {
         Err(Error::Unsupported("N2System retained-resource snapshot"))
     }
     fn diagnostics(&self) -> Vec<u8> {
+        let active_threads: Vec<String> = self
+            .threads
+            .iter()
+            .take(12)
+            .map(|(id, exec)| {
+                let loc = exec
+                    .thread
+                    .frames
+                    .last()
+                    .map(|f| format!("{}::{}@{}", f.module, f.routine, f.pc))
+                    .unwrap_or_else(|| "none".into());
+                let wait = match &exec.wait {
+                    Wait::None => "none",
+                    Wait::Frame(_) => "frame",
+                    Wait::Until(_) => "until",
+                    Wait::Input(_) => "input",
+                    Wait::Motion { .. } => "motion",
+                    Wait::Audio { .. } => "audio",
+                    Wait::Actions { .. } => "actions",
+                    Wait::Join(_) => "join",
+                    Wait::Text { .. } => "text",
+                    Wait::Line(_) => "line",
+                    Wait::Frames(_) => "frames",
+                    Wait::Shakes { .. } => "shakes",
+                };
+                let io = if exec.module.is_some() {
+                    "+mod"
+                } else if exec.image.is_some() {
+                    "+img"
+                } else if exec.file.is_some() {
+                    "+file"
+                } else if !exec.audio.is_empty() {
+                    "+aud"
+                } else if exec.dialog.is_some() {
+                    "+dlg"
+                } else if exec.movie_init.is_some() {
+                    "+mov"
+                } else {
+                    ""
+                };
+                format!(
+                    "#{id}({loc},en={},halt={},w={wait}{io})",
+                    exec.enabled, exec.thread.halted
+                )
+            })
+            .collect();
         serde_json::to_vec(&json!({
             "adapter": "n2system",
             "mode": "adopt",
             "prepared": self.started,
+            "encoding": self.config.encoding,
             "modules": self.machine.modules.keys().collect::<Vec<_>>(),
             "threads": self.threads.len(),
+            "active_threads": active_threads,
             "entities": self.entities.nodes.len(),
             "executed_instructions": self.executed,
             "unresolved_functions": self.machine.unresolved_functions,

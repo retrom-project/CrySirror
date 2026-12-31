@@ -89,18 +89,35 @@ impl N2SystemVm {
             return Ok(true);
         }
         if state.preload.is_none() {
-            let path = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(0)?)?;
+            let requested = args.string(0)?;
+            let path = match resource::resolve(self.catalog.as_ref().unwrap(), &requested) {
+                Ok(path) => path,
+                Err(_) => {
+                    log::warn!("N2System LoadFile skipped missing asset {requested:?}");
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                }
+            };
             let key = resource::asset_key(&path)?;
             if self.preloaded.contains_key(&key) {
                 // Native duplicate hits return before considering the decode flag.
                 self.machine.complete(&mut state.thread, Value::Null)?;
                 return Ok(true);
             }
-            ensure!(self.preloaded.len() < 1024, "N2System preloaded file count");
+            if self.preloaded.len() >= 1024 {
+                log::warn!("N2System LoadFile skipped {path:?}: preloaded file count limit reached");
+                self.machine.complete(&mut state.thread, Value::Null)?;
+                return Ok(true);
+            }
             let remaining = ENCODED_BUDGET
                 .saturating_sub(self.preloaded.values().map(|c| c.encoded_bytes).sum());
             let decoded_remaining = DECODED_BUDGET
                 .saturating_sub(self.preloaded.values().map(|c| c.decoded_bytes).sum());
+            if remaining == 0 {
+                log::warn!("N2System LoadFile skipped {path:?}: encoded preload budget exhausted");
+                self.machine.complete(&mut state.thread, Value::Null)?;
+                return Ok(true);
+            }
             let storage = self.storage.as_ref().unwrap().clone();
             let images = self.images.as_ref().unwrap().clone();
             // Native parser accepts only a literal true spelling for this flag.
@@ -117,11 +134,12 @@ impl N2SystemVm {
                 cancel.check()?;
                 let size = if decode {
                     let size = images.size(&source)?;
-                    ensure!(
-                        u64::from(size[0]) * u64::from(size[1]) * 4 <= decoded_remaining,
-                        "N2System preloaded decoded-image budget"
-                    );
-                    Some(size)
+                    let decoded_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+                    if decoded_bytes > decoded_remaining {
+                        None
+                    } else {
+                        Some(size)
+                    }
                 } else {
                     None
                 };
@@ -138,12 +156,18 @@ impl N2SystemVm {
                 prepared: None,
                 decode: None,
             });
-            return Ok(false);
         }
         let loading = state.preload.as_mut().unwrap();
         if let Some(task) = &mut loading.task {
-            let Some(prepared) = task.try_take()? else {
-                return Ok(false);
+            let prepared = match task.try_take() {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return Ok(false),
+                Err(err) => {
+                    log::warn!("N2System LoadFile skipped {:?}: {err:#}", loading.path);
+                    state.preload = None;
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                }
             };
             loading.prepared = Some(prepared);
             loading.task = None;
@@ -167,7 +191,10 @@ impl N2SystemVm {
             }
             match loading.decode.as_mut().unwrap().poll()? {
                 ImageProcessState::Pending => return Ok(false),
-                ImageProcessState::Failed(error) => bail!("N2System LoadFile image: {error}"),
+                ImageProcessState::Failed(error) => {
+                    log::warn!("N2System LoadFile image {:?} skipped: {error}", loading.path);
+                    None
+                }
                 ImageProcessState::Ready(image) => {
                     ensure!(
                         image.client() == self.client && image.size() == *size,

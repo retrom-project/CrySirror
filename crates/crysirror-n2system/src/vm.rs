@@ -583,16 +583,37 @@ impl Machine {
                 }
                 Instruction::Chapter => {
                     let value = thread.pop()?.value;
-                    let module = module_name(&value.string()?)?;
+                    let target = value.string()?;
+                    let (module, named) = if let Some((module, name)) = target.split_once("->") {
+                        (
+                            if module == "@" || module.is_empty() {
+                                frame.module.clone()
+                            } else {
+                                module_name(module)?
+                            },
+                            Some(name.to_owned()),
+                        )
+                    } else {
+                        (module_name(&target)?, None)
+                    };
                     let Some(source) = self.modules.get(&module) else {
                         thread.push(value.into())?;
                         thread.frames.last_mut().unwrap().pc = frame.pc;
                         return Ok(Step::Load(module));
                     };
-                    let routine = source
-                        .entry
-                        .clone()
-                        .context("N2System called chapter missing")?;
+                    let routine = match named {
+                        Some(name) => {
+                            ensure!(
+                                source.routines.contains_key(&name),
+                                "N2System called chapter routine missing: {module}->{name}"
+                            );
+                            name
+                        }
+                        None => source
+                            .entry
+                            .clone()
+                            .context("N2System called chapter missing")?,
+                    };
                     thread.call(module, routine, false)?;
                 }
                 Instruction::Scene => {

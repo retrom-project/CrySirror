@@ -716,6 +716,12 @@ impl N2SystemVm {
         self.framed_images = checkpoint.framed_images;
         self.bitmap_formats = checkpoint.bitmap_formats;
         self.shortcuts = checkpoint.shortcuts;
+        self.named_shortcuts.clear();
+        for (&mask, path) in &self.shortcuts {
+            if let Some((name, _)) = buttons::NAMES.iter().find(|(_, m)| *m == mask) {
+                self.named_shortcuts.insert((*name).to_owned(), path.clone());
+            }
+        }
         self.hidden_for_text = checkpoint.hidden_for_text;
         self.interrupt = checkpoint.interrupt;
         self.fullscreen = checkpoint.fullscreen;

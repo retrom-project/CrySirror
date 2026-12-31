@@ -198,20 +198,28 @@ impl N2SystemVm {
         Ok(())
     }
 
+    fn normalize_shortcut_key(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "esc" {
+            "escape".into()
+        } else {
+            lower
+        }
+    }
+
     pub(super) fn trigger_shortcut(
         &mut self,
         host: &mut dyn HostServices,
         key: &str,
     ) -> Result<()> {
-        let lower = key.trim().to_ascii_lowercase();
-        let Some(mask) = buttons::NAMES
-            .iter()
-            .find(|(name, _)| *name == lower)
-            .map(|(_, mask)| *mask)
-        else {
-            return Ok(());
-        };
-        if let Some(path) = self.shortcuts.get(&mask).cloned() {
+        let lower = Self::normalize_shortcut_key(key);
+        let path = self.named_shortcuts.get(&lower).cloned().or_else(|| {
+            buttons::NAMES
+                .iter()
+                .find(|(name, _)| *name == lower)
+                .and_then(|(_, mask)| self.shortcuts.get(mask).cloned())
+        });
+        if let Some(path) = path {
             let module = vm::module_name(path.split("->").next().unwrap())?;
             if self.machine.modules.contains_key(&module) {
                 self.start_shortcut(host, &path)?;
@@ -303,18 +311,33 @@ impl N2SystemVm {
                 Value::Null
             }
             Builtin::SetShortcut => {
-                let key = args.string(0)?.to_ascii_lowercase();
-                let mask = buttons::NAMES
+                let key = Self::normalize_shortcut_key(&args.string(0)?);
+                let path = args.string(1)?;
+                if !path.is_empty() {
+                    vm::module_name(path.split("->").next().unwrap())?;
+                }
+                if path.is_empty() {
+                    self.named_shortcuts.remove(&key);
+                } else {
+                    self.named_shortcuts.insert(key.clone(), path.clone());
+                }
+                if let Some(mask) = buttons::NAMES
                     .iter()
                     .find(|(name, _)| *name == key)
                     .map(|(_, mask)| *mask)
-                    .with_context(|| format!("N2System shortcut key unavailable: {key}"))?;
-                let path = args.string(1)?;
-                if path.is_empty() {
-                    self.shortcuts.remove(&mask);
-                } else {
-                    vm::module_name(path.split("->").next().unwrap())?;
-                    self.shortcuts.insert(mask, path);
+                {
+                    if path.is_empty() {
+                        self.shortcuts.remove(&mask);
+                    } else {
+                        self.shortcuts.insert(mask, path);
+                    }
+                } else if !path.is_empty() {
+                    // InputFrame's 64-bit button mask does not carry every ASCII letter
+                    // (e.g. `p`, `g`, `o`, `x`); retain named_shortcuts for KickShortcut
+                    // and never crash the VM on an unmapped key.
+                    log::warn!(
+                        "N2System SetShortcut key {key:?} has no host button bit; keyboard trigger skipped"
+                    );
                 }
                 Value::Null
             }
@@ -349,9 +372,12 @@ impl N2SystemVm {
                             }
                         }
                     }
-                } else if let Some(path) = self.video_hold.take() {
-                    self.submit(host, vec![json!({"op":"remove","id":HOLD})], vec![])?;
-                    host.release_image_resource(self.client, &path)?;
+                } else {
+                    self.video_capture = None;
+                    if let Some(path) = self.video_hold.take() {
+                        self.submit(host, vec![json!({"op":"remove","id":HOLD})], vec![])?;
+                        host.release_image_resource(self.client, &path)?;
+                    }
                 }
                 Value::Null
             }

@@ -684,4 +684,145 @@ chapter main
         let storage = rt.host.storage(ClientId(1)).unwrap();
         assert!(storage.metadata(Mount::Save, "hook_done.txt").unwrap().is_some());
     }
+
+    #[test]
+    fn wave2_missing_include_shortcut_bezier_setpan_numbered_bank_and_preload() {
+        let temp = TempDir::new("wave2-fixes");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        write_tiny_png(&assets.join("cg/bg.png"));
+
+        let boot_script = r#"
+#include "nss/function_debug.nss"
+#include "nss/function_rm.nss"
+
+chapter main
+{
+    // D-02: unmapped shortcut key 'P' and 'ESC' alias must not crash; KickShortcut('P') works
+    SetShortcut("P", "nss/short_p.nss");
+    SetShortcut("ESC", "nss/short_p.nss");
+
+    // Numbered bank fallback: cg2/bg.png -> cg/bg.png
+    CreateTexture("hero", 10, 0, 0, "cg2/bg.png");
+
+    // D-03: BezierMove without any prior Move/motion track must not fail with motion track missing
+    BezierMove("hero", 32, (0, 0){10, 10}{20, 20}(30, 30), null, true);
+
+    // SetPan in native N2System milli-pan [-1000, 1000] + clamped out-of-range
+    SetPan("missing_snd", 0, -1000, null);
+    SetPan("missing_snd", 0, 1000, null);
+    SetPan("missing_snd", 0, 2500, null);
+
+    // LoadFile cache hints & missing CreateMovie/CreateSound degrade non-fatally like CreateTexture
+    LoadFile("cg/does_not_exist.png", true);
+    LoadFile("cg/bg.png", true);
+    UnloadFile("cg/bg.png");
+    CreateMovie("missing_mv", 10, 0, 0, false, false, "dx/missing_overlay.ngs");
+    CreateSound("missing_bgm", BGM, "sound/bgm/does_not_exist");
+
+    // Named chapter target syntax (`call_chapter path->chapter_name`)
+    call_chapter nss/short_p.nss->sub_chapter;
+
+    WriteFile("wave2_ok.txt", String("ok|%d", $sub_chapter_ran));
+}
+"#;
+        let short_script = r#"
+chapter main
+{
+    $short_ran = 1;
+}
+chapter sub_chapter
+{
+    $sub_chapter_ran = 77;
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{boot_script}")).unwrap();
+        fs::write(assets.join("nss/short_p.nss"), format!("\u{FEFF}{short_script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "");
+
+        settle_and_run(&mut rt, 250, false).expect("wave2 run");
+        let diag = diagnostics_json(&rt);
+        assert!(diag["error"].is_null(), "unexpected VM error: {diag}");
+        assert!(rt.all_halted(), "VM did not halt cleanly; diag={diag}");
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let ok_path = VfsPath::new(Mount::Save, "wave2_ok.txt").unwrap();
+        let ok_bytes = crysirror_resource::read_all(
+            storage.open_read(&ok_path).unwrap().as_ref(),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(resource::decode(&ok_bytes, "auto").unwrap().trim(), "ok|77");
+    }
+
+    #[test]
+    fn wave2_game_wide_gbk_encoding_decodes_hybrid_boot_modal_without_mojibake() {
+        let temp = TempDir::new("wave2-gbk-auto");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+
+        // Simulate real CN-patched N2System boot script: Japanese SJIS comments + GBK Message() prompt,
+        // paired with a GBK scenario script so game-wide detection locks to "gbk".
+        let jp_comments = "// システム初期化とウィンドウ設定を確認する起動スクリプト\r\n"
+            .repeat(12);
+        let (jp_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(&jp_comments);
+        let (cn_body, _, _) = encoding_rs::GB18030.encode(
+            "chapter main {\r\n\tMessage(\"要进入全屏模式吗？\", \"按Ｆ键可以切换。\", YESNO);\r\n\tWriteFile(\"modal_ok.txt\", \"ok\");\r\n}\r\n",
+        );
+        let mut boot_bytes = Vec::new();
+        boot_bytes.extend_from_slice(&jp_sjis);
+        boot_bytes.extend_from_slice(&cn_body);
+        fs::write(assets.join("nss/0_boot.nss"), &boot_bytes).unwrap();
+
+        let (scenario_gbk, _, _) = encoding_rs::GB18030.encode(
+            "chapter main {\r\n// 这是中文简体剧情对话脚本，确认全游戏统一使用GBK编码。\r\n\t$s = \"欢迎来到学园，这是全新的开始，今天天气真好啊！\";\r\n}\r\n",
+        );
+        fs::write(assets.join("nss/a0001.nss"), &scenario_gbk).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "0_boot.nss",
+            "script_root": "nss",
+            "encoding": "auto",
+            "canvas": [1024, 576],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "要进入全屏模式吗？按Ｆ键可以切换。");
+
+        // Advance until the Message() modal opens and inspect its exact text
+        let mut saw_dialog = None;
+        for _ in 0..200 {
+            rt.tick(16, InputFrame::default()).unwrap();
+            if let Some(d) = rt.host.engine.ui.dialogs.get(ClientId(1).0) {
+                saw_dialog = Some((d.title.clone(), d.message.clone()));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let diag = diagnostics_json(&rt);
+        assert_eq!(diag["encoding"], json!("gbk"), "expected game-wide gbk lock: {diag}");
+        assert_eq!(diag["font_priority"], json!(true), "gbk games must prefer default CJK font: {diag}");
+        assert_eq!(
+            saw_dialog,
+            Some(("要进入全屏模式吗？".into(), "按Ｆ键可以切换。".into())),
+            "hybrid SJIS/GBK boot Message() must decode cleanly as GBK without SJIS mojibake"
+        );
+    }
 }
