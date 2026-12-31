@@ -38,6 +38,8 @@ pub(super) struct Movie {
     pub looping: bool,
     pub gain: f32,
     pub surface: String,
+    #[serde(default)]
+    pub alpha: bool,
 }
 impl N2SystemVm {
     pub(super) fn sound_ready(&mut self, host: &mut dyn HostServices, id: u32) -> Result<bool> {
@@ -201,27 +203,76 @@ impl N2SystemVm {
             }
             Builtin::SoundEffect => {
                 // The shipped NSS declares DirectSound's Echo argument order:
-                // wet/dry percent, feedback percent, left/right milliseconds.
-                let kind = args.string(1)?.to_ascii_uppercase();
+                // wet/dry percent, feedback percent, left/right milliseconds,
+                // as well as 2-argument DirectSound I3DL2 reverb presets.
+                let kind = args.string(1)?.trim().to_ascii_uppercase();
                 let echo = if kind == "ECHO" {
                     Some(crysirror_core::service::StereoEchoSpec {
-                        wet: args.integer(2)? as f32 / 100., feedback: args.integer(3)? as f32 / 100.,
-                        delay_ms: [args.time(4)? as f32, args.time(5)? as f32],
+                        wet: (if args.len() > 2 { args.integer(2)? } else { 50 }) as f32 / 100.,
+                        feedback: (if args.len() > 3 { args.integer(3)? } else { 50 }) as f32 / 100.,
+                        delay_ms: [
+                            (if args.len() > 4 { args.time(4)? } else { 200 }) as f32,
+                            (if args.len() > 5 { args.time(5)? } else { 200 }) as f32,
+                        ],
                         cross_feedback: if args.len() > 6 { args.truth(6)? } else { false },
                     })
-                } else { None };
+                } else {
+                    None
+                };
                 // Trial 414580/454470/482730: Chorus takes wet, depth,
                 // feedback and delay; sine frequency 1.3 Hz and phase +90°.
                 // 482630 fixes WavesReverb to 0 dB gains, 1000 ms, HF .001.
+                // 2-arg I3DL2 reverb presets (QUARRY/HALLWAY/SEWERPIPE/CONCERTHALL/...)
+                // map onto shared StereoEffectSpec::Reverb.
                 let effect = match kind.as_str() {
                     "CHORUS" => Some(crysirror_core::service::StereoEffectSpec::Chorus {
-                        wet: args.integer(2)? as f32 / 100., depth: args.integer(3)? as f32 / 100.,
-                        feedback: args.integer(4)? as f32 / 100., delay_ms: args.time(5)? as f32,
-                        frequency_hz: 1.3, phase_degrees: 90.,
+                        wet: (if args.len() > 2 { args.integer(2)? } else { 50 }) as f32 / 100.,
+                        depth: (if args.len() > 3 { args.integer(3)? } else { 10 }) as f32 / 100.,
+                        feedback: (if args.len() > 4 { args.integer(4)? } else { 25 }) as f32 / 100.,
+                        delay_ms: (if args.len() > 5 { args.time(5)? } else { 16 }) as f32,
+                        frequency_hz: 1.3,
+                        phase_degrees: 90.,
                     }),
                     "WAVESREVERB" => Some(crysirror_core::service::StereoEffectSpec::Reverb {
-                        input_gain: 1., wet: 1., decay_seconds: 1., damping: 0.999,
+                        input_gain: 1.,
+                        wet: 1.,
+                        decay_seconds: 1.,
+                        damping: 0.999,
                     }),
+                    "CONCERTHALL" | "AUDITORIUM" | "ARENA" | "HANGAR" | "CAVE" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.65,
+                            decay_seconds: 3.0,
+                            damping: 0.5,
+                        })
+                    }
+                    "SEWERPIPE" | "UNDERWATER" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.75,
+                            decay_seconds: 2.8,
+                            damping: 0.85,
+                        })
+                    }
+                    "HALLWAY" | "CARPETEDHALLWAY" | "ALLEY" | "QUARRY" | "STONEROOM"
+                    | "BATHROOM" | "PARKINGLOT" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.5,
+                            decay_seconds: 1.5,
+                            damping: 0.6,
+                        })
+                    }
+                    "GENERIC" | "ROOM" | "LIVINGROOM" | "FOREST" | "CITY" | "MOUNTAINS"
+                    | "PLAIN" | "REVERB" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.35,
+                            decay_seconds: 1.0,
+                            damping: 0.7,
+                        })
+                    }
                     // Native 454470/482C50 removes the effect for other names.
                     _ => None,
                 };
@@ -241,7 +292,7 @@ impl N2SystemVm {
             Builtin::CreateSound => {
                 // AudioEntity(77a93db4) retains the source identity and opens
                 // playback lazily. Do not snapshot every BGM at startup.
-                let source = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(2)?)?;
+                let source = self.resolve_asset(&args.string(2)?)?;
                 let kind = args.constant(1)?;
                 ensure!(
                     matches!(kind, "BGM" | "SE" | "Voice"),
@@ -266,8 +317,7 @@ impl N2SystemVm {
                 let id = if let Some(id) = state.movie_init {
                     id
                 } else {
-                    let source =
-                        resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+                    let source = self.resolve_asset(&args.string(6)?)?;
                     let alpha = args.truth(5)?;
                     let looping = args.truth(4)?;
                     let gain = if args.len() > 7 {
@@ -289,6 +339,7 @@ impl N2SystemVm {
                             looping,
                             gain,
                             surface,
+                            alpha,
                         },
                     );
                     state.movie_init = Some(id);

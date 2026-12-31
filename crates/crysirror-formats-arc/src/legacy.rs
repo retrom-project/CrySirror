@@ -8,7 +8,7 @@ use crysirror_resource::{
 };
 use std::{io::Read, sync::Arc};
 
-#[cfg(feature = "all-formats")]
+#[cfg(any(feature = "all-formats", feature = "n2system"))]
 mod a;
 #[cfg(feature = "all-formats")]
 mod afa3;
@@ -215,7 +215,11 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
         .chain(j::FORMATS)
         .chain(e::malie::ADDITIONAL_FORMATS)
 }
-#[cfg(not(feature = "all-formats"))]
+#[cfg(all(not(feature = "all-formats"), feature = "n2system"))]
+pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
+    a::FORMATS.iter().chain(f::FORMATS)
+}
+#[cfg(all(not(feature = "all-formats"), not(feature = "n2system")))]
 pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
     f::FORMATS.iter()
 }

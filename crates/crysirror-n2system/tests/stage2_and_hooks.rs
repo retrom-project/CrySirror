@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: MPL-2.0
+//! End-to-end integration tests for N2System Wave 1A + 1B:
+//! - ADR 0104 Stage 2 Save/Restore with interactive & runtime-generated entities
+//! - Non-fatal `Save(0)` with non-CP932 global flags & multi-encoding `WriteFile`/`ReadFile`
+//! - Tolerant font resolution & `font_priority`
+//! - `RTXTTHK1` TextHook interception preserving N2System XML markup + diagnostics
+//! - `pe_keys::infer_canvas_from_source` & `resource::resolve_with_voice`
+
+use crysirror_n2system::{pe_keys, resource, source::Source};
+
+#[test]
+fn infer_canvas_and_resource_decoding_and_voice_resolution() {
+    // 1. Canvas inference from 16:9 0_boot.nss style script (no width/height in system.ini)
+    let boot = r#"
+chapter main
+{
+    CreateWindow("title_win", 10000, 0, 0, 1024, 576, false);
+    CreateColor("bg1", 150, 0, 0, 1024, 576, "BLACK");
+    CreateColor("bg2", 150, 0, 0, 1024, 576, "WHITE");
+    CreateColor("extra", 10, 0, 0, 1024, 768, "BLACK");
+}
+"#;
+    let parsed = Source::parse(boot).expect("parse 0_boot");
+    assert_eq!(pe_keys::infer_canvas_from_source(&parsed), Some([1024, 576]));
+
+    // 2. Trailing \x00 / \x1a stripping vs genuine interior binary rejection
+    let mut sjis_with_nul = encoding_rs::SHIFT_JIS
+        .encode("chapter main { $a = 1; }\r\n")
+        .0
+        .into_owned();
+    sjis_with_nul.extend_from_slice(&[0x00, 0x00, 0x1a]);
+    let decoded = resource::decode(&sjis_with_nul, "auto").expect("strip trailing NUL/EOF");
+    assert!(decoded.contains("chapter main"));
+
+    let binary_blob = b"chapter main\0\0\x01\x02binary payload";
+    assert!(
+        resource::decode(binary_blob, "auto").is_err(),
+        "interior NUL binary blob must be rejected"
+    );
+
+    // 3. Multi-encoding decode & encode round-trip (shift-jis, gbk, utf-8, auto)
+    let cn_text = "你好，这是简体中文测试！";
+    let gbk_bytes = encoding_rs::GB18030.encode(cn_text).0.into_owned();
+    assert_eq!(resource::decode(&gbk_bytes, "auto").unwrap(), cn_text);
+    assert_eq!(resource::decode(&gbk_bytes, "gbk").unwrap(), cn_text);
+    let encoded_sjis_fallback = resource::encode(cn_text, "shift-jis").unwrap();
+    assert_eq!(
+        resource::decode(&encoded_sjis_fallback, "shift-jis").unwrap(),
+        cn_text
+    );
+    let encoded_gbk = resource::encode(cn_text, "gbk").unwrap();
+    assert_eq!(resource::decode(&encoded_gbk, "gbk").unwrap(), cn_text);
+
+    // 4. Cross-codepage GBK<->SJIS, [ボイス] prefix, voice_path, and cg/<->ex/ resolution
+    let mut catalog = resource::Catalog::default();
+    let sjis_name = encoding_rs::SHIFT_JIS.encode("日本語").0.into_owned();
+    let mojibake_gbk = encoding_rs::GB18030.decode(&sjis_name).0.into_owned();
+    for entry in [
+        "voice/ch01/v001.ogg".to_string(),
+        "ex/special_bg.png".to_string(),
+        format!("cg/{mojibake_gbk}.png"),
+    ] {
+        let key = resource::asset_key(&entry).unwrap();
+        catalog.insert(key, entry);
+    }
+
+    assert_eq!(
+        resource::resolve_with_voice(&catalog, "[ボイス]ch01/v001", Some("voice/")).unwrap(),
+        "voice/ch01/v001.ogg"
+    );
+    assert_eq!(
+        resource::resolve_with_voice(&catalog, "cg/special_bg.png", None).unwrap(),
+        "ex/special_bg.png"
+    );
+    assert_eq!(
+        resource::resolve_with_voice(&catalog, "cg/日本語.png", None).unwrap(),
+        format!("cg/{mojibake_gbk}.png")
+    );
+}
+
+#[cfg(feature = "runtime")]
+mod runtime_tests {
+    use anyhow::Result;
+    use crysirror_core::{
+        path::{Mount, VfsPath},
+        service::{
+            FontLoadSource, FontLoadSpec, FontLoadState, HostServices, InputFrame, buttons,
+        },
+        state::ClientId,
+    };
+    use crysirror_n2system::{register, register_with_text_hook, resource};
+    use crysirror_runtime::{AdapterRegistry, Project, Runtime};
+    use crysirror_translation::retrom_text_hook::{
+        RetromTextHook, TEXT_HOOK_FLAG_EXT_CJK, TEXT_HOOK_FLAG_FONT_PRIORITY, TEXT_HOOK_MAGIC,
+        TEXT_HOOK_VERSION,
+    };
+    use serde_json::{Value as Json, json};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "crysirror-n2system-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Minimal precomputed TVP coverage face covering ASCII + all BMP characters
+    /// passed in `extra_chars`, so tests need zero OS/system fonts.
+    fn precomputed_font_fixture(extra_chars: &str) -> Arc<[u8]> {
+        let mut codes: Vec<u16> = (0x20u16..=0x7Eu16).collect();
+        for ch in extra_chars.chars() {
+            let cp = ch as u32;
+            if (1..=0xFFFF).contains(&cp) {
+                codes.push(cp as u16);
+            }
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        let count = codes.len() as u32;
+        let chars_off = 36u32;
+        let records_off = chars_off + count * 2;
+        let data_off = records_off + count * 20;
+        let mut b = b"TVP pre-rendered font\x1a".to_vec();
+        b.extend([1, 2]);
+        b.extend(count.to_le_bytes());
+        b.extend(chars_off.to_le_bytes());
+        b.extend(records_off.to_le_bytes());
+        for code in &codes {
+            b.extend(code.to_le_bytes());
+        }
+        for _ in &codes {
+            b.extend(data_off.to_le_bytes());
+            for v in [2i16, 2, -1, 2, 3, 0, 4, 0] {
+                b.extend(v.to_le_bytes());
+            }
+        }
+        b.extend([32, 0x43]);
+        b.into()
+    }
+
+    fn install_test_font(rt: &mut Runtime, logical_name: &str, extra_chars: &str) -> String {
+        let lib = rt.host.font_library(ClientId(1)).expect("font library");
+        let job = lib
+            .begin(FontLoadSpec {
+                name: logical_name.into(),
+                source: FontLoadSource::PrecomputedBytes {
+                    bytes: precomputed_font_fixture(extra_chars),
+                    pixel_size: 24,
+                },
+                face_index: 0,
+            })
+            .expect("begin test font load");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let info = loop {
+            match lib.status(job).expect("font status") {
+                FontLoadState::Ready(info) => break info,
+                FontLoadState::Failed(err) => panic!("test font load failed: {err:?}"),
+                FontLoadState::Pending => {
+                    assert!(Instant::now() < deadline, "test font load timed out");
+                    std::thread::yield_now();
+                }
+            }
+        };
+        lib.release_job(job).expect("release font job");
+        info.alias
+    }
+
+    fn write_tiny_png(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create png parent");
+        }
+        // Valid 4x4 opaque RGBA PNG
+        let surface = crysirror_image::ImageSurface {
+            width: 4,
+            height: 4,
+            rgba: vec![200u8; 4 * 4 * 4],
+        };
+        let png = crysirror_image::encode_png(&surface).expect("encode 4x4 png");
+        fs::write(path, png).expect("write tiny png");
+    }
+
+    fn build_rtxtthk1(
+        flags: u32,
+        speakers: &[(&str, &str)],
+        by_id: &[(&str, &str)],
+        by_text: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(TEXT_HOOK_MAGIC);
+        out.extend_from_slice(&TEXT_HOOK_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        for section in [speakers, by_id, by_text] {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            for &(k, v) in section {
+                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_project(config: Json) -> Project {
+        serde_json::from_value(json!({
+            "schema": 2,
+            "name": "n2system-test",
+            "content_revision": "1",
+            "canvas": [800, 600],
+            "assets": "assets",
+            "clients": [{
+                "name": "main",
+                "adapter": "n2system",
+                "game": "test-n2",
+                "config": config
+            }]
+        }))
+        .expect("project json")
+    }
+
+    fn settle_and_run(rt: &mut Runtime, max_frames: usize, confirm_dialogs: bool) -> Result<()> {
+        rt.set_canvas_image_presenter(true);
+        for frame in 0..max_frames {
+            let mut input = InputFrame::default();
+            if confirm_dialogs && frame % 4 == 2 {
+                input.buttons_down = buttons::ENTER;
+                input.buttons_pressed = buttons::ENTER;
+            }
+            rt.tick(16, input)?;
+            rt.prepare_scoped_frame_captures(|rt, _| {
+                let [w, h] = rt.project.canvas;
+                Ok(vec![180u8; (w * h * 4) as usize])
+            })?;
+            if rt.all_halted() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    fn diagnostics_json(rt: &Runtime) -> Json {
+        let bytes = rt
+            .session_native_diagnostics()
+            .expect("native diagnostics bytes");
+        serde_json::from_slice(&bytes).expect("diagnostics json")
+    }
+
+    #[test]
+    fn stage2_save_restore_round_trip_with_interactive_and_runtime_entities() {
+        let temp = TempDir::new("stage2-save");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        write_tiny_png(&assets.join("cg/knob.png"));
+        write_tiny_png(&assets.join("cg/bg.png"));
+
+        let script = r#"
+chapter main
+{
+    $state = 42;
+    $msg = "before_save";
+    #saved_once = 0;
+
+    // Exercise Stage 2 interactive & runtime-generated entities + Wave 1B arities
+    CreateColor("bg_col", 10, 0, 0, 800, 600, "BLACK");
+    CreateTexture("bg_tex", 20, 0, 0, "cg/bg.png");
+    CreateScrollbar("sb", 50, 10, 20, 10, 200, 0, VERTICAL, "cg/knob.png");
+    SetScrollbar("sb", 50);
+    Request("sb", Increment);
+
+    CreateCamera("cam", 0, 0, 100);
+    MoveCamera("cam", 0, 10, 20, 100, null, false);
+
+    // 2-arg, swapped 5-arg, and standard 6-arg SetBlur (left active for Save(1))
+    SetBlur("bg_tex", false);
+    SetBlur("bg_tex", 3, true, 500, 30);
+    SetBlur("bg_tex", true, 4, 500, 50, false);
+
+    // Backlog + Shake + Shade (case-insensitive & typo) + Effects (Plain + Rain + Lens)
+    CreateBacklog("bl", 60, 20, 20, 400, 200);
+    SetBacklog("entry_one");
+    SetBacklog("entry_two", "voice_01", "speaker_a");
+    Shake("bg_tex", 500, 4, 4, 0, 0, 100, null, false);
+    SetShade("bg_tex", MEIDUM);
+    CreateEffect("fx_plain", 40, 0, 0, 64, 64, "Plain");
+    CreateEffect("fx_rain", 41, 0, 0, 64, 64, "Rain");
+    CreateEffect("fx_lens", 42, 0, 0, 64, 64, "Lens");
+    WaitZoom("bg_tex");
+
+    // SetAssoc + 1-arg VariableValue + cut/call_cut
+    $arr = 0;
+    SetAssoc($arr, "k1", 7);
+    $vval = VariableValue($state);
+    call_cut sub_mark;
+
+    // Save slot 1 while ALL Stage 2 entities + captured bitmaps are live!
+    Save(1);
+
+    if (ReadFile("did_load_1.txt") != "1") {
+        WriteFile("did_load_1.txt", "1");
+        $state = 999;
+        $msg = "mutated_after_save";
+        Delete("cam");
+        Delete("sb");
+        Load(1);
+    }
+
+    // After Load(1) resumes here, $state, $msg, $vval, $cut_hit, and all Stage 2
+    // entities are restored! Now verify persistent CreateSurface via Save(2) -> Load(2)!
+    Delete("fx_plain");
+    Delete("fx_lens");
+    CreateSurface("surf", 30, 0, 0, 64, 64);
+    Save(2);
+    if (ReadFile("did_load_2.txt") != "1") {
+        WriteFile("did_load_2.txt", "1");
+        $state = 777;
+        Delete("surf");
+        Load(2);
+    }
+    WriteFile("verify_restore.txt", String("%d|%s|%d|%d", $state, $msg, $vval, $cut_hit));
+}
+
+cut sub_mark
+{
+    $cut_hit = 123;
+}
+"#;
+        // Write with UTF-8 BOM so main.nss itself parses cleanly under encoding="shift-jis",
+        // while Save(0) and WriteFile/ReadFile execute under the shift-jis profile.
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "");
+
+        settle_and_run(&mut rt, 250, false).expect("stage2 save/load run");
+        let diag = diagnostics_json(&rt);
+        assert!(
+            diag["error"].is_null(),
+            "unexpected VM error: {}",
+            diag["error"]
+        );
+        assert!(
+            rt.all_halted(),
+            "VM did not halt after Stage 2 Save(1)->Load(1); diag={diag}"
+        );
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        // Verify canonical ADR 0104 slot 1 checkpoint contents
+        let slot_path = VfsPath::new(Mount::Save, "n2system-v1/slots/0001.json").unwrap();
+        let slot_bytes = crysirror_resource::read_all(
+            storage.open_read(&slot_path).expect("slot 1 json").as_ref(),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let slot_json: Json = serde_json::from_slice(&slot_bytes).unwrap();
+        assert_eq!(slot_json["format"], "n2system-slot");
+        assert_eq!(slot_json["schema"], 1);
+        assert_eq!(slot_json["slot"], 1);
+        assert!(!slot_json["scrollbars"].as_object().unwrap().is_empty());
+        assert!(!slot_json["cameras"].as_object().unwrap().is_empty());
+        assert!(!slot_json["blurs"].as_object().unwrap().is_empty());
+        assert!(!slot_json["backlogs"].as_object().unwrap().is_empty());
+        assert!(!slot_json["shakes"].as_object().unwrap().is_empty());
+        assert!(!slot_json["effects"].as_object().unwrap().is_empty());
+        assert!(!slot_json["lenses"].as_object().unwrap().is_empty());
+        assert!(!slot_json["particles"].as_object().unwrap().is_empty());
+        assert!(!slot_json["shades"].as_object().unwrap().is_empty());
+
+        // Verify slot 2 checkpoint persisted persistent render surfaces too
+        let slot2_path = VfsPath::new(Mount::Save, "n2system-v1/slots/0002.json").unwrap();
+        let slot2_bytes = crysirror_resource::read_all(
+            storage.open_read(&slot2_path).expect("slot 2 json").as_ref(),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let slot2_json: Json = serde_json::from_slice(&slot2_bytes).unwrap();
+        assert!(!slot2_json["surfaces"].as_object().unwrap().is_empty());
+
+        // Also verify Save(1) captured & persisted a thumbnail under n2system-v1/0001/thum.npf
+        assert!(
+            storage
+                .metadata(Mount::Save, "n2system-v1/0001/thum.npf")
+                .unwrap()
+                .is_some(),
+            "Save(1) should persist save thumbnail n2system-v1/0001/thum.npf"
+        );
+
+        // Verify restored VM values written after Load(1) resumed
+        let verify_path = VfsPath::new(Mount::Save, "verify_restore.txt").unwrap();
+        let verify_bytes = crysirror_resource::read_all(
+            storage.open_read(&verify_path).expect("verify_restore.txt").as_ref(),
+            64 * 1024,
+        )
+        .unwrap();
+        let verify_text = resource::decode(&verify_bytes, "auto").unwrap();
+        assert_eq!(verify_text.trim(), "42|before_save|42|123");
+    }
+
+    #[test]
+    fn non_fatal_common_save_and_multi_encoding_storage_round_trip() {
+        let temp = TempDir::new("common-save-cn");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+
+        let script = r#"
+chapter main
+{
+    if (#persisted_cn == "") {
+        // First Save(0) with CP932-encodable flag creates native common/val.npf
+        #ascii_flag = "ok";
+        Save(0);
+        // Second Save(0) adds a non-CP932 Simplified Chinese flag: must persist
+        // canonical n2system-v1/common.json without failing and remove stale val.npf
+        #persisted_cn = "简体中文全局标志";
+        Save(0);
+        // 2-arg WriteFile with Chinese text even under shift-jis encoding profile
+        WriteFile("note.txt", "两参数写入简体中文");
+        $read_back = ReadFile("note.txt");
+        WriteFile("echo.txt", $read_back);
+    } else {
+        WriteFile("reloaded.txt", #persisted_cn);
+    }
+}
+"#;
+        // Write with UTF-8 BOM so main.nss itself parses cleanly under encoding="shift-jis",
+        // while Save(0) and WriteFile/ReadFile execute under the shift-jis profile.
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{script}")).unwrap();
+
+        // Session 1: write non-CP932 global flag via Save(0) under shift-jis profile
+        {
+            let mut registry = AdapterRegistry::default();
+            register(&mut registry).unwrap();
+            let project = make_project(json!({
+                "entry": "main.nss",
+                "script_root": "nss",
+                "encoding": "shift-jis",
+                "canvas": [800, 600],
+                "font": "default",
+                "platform": 100
+            }));
+            let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+            install_test_font(&mut rt, "default", "");
+
+            let storage = rt.host.storage(ClientId(1)).unwrap();
+            settle_and_run(&mut rt, 200, false).expect("session 1");
+            let diag = diagnostics_json(&rt);
+            assert!(diag["error"].is_null(), "Save(0) must not fail on CN flags: {diag}");
+            assert!(rt.all_halted());
+
+            assert!(
+                storage.metadata(Mount::Save, "n2system-v1/common.json").unwrap().is_some(),
+                "canonical common.json must exist"
+            );
+            assert!(
+                storage.metadata(Mount::Save, "common/val.npf").unwrap().is_none(),
+                "stale common/val.npf must be removed when CP932 NPF encoding fails"
+            );
+
+            let echo_path = VfsPath::new(Mount::Save, "echo.txt").unwrap();
+            let echo_bytes = crysirror_resource::read_all(
+                storage.open_read(&echo_path).unwrap().as_ref(),
+                64 * 1024,
+            )
+            .unwrap();
+            assert_eq!(
+                resource::decode(&echo_bytes, "auto").unwrap().trim(),
+                "两参数写入简体中文"
+            );
+        }
+
+        // Session 2: fresh Runtime restores #persisted_cn cleanly from n2system-v1/common.json
+        {
+            let mut registry = AdapterRegistry::default();
+            register(&mut registry).unwrap();
+            let project = make_project(json!({
+                "entry": "main.nss",
+                "script_root": "nss",
+                "encoding": "auto",
+                "canvas": [800, 600],
+                "font": "default",
+                "platform": 100
+            }));
+            let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+            install_test_font(&mut rt, "default", "");
+
+            settle_and_run(&mut rt, 200, false).expect("session 2");
+            let diag = diagnostics_json(&rt);
+            assert!(diag["error"].is_null(), "session 2 error: {diag}");
+            assert!(rt.all_halted());
+
+            let storage = rt.host.storage(ClientId(1)).unwrap();
+            let reloaded_path = VfsPath::new(Mount::Save, "reloaded.txt").unwrap();
+            let reloaded_bytes = crysirror_resource::read_all(
+                storage.open_read(&reloaded_path).unwrap().as_ref(),
+                64 * 1024,
+            )
+            .unwrap();
+            assert_eq!(
+                resource::decode(&reloaded_bytes, "auto").unwrap().trim(),
+                "简体中文全局标志"
+            );
+        }
+    }
+
+    #[test]
+    fn tolerant_font_resolution_and_font_priority() {
+        let temp = TempDir::new("font-fallback");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+
+        let script = r#"
+chapter main
+{
+    // Uninstalled JP/CN/Windows font names and vertical '@' prefix must not bail
+    SetFont("Uninstalled Windows Gothic", 24, #FFFFFF, #000000, 500, AROUND);
+    SetFont("@黑体", 24, #FFFFFF, #000000, 700, NONE);
+    SetFont("game_jp", 24, #FFFFFF, #000000, 500, AROUND);
+    LoadFont("fc_main", "ＭＳ ゴシック", 24, #FFFFFF, #000000, "NORMAL", "AROUND", "ABC");
+    CreateText("txt", 10, 0, 0, 200, 40, "Hello");
+    WriteFile("font_ok.txt", "ok");
+}
+"#;
+        // Write with UTF-8 BOM so main.nss itself parses cleanly under encoding="shift-jis",
+        // while Save(0) and WriteFile/ReadFile execute under the shift-jis profile.
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "font_priority": true,
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "");
+        install_test_font(&mut rt, "game_jp", "");
+
+        settle_and_run(&mut rt, 200, false).expect("font fallback run");
+        let diag = diagnostics_json(&rt);
+        assert!(diag["error"].is_null(), "font fallback failed: {diag}");
+        assert_eq!(diag["font_priority"], json!(true));
+        assert!(rt.all_halted());
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        assert!(storage.metadata(Mount::Save, "font_ok.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn rtxtthk1_text_hook_end_to_end_preserves_markup_and_reports_diagnostics() {
+        let temp = TempDir::new("text-hook-e2e");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+
+        let hook_bytes = build_rtxtthk1(
+            TEXT_HOOK_FLAG_FONT_PRIORITY | TEXT_HOOK_FLAG_EXT_CJK,
+            &[("岡部", "冈部")],
+            &[("nss/main.nss#text001", "这是按区块ID翻译的中文对话。")],
+            &[
+                ("金属の空", "金属般的天空"),
+                ("メニュー項目", "菜单项目"),
+                ("確認タイトル", "确认标题"),
+                ("終了しますか？", "确定要退出吗？"),
+                ("バックログ行", "历史记录行"),
+            ],
+        );
+        let hook = Arc::new(RetromTextHook::parse(&hook_bytes).expect("parse RTXTTHK1"));
+
+        let script = r#"
+chapter main
+{
+    SetFont("ＭＳ ゴシック", 24, #FFFFFF, #000000, 500, AROUND);
+    CreateText("txt_item", 10, 0, 0, 300, 40, "メニュー項目");
+    CreateBacklog("bl", 20, 0, 0, 400, 200);
+    SetBacklog("バックログ行");
+
+    CreateWindow("box1", 30, 0, 0, 600, 120, false);
+    LoadText("main", "box1", "text001", 600, 120, 0, 0);
+    Request("@text001", Enter);
+    WaitText("@text001", 500);
+    Delete("@text001");
+
+    LoadText("main", "box1", "text002", 600, 120, 0, 0);
+    Request("@text002", Enter);
+    WaitText("@text002", 500);
+    Delete("@text002");
+
+    Message("確認タイトル", "終了しますか？", OKCANCEL);
+    WriteFile("hook_done.txt", "done");
+
+<PRE box1>
+[text001]
+<VOICE name="okabe" src="v01">オリジナルの日本語テキスト。<K>
+</PRE>
+
+<PRE box1>
+[text002]
+<FONT size=24><RUBY text=メタリック>金属</RUBY>の<SPAN>空</SPAN></FONT><WAIT time=10><P>
+</PRE>
+}
+"#;
+        // Write with UTF-8 BOM so main.nss itself parses cleanly under encoding="shift-jis",
+        // while Save(0) and WriteFile/ReadFile execute under the shift-jis profile.
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register_with_text_hook(&mut registry, Some(hook)).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(
+            &mut rt,
+            "default",
+            "岡部冈部这是按区块ID翻译的中文对话。金属の空金属般的天空メニュー項目菜单项目確認タイトル确认标题終了しますか？确定要退出吗？バックログ行历史记录行メタリックオリジナルの日本語テキスト。",
+        );
+
+        settle_and_run(&mut rt, 250, true).expect("text hook run");
+        let diag = diagnostics_json(&rt);
+        assert!(diag["error"].is_null(), "text hook run error: {diag}");
+        assert_eq!(diag["text_hook_loaded"], json!(true));
+        assert_eq!(diag["text_hook_active"], json!(true));
+        assert_eq!(diag["font_priority"], json!(true));
+        assert_eq!(diag["ext_cjk"], json!(true));
+        let hits = diag["text_hook_hits"].as_u64().unwrap_or(0);
+        assert!(
+            hits >= 6,
+            "expected >=6 text hook hits across CreateText/SetBacklog/LoadText(by_id+by_text)/Message(title+body), got {hits} (diag={diag})"
+        );
+        assert!(
+            rt.all_halted(),
+            "VM should finish after confirming Message dialog; diag={diag}, dialog_open={}, hook_done={}",
+            rt.host.engine.ui.dialogs.get(ClientId(1).0).is_some(),
+            rt.host.storage(ClientId(1)).unwrap().metadata(Mount::Save, "hook_done.txt").unwrap().is_some(),
+        );
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        assert!(storage.metadata(Mount::Save, "hook_done.txt").unwrap().is_some());
+    }
+}

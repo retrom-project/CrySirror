@@ -2,7 +2,7 @@
 // N2 markup policy follows NitroSharp Syntax/Markup/MarkupParser.cs e3869842
 // and legacy Text/Dialogue.cs 36701328 (MIT). Font measurement, group placement,
 // retained glyph coverage and reveal timing are shared CrySirror services.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use crysirror_core::service::TextMeasurement;
 use crysirror_text::grid::{
     CellCursor, CellGlyph, CellGroup, CellLayoutOptions, layout_cell_groups,
@@ -28,6 +28,7 @@ pub enum Part {
     Ruby(String, String, Style),
     Halt,
     NoBreak,
+    Wait(u64),
     Voice {
         character: String,
         source: String,
@@ -51,34 +52,85 @@ pub struct Page {
 }
 
 pub fn color(text: &str) -> Result<[u8; 4]> {
-    if let Ok(rgb) = u32::from_str_radix(text.trim_start_matches('#'), 16) {
-        return Ok([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255]);
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+            return Ok([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255]);
+        }
     }
-    Ok(match text.to_ascii_lowercase().as_str() {
+    Ok(match trimmed.to_ascii_lowercase().as_str() {
         "black" => [0, 0, 0, 255],
         "white" | "whited" => [255; 4],
-        "gray" => [128, 128, 128, 255],
+        "gray" | "grey" => [128, 128, 128, 255],
         "red" => [255, 0, 0, 255],
         "green" => [0, 128, 0, 255],
         "blue" => [0, 0, 255, 255],
         "yellow" => [255, 255, 0, 255],
+        "cyan" | "aqua" => [0, 255, 255, 255],
+        "magenta" | "fuchsia" => [255, 0, 255, 255],
+        "orange" => [255, 165, 0, 255],
+        "purple" => [128, 0, 128, 255],
+        "pink" => [255, 192, 203, 255],
         _ => bail!("N2System markup color {text}"),
     })
 }
+
 pub fn parse(markup: &str, style: Style) -> Result<Vec<Part>> {
+    parse_with_lookup(markup, style, &|_| None)
+}
+
+pub fn parse_with_lookup(
+    markup: &str,
+    style: Style,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<Part>> {
     ensure!(markup.len() <= 1024 * 1024, "N2System markup byte capacity");
     let mut parser = Parser {
         text: markup,
         at: 0,
         count: 0,
+        lookup,
     };
     parser.content(None, style, 0)
 }
+
 struct Parser<'a> {
     text: &'a str,
     at: usize,
     count: usize,
+    lookup: &'a dyn Fn(&str) -> Option<String>,
 }
+
+fn looks_like_markup_tag(rest: &str) -> Option<(usize, usize)> {
+    // Collapse accidental double `<<voice ...>` into `<voice ...>`.
+    let (prefix_skip, body_start) = if rest.starts_with("<<")
+        && rest
+            .as_bytes()
+            .get(2)
+            .is_some_and(|&b| b.is_ascii_alphabetic())
+    {
+        (1usize, 2usize)
+    } else {
+        (0usize, 1usize)
+    };
+    let tail_rel = rest[body_start..].find('>')?;
+    let inner = &rest[body_start..body_start + tail_rel];
+    if inner.is_empty() || inner.contains('\n') || inner.contains('\r') {
+        return None;
+    }
+    let first = inner.as_bytes()[0];
+    if first == b'/' || first == b'?' || first.is_ascii_alphabetic() {
+        Some((prefix_skip, body_start + tail_rel))
+    } else {
+        None
+    }
+}
+
 impl Parser<'_> {
     fn content(&mut self, end: Option<&str>, mut style: Style, depth: u32) -> Result<Vec<Part>> {
         ensure!(depth <= 64, "N2System markup nesting capacity");
@@ -110,9 +162,24 @@ impl Parser<'_> {
                 }
                 continue;
             }
-            let tail = rest.find('>').context("N2System unterminated markup tag")?;
-            let mut tag = &rest[1..tail];
-            self.at += tail + 1;
+            let Some((prefix_skip, close_at)) = looks_like_markup_tag(rest) else {
+                // Literal `<` inside emoticons such as `(>﹏<)` or stray angle brackets.
+                self.at += 1;
+                if let Some(Part::Text(prev, prev_style)) = parts.last_mut()
+                    && prev_style.font == style.font
+                    && prev_style.size == style.size
+                    && prev_style.color == style.color
+                    && prev_style.outline == style.outline
+                    && prev_style.bold == style.bold
+                {
+                    prev.push('<');
+                } else {
+                    parts.push(Part::Text("<".into(), style.clone()));
+                }
+                continue;
+            };
+            let mut tag = &rest[1 + prefix_skip..close_at];
+            self.at += close_at + 1;
             let closing = tag.starts_with('/');
             if closing {
                 tag = &tag[1..];
@@ -120,60 +187,69 @@ impl Parser<'_> {
             let split = tag.find(char::is_whitespace).unwrap_or(tag.len());
             let name = tag[..split].to_ascii_lowercase();
             if closing {
-                ensure!(
-                    end == Some(name.as_str()),
-                    "N2System mismatched markup closing tag {name}"
-                );
-                return Ok(parts);
+                if end == Some(name.as_str()) {
+                    return Ok(parts);
+                }
+                // Tolerate stray or crossed closing tags (e.g. orphan `</RUBY>`
+                // or `</FONT>` split across a blank-line page break).
+                continue;
+            }
+            // Handle fused `<Waittime=1000>` (missing space between `wait` and `time=`).
+            if let Some(ms_str) = name.strip_prefix("waittime=") {
+                let ms = ms_str.trim_matches('"').parse::<u64>().unwrap_or(0);
+                parts.push(Part::Wait(ms));
+                continue;
             }
             let attributes = attributes(&tag[split..])?;
             let old = style.clone();
             match name.as_str() {
                 "font" => {
                     if let Some(size) = attributes.get("size") {
-                        style.size = size.parse().context("N2System markup font size")?;
-                        ensure!(
-                            (1..=512).contains(&style.size),
-                            "N2System markup size range"
-                        );
+                        if let Ok(parsed) = size.parse::<u16>()
+                            && (1..=512).contains(&parsed)
+                        {
+                            style.size = parsed;
+                        }
                     }
                     if let Some(value) = attributes.get("incolor") {
-                        style.color = color(value)?;
+                        if let Ok(c) = color(value) {
+                            style.color = c;
+                        }
                     }
                     if let Some(value) = attributes.get("outcolor") {
-                        style.outline = Some(color(value)?);
+                        if let Ok(c) = color(value) {
+                            style.outline = Some(c);
+                        }
                     }
                     parts.extend(self.content(Some("font"), style.clone(), depth + 1)?);
                 }
                 "span" => {
-                    // Reference markup uses `value`; this game's scripts write
-                    // `SPAN size=0`. Size 0 leaves the inherited size untouched
-                    // (unverified against the native 407D40/46F1F0 parser).
-                    let size = attributes
-                        .get("value")
-                        .or_else(|| attributes.get("size"))
-                        .with_context(|| format!("N2System span size missing in tag {tag:?}"))?;
-                    let size: u16 = size.parse().context("N2System span size")?;
-                    if size != 0 {
-                        ensure!((1..=512).contains(&size), "N2System span size range");
+                    // Reference markup uses `value`; some scripts write `SPAN size=0`.
+                    // Size 0 leaves the inherited size untouched.
+                    if let Some(raw_size) = attributes.get("value").or_else(|| attributes.get("size"))
+                        && let Ok(size) = raw_size.parse::<u16>()
+                        && size != 0
+                        && (1..=512).contains(&size)
+                    {
                         style.size = size;
                     }
                     parts.extend(self.content(Some("span"), style.clone(), depth + 1)?);
                 }
                 "ruby" => {
-                    let reading = attributes
-                        .get("text")
-                        .context("N2System ruby reading missing")?
-                        .clone();
+                    let reading = attributes.get("text").cloned().unwrap_or_default();
                     let children = self.content(Some("ruby"), style.clone(), depth + 1)?;
                     let mut base = String::new();
+                    let mut trailing_controls = Vec::new();
                     for child in children {
                         match child {
                             Part::Text(text, _) => base.push_str(&text),
-                            _ => bail!("N2System ruby contains a control element"),
+                            other => trailing_controls.push(other),
                         }
                     }
-                    parts.push(Part::Ruby(base, reading, style.clone()));
+                    if !base.is_empty() || !reading.is_empty() {
+                        parts.push(Part::Ruby(base, reading, style.clone()));
+                    }
+                    parts.extend(trailing_controls);
                 }
                 "i" => {
                     if let Some(font) = &style.italic_font {
@@ -183,58 +259,111 @@ impl Parser<'_> {
                 }
                 "u" => parts.extend(self.content(Some("u"), style.clone(), depth + 1)?),
                 "br" => parts.push(Part::Text("\n".into(), style.clone())),
-                "k" => parts.push(Part::Halt),
+                "k" | "p" => parts.push(Part::Halt),
                 "?" => parts.push(Part::NoBreak),
-                "voice" => parts.push(Part::Voice {
-                    character: attributes
+                "wait" => {
+                    let ms = attributes
+                        .get("time")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    parts.push(Part::Wait(ms));
+                }
+                "value" => {
+                    if let Some(var_name) = attributes.get("name")
+                        && let Some(resolved) = (self.lookup)(var_name)
+                        && !resolved.is_empty()
+                    {
+                        parts.push(Part::Text(resolved, style.clone()));
+                    }
+                }
+                "voice" => {
+                    let character = attributes
                         .get("name")
-                        .context("N2System voice name missing")?
-                        .clone(),
-                    source: attributes
-                        .get("src")
-                        .context("N2System voice source missing")?
-                        .clone(),
-                    stop: attributes.get("mode").is_some_and(|m| m == "off"),
-                }),
+                        .or_else(|| attributes.get("names"))
+                        .cloned()
+                        .unwrap_or_default();
+                    let source = attributes.get("src").cloned().unwrap_or_default();
+                    let stop = attributes.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("off"));
+                    if !character.is_empty() || !source.is_empty() || stop {
+                        parts.push(Part::Voice {
+                            character,
+                            source,
+                            stop,
+                        });
+                    }
+                }
                 "pre" => {
                     let rest = &self.text[self.at..];
-                    let closing = rest
-                        .to_ascii_lowercase()
-                        .find("</pre>")
-                        .context("N2System unclosed markup PRE")?;
-                    parts.push(Part::Text(rest[..closing].into(), style.clone()));
-                    self.at += closing + 6;
+                    if let Some(closing) = rest.to_ascii_lowercase().find("</pre>") {
+                        parts.push(Part::Text(rest[..closing].into(), style.clone()));
+                        self.at += closing + 6;
+                    } else {
+                        parts.push(Part::Text(rest.into(), style.clone()));
+                        self.at = self.text.len();
+                    }
                 }
-                _ => bail!("N2System unknown markup tag {name}"),
+                _ => {
+                    // Ignore unknown/unrecognized inline control tags safely rather
+                    // than aborting dialogue playback.
+                }
             }
             style = old;
         }
-        ensure!(end.is_none(), "N2System unclosed markup element");
+        // Auto-close any unclosed formatting element at chunk boundary (e.g. `<FONT>`
+        // spanning across a blank-line dialogue page split).
         Ok(parts)
     }
 }
+
+fn next_attribute_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let key_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > key_start && bytes.get(j) == Some(&b'=') {
+                return Some(i);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn attributes(mut text: &str) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     while !text.trim().is_empty() {
         text = text.trim_start();
-        let equal = text
-            .find('=')
-            .context("N2System markup attribute missing '='")?;
+        let Some(equal) = text.find('=') else {
+            break;
+        };
         let key = text[..equal].trim().to_ascii_lowercase();
         text = text[equal + 1..].trim_start();
         let (value, rest) = if let Some(quoted) = text.strip_prefix('"') {
-            let end = quoted
-                .find('"')
-                .context("N2System unterminated markup attribute")?;
-            (&quoted[..end], &quoted[end + 1..])
+            if let Some(end) = quoted.find('"') {
+                (&quoted[..end], &quoted[end + 1..])
+            } else {
+                (quoted, "")
+            }
         } else {
-            let end = text.find(char::is_whitespace).unwrap_or(text.len());
-            (&text[..end], &text[end..])
+            // Allow unquoted attribute values containing spaces (e.g.
+            // `<RUBY text=Ｒｏｍａｎｔｉｃ Ｐｏｗｅｒ>`) by consuming up to
+            // the next `key=` attribute start or the end of the tag.
+            let end = next_attribute_start(text).unwrap_or(text.len());
+            (text[..end].trim_end(), &text[end..])
         };
-        ensure!(
-            out.len() < 32 && !key.is_empty() && out.insert(key, value.into()).is_none(),
-            "N2System duplicate/excess markup attributes"
-        );
+        if out.len() < 32 && !key.is_empty() {
+            out.entry(key).or_insert_with(|| value.into());
+        }
         text = rest;
     }
     Ok(out)
@@ -354,7 +483,7 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
                 text.push_str(base);
                 max_size = max_size.max(i32::from(style.size));
             }
-            Part::Voice { .. } | Part::Halt => {}
+            Part::Voice { .. } | Part::Halt | Part::Wait(_) => {}
         }
         ensure!(styles.len() <= 65536, "N2System positioned glyph capacity");
     }

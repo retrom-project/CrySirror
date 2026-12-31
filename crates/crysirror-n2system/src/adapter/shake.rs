@@ -8,17 +8,39 @@ use crysirror_scene::{
     animation::SteppedAlternation,
     layer::{Easing, ExternalMotionStamp, MotionStatus},
 };
-const DRIVER: u32 = 0x4e32_5348;
+pub(super) const DRIVER: u32 = 0x4e32_5348;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ShakeSpec {
+    pub start: [i32; 2],
+    pub end: [i32; 2],
+    pub frames: u32,
+    pub unit: u32,
+    pub interval: u32,
+    pub easing: Easing,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
 
 pub(super) struct Preparing {
     targets: Vec<u32>,
     task: Task<SteppedAlternation>,
+    spec: ShakeSpec,
     bytes: usize,
     duration: u64,
 }
 pub(super) struct Shake {
-    clock: SteppedAlternation,
-    stamp: ExternalMotionStamp,
+    pub(super) clock: SteppedAlternation,
+    pub(super) stamp: ExternalMotionStamp,
+    pub(super) spec: ShakeSpec,
+    pub(super) started_ms: u64,
+}
+impl Shake {
+    pub(super) fn snapshot(&self, now: u64) -> ShakeSpec {
+        let mut spec = self.spec.clone();
+        spec.elapsed_ms = now.saturating_sub(self.started_ms);
+        spec
+    }
 }
 impl N2SystemVm {
     fn shake_easing(args: &Arguments<'_>) -> Result<Easing> {
@@ -26,10 +48,9 @@ impl N2SystemVm {
         // Native44D8F0 adds the first byte twice. Unknown spellings explicitly
         // select its linear table; quoted spellings have separate equal routes.
         let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(&value);
-        ensure!(
-            !errors && bytes.len() <= 4096,
-            "N2System shake easing encoding/length"
-        );
+        if errors || bytes.len() > 4096 {
+            return Ok(serde_json::from_value(json!("linear"))?);
+        }
         let hash: u32 = bytes.iter().copied().map(u32::from).sum::<u32>()
             + bytes.first().copied().map_or(0, u32::from);
         let value = match hash {
@@ -136,6 +157,15 @@ impl N2SystemVm {
             let end = unpack(packed_end);
             let interval = (1_000_000. / (f64::from(frequency) * 60.)).trunc() as u32;
             let easing = Self::shake_easing(args)?;
+            let spec = ShakeSpec {
+                start,
+                end,
+                frames: frames as u32,
+                unit: 16,
+                interval,
+                easing,
+                elapsed_ms: 0,
+            };
             let task = match self.pool.as_ref().unwrap().spawn(move |cancel| {
                 SteppedAlternation::new(start, end, frames as u32, 16, interval, easing, &|| {
                     cancel.check()
@@ -148,6 +178,7 @@ impl N2SystemVm {
             state.shake_preparation = Some(Preparing {
                 targets,
                 task,
+                spec,
                 bytes,
                 duration,
             });
@@ -197,23 +228,28 @@ impl N2SystemVm {
                 Shake {
                     clock: clock.clone(),
                     stamp,
+                    spec: prepared.spec.clone(),
+                    started_ms: now,
                 },
             );
         }
-        let wait = args.value(8);
-        let until = match wait {
-            Value::Boolean(true) => Some(None),
-            Value::String(s) if s.eq_ignore_ascii_case("true") => Some(None),
-            Value::Null | Value::Boolean(false) => None,
-            Value::String(s)
-                if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("null") =>
-            {
-                None
+        let until = if args.len() > 8 {
+            match args.value(8) {
+                Value::Boolean(true) => Some(None),
+                Value::String(s) if s.eq_ignore_ascii_case("true") => Some(None),
+                Value::Null | Value::Boolean(false) => None,
+                Value::String(s)
+                    if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("null") =>
+                {
+                    None
+                }
+                _ => {
+                    let delay = args.time(8)?;
+                    (delay > 0).then(|| Some(now.saturating_add(delay)))
+                }
             }
-            _ => {
-                let delay = args.time(8)?;
-                (delay > 0).then(|| Some(now.saturating_add(delay)))
-            }
+        } else {
+            None
         };
         if let Some(until) = until {
             state.wait = Wait::Shakes {

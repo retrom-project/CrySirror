@@ -68,10 +68,10 @@ pub mod xor_recovery;
 pub use context::{DecodeContext, DecodeLimits, PipelineRules, PipelineSelector};
 #[cfg(feature = "full-resource")]
 pub use crypto::rsa_public_decrypt;
+#[cfg(any(feature = "full-resource", feature = "aes"))]
+pub use crypto::{aes256_cbc_decrypt, aes_cbc_decrypt};
 #[cfg(feature = "full-resource")]
-pub use crypto::{
-    aes256_cbc_decrypt, aes_cbc_decrypt, blowfish_le_decrypt, blowfish_le_encrypt,
-};
+pub use crypto::{blowfish_le_decrypt, blowfish_le_encrypt};
 pub use crypto::{md5_with_iv, rc4_crypt};
 pub use file::{DecodedFile, DependencyResolver, FileFormat, FileKind, FileRegistry};
 pub use io::{concat, read_all, read_exact_at, subrange, AssetIo};

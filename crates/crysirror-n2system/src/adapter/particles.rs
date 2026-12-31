@@ -10,7 +10,7 @@
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     Rain,
     Drop,
@@ -31,7 +31,8 @@ impl Kind {
         })
     }
 }
-struct Particle {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Particle {
     from: [i32; 2],
     to: [i32; 2],
     points: i32,
@@ -54,6 +55,14 @@ impl Particle {
         ]
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ParticlesCp {
+    pub kind: Kind,
+    pub size: [u32; 2],
+    pub particles: Vec<Particle>,
+    pub sprite: Option<(String, [u32; 2])>,
+    pub lookup_angle: i32,
+}
 pub(super) struct Particles {
     kind: Kind,
     size: [u32; 2],
@@ -62,6 +71,28 @@ pub(super) struct Particles {
     last: u64,
     job: Option<ImageJob>,
     lookup_angle: i32,
+}
+impl Particles {
+    pub(super) fn snapshot(&self) -> ParticlesCp {
+        ParticlesCp {
+            kind: self.kind,
+            size: self.size,
+            particles: self.particles.clone(),
+            sprite: self.sprite.clone(),
+            lookup_angle: self.lookup_angle,
+        }
+    }
+    pub(super) fn from_cp(cp: ParticlesCp) -> Self {
+        Self {
+            kind: cp.kind,
+            size: cp.size,
+            particles: cp.particles,
+            sprite: cp.sprite,
+            last: 0,
+            job: None,
+            lookup_angle: cp.lookup_angle,
+        }
+    }
 }
 pub(super) struct Rng(u64);
 impl Rng {

@@ -3,6 +3,59 @@ use super::*;
 use crate::text::{self, Page, Part};
 
 impl N2SystemVm {
+    /// Resolve a requested N2System font family cleanly against the host
+    /// `FontLibrary`. When `font_priority` is active (from config or active
+    /// `RTXTTHK1` hook), prefers the host CJK default (`"default"`) ahead of
+    /// game-bundled JP-only faces so Chinese text never renders tofu. Never
+    /// bails on uninstalled Windows/JP/CN font names.
+    pub(super) fn resolve_font(&self, requested: &str) -> Result<String> {
+        let priority = self.effective_font_priority();
+        let library = self.fonts.as_ref().unwrap();
+        if priority {
+            if let Some(default_font) = library.resolve_alias("default")? {
+                return Ok(default_font);
+            }
+            return Ok(self.config.font.clone());
+        }
+        let clean = requested.trim().trim_start_matches('@').trim();
+        if !clean.is_empty()
+            && let Some(resolved) = library.resolve_alias(clean)?
+        {
+            return Ok(resolved);
+        }
+        if !self.style.font.is_empty()
+            && let Some(resolved) = library.resolve_alias(&self.style.font)?
+        {
+            return Ok(resolved);
+        }
+        if let Some(default_font) = library.resolve_alias("default")? {
+            return Ok(default_font);
+        }
+        Ok(if !self.style.font.is_empty() {
+            self.style.font.clone()
+        } else {
+            self.config.font.clone()
+        })
+    }
+
+    fn lookup_markup_value(&self, var_name: &str) -> Option<String> {
+        let trimmed = var_name.trim();
+        let (flag, key) = if let Some(rest) = trimmed.strip_prefix('#') {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('$') {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        };
+        let table = if flag {
+            &self.machine.flags
+        } else {
+            &self.machine.variables
+        };
+        let value = table.get(key)?;
+        value.string().ok()
+    }
+
     pub(super) fn native_text(
         &mut self,
         host: &mut dyn HostServices,
@@ -18,25 +71,7 @@ impl N2SystemVm {
                 let requested = args.string(0)?;
                 if !requested.is_empty() {
                     style.vertical_glyphs = requested.starts_with('@');
-                    style.font = self
-                        .fonts
-                        .as_ref()
-                        .unwrap()
-                        .resolve_alias(requested.trim_start_matches('@'))?
-                        // The native Windows font mapper substitutes missing
-                        // MS faces. Portable hosts retain their selected CJK
-                        // default rather than treating that substitution as a
-                        // malformed script or distributing Microsoft fonts.
-                        .or_else(|| {
-                            requested
-                                .trim_start_matches('@')
-                                .replace(' ', "")
-                                .starts_with("ＭＳ")
-                                .then(|| self.style.font.clone())
-                        })
-                        .with_context(|| {
-                            format!("N2System font family not installed: {requested}")
-                        })?;
+                    style.font = self.resolve_font(&requested)?;
                 }
                 let size = args.integer(1)?;
                 ensure!((1..=512).contains(&size), "N2System font size range");
@@ -50,7 +85,7 @@ impl N2SystemVm {
                 } else {
                     None
                 };
-                style.bold = matches!(args.value(4),Value::Number(n) if *n>=700.);
+                style.bold = matches!(args.value(4), Value::Number(n) if *n >= 700.);
                 self.style = style;
             }
             Builtin::CreateWindow => {
@@ -80,20 +115,24 @@ impl N2SystemVm {
                     Ok(n as u32)
                 };
                 let bounds = [dimension(4, 0)?, dimension(5, 1)?];
-                let parts = text::parse(&args.string(6)?, self.style.clone())?;
-                ensure!(
-                    parts
-                        .iter()
-                        .all(|p| matches!(p, Part::Text(..) | Part::Ruby(..))),
-                    "N2System CreateText requires a text segment without dialogue controls"
-                );
+                let raw_text = args.string(6)?;
+                let translated = self
+                    .translate_markup(&raw_text, Some(&call.module), None, None, None)
+                    .unwrap_or(raw_text);
+                let parts = text::parse_with_lookup(&translated, self.style.clone(), &|name| {
+                    self.lookup_markup_value(name)
+                })?;
+                let visible_parts: Vec<Part> = parts
+                    .into_iter()
+                    .filter(|p| matches!(p, Part::Text(..) | Part::Ruby(..)))
+                    .collect();
                 let id = self.visual(host, current, args, json!({"kind":"group"}), bounds, None)?;
-                let shown = parts.len();
+                let shown = visible_parts.len();
                 self.pages.insert(
                     id,
                     Page {
                         vertical_glyphs: self.style.vertical_glyphs,
-                        parts,
+                        parts: visible_parts,
                         bounds,
                         spacing: [0, 0],
                         margin: [0, 15],
@@ -112,8 +151,24 @@ impl N2SystemVm {
             Builtin::LoadText => {
                 let routine = args.string(0)?;
                 let window = args.string(1)?;
-                let name = args.string(2)?;
-                let name = name.trim_start_matches('@');
+                let is_six_arg = args.len() == 6;
+                let (block_filter, w, h, spacing_x, spacing_y) = if is_six_arg {
+                    (
+                        None,
+                        args.integer(2)?,
+                        args.integer(3)?,
+                        args.integer(4)?,
+                        args.integer(5)?,
+                    )
+                } else {
+                    (
+                        Some(args.string(2)?.trim_start_matches('@').to_owned()),
+                        args.integer(3)?,
+                        args.integer(4)?,
+                        args.integer(5)?,
+                        args.integer(6)?,
+                    )
+                };
                 let module = state
                     .thread
                     .frames
@@ -126,20 +181,27 @@ impl N2SystemVm {
                             .filter(|m| m.routines.contains_key(&routine))
                             .map(|_| frame.module.clone())
                     })
-                    .context("N2System dialogue owning routine not on the call stack")?;
-                let block = self.machine.modules[&module].routines[&routine]
-                    .blocks
-                    .get(name)
-                    .context("N2System dialogue block not found")?
-                    .clone();
+                    .or_else(|| {
+                        self.machine
+                            .modules
+                            .iter()
+                            .find(|(_, m)| m.routines.contains_key(&routine))
+                            .map(|(m, _)| m.clone())
+                    });
+                let Some(module) = module else {
+                    if is_six_arg {
+                        // Legacy 6-arg LoadText called with placeholder/inactive routine name.
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    }
+                    bail!("N2System dialogue owning routine not found: {routine}");
+                };
                 let parent = self
                     .query(current, &window)?
                     .first()
                     .copied()
                     .context("N2System dialogue box not found")?;
                 let extent = self.entities.nodes[&parent].size;
-                let w = args.integer(3)?;
-                let h = args.integer(4)?;
                 let bounds = [
                     if w > 0 { w as u32 } else { extent[0] as u32 },
                     if h > 0 { h as u32 } else { extent[1] as u32 },
@@ -148,56 +210,96 @@ impl N2SystemVm {
                     bounds.iter().all(|n| (1..=16384).contains(n)),
                     "N2System dialogue page bounds"
                 );
-                if let Some(old) = self.entities.child(parent, name) {
-                    self.destroy(host, old)?;
-                }
-                let id = self.entities.add(
-                    name.into(),
-                    Some(parent),
-                    Kind::Visual,
-                    bounds.map(|n| n as f32),
-                )?;
-                self.entities.alias(id, name.into())?;
+                let target_blocks: Vec<(String, crate::program::Block)> =
+                    if let Some(name) = block_filter {
+                        let block = self.machine.modules[&module].routines[&routine]
+                            .blocks
+                            .get(&name)
+                            .context("N2System dialogue block not found")?
+                            .clone();
+                        vec![(name, block)]
+                    } else {
+                        let want_win = window.trim_start_matches('@');
+                        self.machine.modules[&module].routines[&routine]
+                            .blocks
+                            .iter()
+                            .filter(|(_, b)| {
+                                b.window.trim_start_matches('@').eq_ignore_ascii_case(want_win)
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    };
                 let order = self.layer(host, parent)?["order"][0]
                     .as_i64()
                     .context("N2System dialogue box draw order")?
                     as i32;
-                let render_parent = self.entities.render_parent(id)?;
-                let x =
-                    self.native_position(host, id, &Value::Number(0.), 0., bounds[0] as f32, 0)?;
-                let y =
-                    self.native_position(host, id, &Value::Number(0.), 0., bounds[1] as f32, 1)?;
-                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":render_parent,"rect":[x,y,bounds[0],bounds[1]],"order":[order,1],"paint":{"kind":"group"}}})],vec![])?;
-                ensure!(
-                    self.threads.len() < 255,
-                    "N2System dialogue thread capacity"
-                );
-                let thread_id = self.entities.root(format!("dialogue:{name}"))?;
-                self.submit(host, vec![self.entity_group(thread_id)?], vec![])?;
-                let mut execution =
-                    Execution::new(self.machine.start(&module, Some(&block.entry), routine)?);
-                execution.page = Some(id);
-                execution.thread.scopes = state.thread.inherited_scopes()?;
-                execution.interrupt = state.interrupt;
-                execution.enabled = false;
-                execution.retire_when_done = true;
-                self.threads.insert(thread_id, execution);
-                self.pages.insert(
-                    id,
-                    Page {
-                        vertical_glyphs: self.style.vertical_glyphs,
-                        parts: Vec::new(),
-                        bounds,
-                        spacing: [args.integer(5)?, args.integer(6)?],
-                        margin: [0, 10],
-                        shown: 0,
-                        disable_animation: false,
-                        line_read: false,
-                        thread: Some(thread_id),
-                        order,
-                        revision: 1,
-                    },
-                );
+                for (name, block) in target_blocks {
+                    if let Some(old) = self.entities.child(parent, &name) {
+                        self.destroy(host, old)?;
+                    }
+                    let id = self.entities.add(
+                        name.clone(),
+                        Some(parent),
+                        Kind::Visual,
+                        bounds.map(|n| n as f32),
+                    )?;
+                    self.entities.alias(id, name.clone())?;
+                    let render_parent = self.entities.render_parent(id)?;
+                    let x = self.native_position(
+                        host,
+                        id,
+                        &Value::Number(0.),
+                        0.,
+                        bounds[0] as f32,
+                        0,
+                    )?;
+                    let y = self.native_position(
+                        host,
+                        id,
+                        &Value::Number(0.),
+                        0.,
+                        bounds[1] as f32,
+                        1,
+                    )?;
+                    self.submit(
+                        host,
+                        vec![json!({"op":"put","layer":{"id":id,"parent":render_parent,"rect":[x,y,bounds[0],bounds[1]],"order":[order,1],"paint":{"kind":"group"}}})],
+                        vec![],
+                    )?;
+                    ensure!(
+                        self.threads.len() < 255,
+                        "N2System dialogue thread capacity"
+                    );
+                    let thread_id = self.entities.root(format!("dialogue:{name}"))?;
+                    self.submit(host, vec![self.entity_group(thread_id)?], vec![])?;
+                    let mut execution = Execution::new(self.machine.start(
+                        &module,
+                        Some(&block.entry),
+                        routine.clone(),
+                    )?);
+                    execution.page = Some(id);
+                    execution.thread.scopes = state.thread.inherited_scopes()?;
+                    execution.interrupt = state.interrupt;
+                    execution.enabled = false;
+                    execution.retire_when_done = true;
+                    self.threads.insert(thread_id, execution);
+                    self.pages.insert(
+                        id,
+                        Page {
+                            vertical_glyphs: self.style.vertical_glyphs,
+                            parts: Vec::new(),
+                            bounds,
+                            spacing: [spacing_x, spacing_y],
+                            margin: [0, 10],
+                            shown: 0,
+                            disable_animation: false,
+                            line_read: false,
+                            thread: Some(thread_id),
+                            order,
+                            revision: 1,
+                        },
+                    );
+                }
             }
             Builtin::WaitText => {
                 let ids = self.query(current, &args.string(0)?)?;
@@ -216,6 +318,7 @@ impl N2SystemVm {
         self.machine.complete(&mut state.thread, Value::Null)?;
         Ok(true)
     }
+
     pub(super) fn clear_text(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
         self.text_fades.remove(&id);
         let page = self
@@ -238,11 +341,15 @@ impl N2SystemVm {
         )?;
         Ok(())
     }
+
     pub(super) fn append_text(
         &mut self,
         host: &mut dyn HostServices,
         id: u32,
         markup: &str,
+        module: Option<&str>,
+        block: Option<&str>,
+        line: u32,
     ) -> Result<()> {
         let mut style = self.style.clone();
         style.vertical_glyphs = self
@@ -250,7 +357,19 @@ impl N2SystemVm {
             .get(&id)
             .context("N2System missing dialogue page")?
             .vertical_glyphs;
-        let parts = text::parse(markup, style)?;
+        let chunk_idx = self.pages.get(&id).map_or(0, |p| p.parts.len());
+        let effective_markup = self
+            .translate_markup(
+                markup,
+                module,
+                block,
+                Some(chunk_idx),
+                (line > 0).then_some(line),
+            )
+            .unwrap_or_else(|| markup.to_owned());
+        let parts = text::parse_with_lookup(&effective_markup, style, &|name| {
+            self.lookup_markup_value(name)
+        })?;
         let page = self
             .pages
             .get_mut(&id)
@@ -264,6 +383,7 @@ impl N2SystemVm {
         self.advance_text(host, id)?;
         Ok(())
     }
+
     fn advance_text(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
         let mut voices = Vec::new();
         let mut logged = String::new();
@@ -275,6 +395,10 @@ impl N2SystemVm {
             page.shown += 1;
             match part {
                 Part::Halt => break,
+                Part::Wait(_) => {
+                    // Inline `<WAIT time=N>` / `<Waittime=N>` pauses are
+                    // consumed smoothly without stalling dialogue reveal.
+                }
                 Part::Voice {
                     character,
                     source,
@@ -302,10 +426,13 @@ impl N2SystemVm {
                     },
                 )?;
             }
-            if stop {
+            if stop || source.is_empty() {
                 continue;
             }
-            let source = resource::resolve(self.catalog.as_ref().unwrap(), &source)?;
+            let Ok(source) = self.resolve_asset(&source) else {
+                log::warn!("N2System voice asset unavailable: {source:?}");
+                continue;
+            };
             let channel = if let Some(id) = self.voices.get(&character) {
                 *id
             } else {
@@ -344,6 +471,7 @@ impl N2SystemVm {
         }
         Ok(())
     }
+
     pub(super) fn publish_text(
         &mut self,
         host: &mut dyn HostServices,
@@ -374,6 +502,7 @@ impl N2SystemVm {
         self.begin_text_fade(host, id, paint, layout.reveal_positions, initial, instant)?;
         Ok(())
     }
+
     pub(super) fn poll_text_layout(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let ids: Vec<_> = self.text_jobs.keys().copied().collect();
         for id in ids {
@@ -426,8 +555,8 @@ impl N2SystemVm {
                 AudioPreparePhase::Ready => host.release_audio(self.client, ticket)?,
                 AudioPreparePhase::Failed => {
                     host.release_audio(self.client, ticket)?;
-                    bail!(
-                        "N2System dialogue voice: {}",
+                    log::warn!(
+                        "N2System dialogue voice failed: {}",
                         status.error.unwrap_or_default()
                     );
                 }
@@ -436,6 +565,7 @@ impl N2SystemVm {
         self.voice_tickets = pending;
         Ok(())
     }
+
     pub(super) fn update_text_input(
         &mut self,
         host: &mut dyn HostServices,

@@ -1,15 +1,71 @@
 // SPDX-License-Identifier: MPL-2.0
-//! ADR 0104 slot checkpoint, stage 1: capture and validation. A checkpoint is a
-//! CrySirror file (`n2system-v1/slots/NNNN.json`), never an original NPF slot.
-//! It records script, identity, retained-layer, text and backlog state at the
-//! instant `Save` completes. Runtime-generated bitmaps have no path-addressable
-//! source, so a scene containing them is rejected rather than written lossy.
+//! ADR 0104 slot checkpoint, stage 2: full scene & runtime-bitmap capture and
+//! validation. A checkpoint is a CrySirror file (`n2system-v1/slots/NNNN.json`),
+//! never an original NPF slot. It records script, identity, retained-layer,
+//! text, backlog, interactive widgets, effects, and runtime-generated bitmaps
+//! at the instant `Save` completes.
 use super::*;
+use crysirror_core::image_processing::ImageResource;
+use crysirror_scene::animation::ScalarTween;
+use crysirror_scene::layer::render_target::RenderTargetSpec;
 
 pub(super) const FORMAT: &str = "n2system-slot";
 pub(super) const SCHEMA: u32 = 1;
 const MAX_THREADS: usize = 4096;
 const MAX_ENTITIES: usize = 65536;
+const MAX_EMBEDDED_IMAGES: usize = 512;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct TweenCp {
+    pub start: f32,
+    pub end: f32,
+    pub elapsed_ms: u64,
+    pub duration_ms: u64,
+    pub easing: crysirror_scene::layer::Easing,
+}
+impl TweenCp {
+    pub(super) fn capture(tween: &ScalarTween, now: u64) -> Self {
+        Self {
+            start: tween.start,
+            end: tween.end,
+            elapsed_ms: now.saturating_sub(tween.started_ms),
+            duration_ms: tween.duration_ms,
+            easing: tween.easing,
+        }
+    }
+    pub(super) fn restore(&self, now: u64) -> Result<ScalarTween> {
+        rebase_tween_from(
+            self.start,
+            self.end,
+            self.elapsed_ms,
+            self.duration_ms,
+            self.easing,
+            now,
+        )
+    }
+}
+
+pub(super) fn rebase_tween_from(
+    start: f32,
+    end: f32,
+    elapsed_ms: u64,
+    duration_ms: u64,
+    easing: crysirror_scene::layer::Easing,
+    now: u64,
+) -> Result<ScalarTween> {
+    if elapsed_ms >= duration_ms {
+        return ScalarTween::new(end, end, now, 0, easing);
+    }
+    if now >= elapsed_ms {
+        ScalarTween::new(start, end, now - elapsed_ms, duration_ms, easing)
+    } else {
+        // Fresh session clock `now` is smaller than original elapsed time;
+        // sample at the exact capture instant and continue smoothly over the remaining duration.
+        let synthetic = ScalarTween::new(start, end, 0, duration_ms, easing)?;
+        let current = synthetic.sample(elapsed_ms);
+        ScalarTween::new(current, end, now, duration_ms - elapsed_ms, easing)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum WaitCp {
@@ -104,8 +160,13 @@ impl WaitCp {
                         Ok(match p.as_str() {
                             "x" => "x",
                             "y" => "y",
+                            "z" => "z",
                             "scale_x" => "scale_x",
                             "scale_y" => "scale_y",
+                            "scale_z" => "scale_z",
+                            "rotation_x" => "rotation_x",
+                            "rotation_y" => "rotation_y",
+                            "rotation_z" => "rotation_z",
                             "opacity" => "opacity",
                             other => bail!("N2System checkpoint wait property {other:?}"),
                         })
@@ -138,6 +199,7 @@ impl WaitCp {
         })
     }
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ThreadCp {
     pub id: u32,
@@ -147,6 +209,10 @@ pub(super) struct ThreadCp {
     pub enabled: bool,
     pub page: Option<u32>,
     pub dialog: Option<u32>,
+    #[serde(default)]
+    pub interrupt: bool,
+    #[serde(default)]
+    pub retire_when_done: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct EntityCp {
@@ -170,6 +236,29 @@ pub(super) struct SoundCp {
     #[serde(default)]
     pub stereo_effect: Option<crysirror_core::service::StereoEffectSpec>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PlainEffectCp {
+    pub passive: bool,
+    pub color: Option<graphics::ColorEffect>,
+    pub rebuild_view: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct MaskTrackCp {
+    pub progress: TweenCp,
+    pub asset: String,
+    pub feather: f32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PathTrackCp {
+    pub segments: Vec<crysirror_scene::animation::CubicBezierPath>,
+    pub progress: TweenCp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct EmbeddedImageCp {
+    pub size: [u32; 2],
+    pub png_base64: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct SlotCheckpoint {
     pub format: String,
@@ -195,7 +284,83 @@ pub(super) struct SlotCheckpoint {
     pub choices: BTreeMap<u32, ChoiceCp>,
     pub sounds: BTreeMap<u32, SoundCp>,
     pub style: crate::text::Style,
+    // --- Stage 2 extensions (all #[serde(default)] for schema 1 compatibility) ---
+    #[serde(default)]
+    pub scrollbars: BTreeMap<u32, scrollbar::Scrollbar>,
+    #[serde(default)]
+    pub cameras: BTreeMap<u32, camera::CameraCp>,
+    #[serde(default)]
+    pub blurs: BTreeMap<u32, blur::BlurCp>,
+    #[serde(default)]
+    pub cubes: BTreeMap<u32, cube::CubeCp>,
+    #[serde(default)]
+    pub backlogs: BTreeMap<u32, backlog::BacklogCp>,
+    #[serde(default)]
+    pub shakes: BTreeMap<u32, shake::ShakeSpec>,
+    #[serde(default)]
+    pub paths: BTreeMap<u32, PathTrackCp>,
+    #[serde(default)]
+    pub mask_transitions: BTreeMap<u32, MaskTrackCp>,
+    #[serde(default)]
+    pub alpha_masks: BTreeMap<u32, String>,
+    #[serde(default)]
+    pub stencils: BTreeMap<u32, [f32; 2]>,
+    #[serde(default)]
+    pub rgba_masks: BTreeSet<u32>,
+    #[serde(default)]
+    pub surfaces: BTreeMap<u32, RenderTargetSpec>,
+    #[serde(default)]
+    pub effects: BTreeMap<u32, PlainEffectCp>,
+    #[serde(default)]
+    pub ripples: BTreeMap<u32, ripple::RippleCp>,
+    #[serde(default)]
+    pub lenses: BTreeMap<u32, lens::LensCp>,
+    #[serde(default)]
+    pub particles: BTreeMap<u32, particles::ParticlesCp>,
+    #[serde(default)]
+    pub movies: BTreeMap<u32, media::Movie>,
+    #[serde(default)]
+    pub frame_animations: BTreeMap<u32, frame_animation::Animation>,
+    #[serde(default)]
+    pub shades: BTreeMap<u32, shade::ShadeCp>,
+    #[serde(default)]
+    pub captured_images: BTreeMap<u32, String>,
+    #[serde(default)]
+    pub animation_image_leases: BTreeMap<u32, Vec<String>>,
+    #[serde(default)]
+    pub framed_images: BTreeSet<u32>,
+    #[serde(default)]
+    pub bitmap_formats: BTreeMap<u32, bitmap_read::BitmapFormat>,
+    #[serde(default)]
+    pub shortcuts: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub hidden_for_text: BTreeSet<u32>,
+    #[serde(default)]
+    pub history_newline: bool,
+    #[serde(default)]
+    pub interrupt: Option<u32>,
+    #[serde(default)]
+    pub fullscreen: Option<bool>,
+    #[serde(default)]
+    pub video_hold: Option<String>,
+    #[serde(default)]
+    pub stencil_plane_ids: BTreeSet<u32>,
+    #[serde(default)]
+    pub stencil_bitmap_ids: BTreeSet<u32>,
+    #[serde(default)]
+    pub tone_backup_ids: BTreeSet<u32>,
+    #[serde(default)]
+    pub embedded_images: BTreeMap<String, EmbeddedImageCp>,
 }
+
+/// Checkpoint payload plus raw runtime `ImageResource` leases captured
+/// synchronously on the VM thread; PNG + base64 encoding runs off the VM thread
+/// in `storage.rs`.
+pub(super) struct PendingCheckpoint {
+    pub checkpoint: SlotCheckpoint,
+    pub images: Vec<(String, Arc<dyn ImageResource>)>,
+}
+
 impl SlotCheckpoint {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -207,15 +372,29 @@ impl SlotCheckpoint {
                 && self.threads.len() <= MAX_THREADS
                 && self.entities.len() <= MAX_ENTITIES
                 && self.modules.len() <= 4096
-                && self.history.len() <= 1 << 20,
+                && self.history.len() <= 1 << 20
+                && self.embedded_images.len() <= MAX_EMBEDDED_IMAGES,
             "N2System slot checkpoint counts"
         );
         for name in &self.modules {
             vm::module_name(name)?;
         }
         for sound in self.sounds.values() {
-            if let Some(spec) = sound.echo { spec.validate()?; }
-            if let Some(spec) = sound.stereo_effect { spec.validate()?; }
+            if let Some(spec) = sound.echo {
+                spec.validate()?;
+            }
+            if let Some(spec) = sound.stereo_effect {
+                spec.validate()?;
+            }
+        }
+        for spec in self.surfaces.values() {
+            spec.validate()?;
+        }
+        for img in self.embedded_images.values() {
+            ensure!(
+                img.size.iter().all(|&n| (1..=16384).contains(&n)),
+                "N2System slot checkpoint embedded image extent"
+            );
         }
         self.arrays.validate()?;
         let ids = self
@@ -244,51 +423,82 @@ impl SlotCheckpoint {
         Ok(())
     }
 }
+
+pub(super) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    ensure!(bytes.len() % 4 == 0, "N2System checkpoint base64 length");
+    let decode_val = |b: u8| -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => bail!("N2System checkpoint invalid base64 byte"),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = decode_val(chunk[0])?;
+        let v1 = decode_val(chunk[1])?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk[2] != b'=' {
+            let v2 = decode_val(chunk[2])?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if chunk[3] != b'=' {
+                let v3 = decode_val(chunk[3])?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn stencil_plane_key(id: u32) -> String {
+    format!("__stencil_plane:{id}")
+}
+pub(super) fn stencil_bitmap_key(id: u32) -> String {
+    format!("__stencil_bitmap:{id}")
+}
+pub(super) fn tone_backup_key(id: u32) -> String {
+    format!("__tone_backup:{id}")
+}
+
 impl N2SystemVm {
-    /// Capture at the completion of the running `Save` call. Fails visibly on
-    /// state this stage cannot persist.
+    /// Capture full Stage 2 checkpoint at the completion of the running `Save` call.
     pub(super) fn capture_checkpoint(
         &self,
         host: &mut dyn HostServices,
         current: u32,
         state: &Execution,
         slot: u32,
-    ) -> Result<SlotCheckpoint> {
-        let dynamic = |id: u32| {
-            self.captured_images.contains_key(&id)
-                || self.ripples.contains_key(&id)
-                || self.effects.contains_key(&id)
-                || self.lenses.contains_key(&id)
-                || self.particles.contains_key(&id)
-                || self.surfaces.contains_key(&id)
-                || self.movies.contains_key(&id)
-                || self.frame_animations.contains_key(&id)
-                || self.shades.contains_key(&id)
-                || self.cubes.contains_key(&id)
-                || self.stencil_planes.contains_key(&id)
-                || self.stencil_bitmaps.contains_key(&id)
-        };
-        let unsupported: Vec<(&str, usize)> = [
-            ("cameras", self.cameras.len()),
-            ("cubes", self.cubes.len()),
-            ("blurs", self.blurs.len()),
-            ("scrollbars", self.scrollbars.len()),
-            ("backlog views", self.backlogs.len()),
-            ("shakes", self.shakes.len()),
-            ("paths", self.paths.len()),
-            ("mask transitions", self.mask_transitions.len()),
-            ("alpha masks", self.alpha_masks.len()),
-        ]
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .collect();
-        ensure!(
-            unsupported.is_empty(),
-            "N2System slot checkpoint: live {unsupported:?} cannot be restored yet (ADR 0104 stage 2)"
-        );
+    ) -> Result<PendingCheckpoint> {
         let now = host.now_ms();
         let mut threads = Vec::new();
-        let mut capture = |id: u32, execution: &Execution, completed: bool| -> Result<()> {
+        let mut capture_thread = |id: u32, execution: &Execution, completed: bool| -> Result<()> {
             let mut thread = execution.thread.clone();
             if completed {
                 // The stored position is the instruction after Save (415060).
@@ -302,27 +512,111 @@ impl N2SystemVm {
                 enabled: execution.enabled,
                 page: execution.page,
                 dialog: execution.dialog,
+                interrupt: execution.interrupt,
+                retire_when_done: execution.retire_when_done,
             });
             Ok(())
         };
-        capture(current, state, true)?;
+        capture_thread(current, state, true)?;
         for (&id, execution) in &self.threads {
             if id != current {
-                capture(id, execution, false)?;
+                capture_thread(id, execution, false)?;
             }
         }
+
         let (nodes, aliases, next_entity) = self.entities.export();
         let mut entities = Vec::with_capacity(nodes.len());
+        let mut published_paths = BTreeSet::new();
         for entity in nodes {
-            if dynamic(entity.id) {
-                bail!(
-                    "N2System slot checkpoint: entity {:?} shows a runtime-generated bitmap; generated-bitmap persistence is not implemented (ADR 0104 stage 2)",
-                    entity.name
-                );
+            // Skip ephemeral legacy transition overlay entities; their underlying scene remains intact.
+            if self.legacy_transitions.contains_key(&entity.id) {
+                continue;
             }
             let layer = self.layer(host, entity.id)?;
+            if let Some(asset) = layer
+                .get("paint")
+                .and_then(|p| p.get("asset"))
+                .and_then(Json::as_str)
+            {
+                published_paths.insert(asset.to_owned());
+            }
+            if let Kind::Image { paint, .. } = &entity.kind
+                && let Some(asset) = paint.get("asset").and_then(Json::as_str)
+            {
+                published_paths.insert(asset.to_owned());
+            }
             entities.push(EntityCp { entity, layer });
         }
+
+        // Collect all runtime-published image resource paths for off-thread PNG encoding.
+        for path in self.captured_images.values() {
+            published_paths.insert(path.clone());
+        }
+        for paths in self.animation_image_leases.values() {
+            for path in paths {
+                published_paths.insert(path.clone());
+            }
+        }
+        for path in self.alpha_masks.values() {
+            published_paths.insert(path.clone());
+        }
+        for spec in self.surfaces.values() {
+            if let Some(path) = &spec.initial {
+                published_paths.insert(path.clone());
+            }
+        }
+        for ripple in self.ripples.values() {
+            published_paths.insert(ripple.original_alias.clone());
+            if let Some(path) = &ripple.output {
+                published_paths.insert(path.clone());
+            }
+        }
+        for shade in self.shades.values() {
+            if let Some(path) = &shade.original_alias {
+                published_paths.insert(path.clone());
+            }
+            if let Some(path) = &shade.output {
+                published_paths.insert(path.clone());
+            }
+            if let Some(path) = shade.source_paint.get("asset").and_then(Json::as_str) {
+                published_paths.insert(path.to_owned());
+            }
+        }
+        if let Some(path) = &self.video_hold {
+            published_paths.insert(path.clone());
+        }
+
+        let mut images_map: BTreeMap<String, Arc<dyn ImageResource>> = BTreeMap::new();
+        for path in published_paths {
+            if let Some(resource) = host.published_image_resource(self.client, &path)? {
+                images_map.insert(path, resource);
+            }
+        }
+        for ripple in self.ripples.values() {
+            images_map
+                .entry(ripple.original_alias.clone())
+                .or_insert_with(|| ripple.source.clone());
+        }
+        for (&id, plane) in &self.stencil_planes {
+            images_map.insert(stencil_plane_key(id), plane.clone());
+        }
+        for (&id, bitmap) in &self.stencil_bitmaps {
+            images_map.insert(stencil_bitmap_key(id), bitmap.clone());
+        }
+        for (&id, backup) in &self.tone_backups {
+            images_map.insert(tone_backup_key(id), backup.clone());
+        }
+        ensure!(
+            images_map.len() <= MAX_EMBEDDED_IMAGES,
+            "N2System slot checkpoint embedded image capacity"
+        );
+
+        let entity_ids: BTreeSet<u32> = entities.iter().map(|e| e.entity.id).collect();
+        let filtered_aliases: BTreeMap<String, u32> = aliases
+            .into_iter()
+            .filter(|(_, id)| entity_ids.contains(id))
+            .collect();
+
         let checkpoint = SlotCheckpoint {
             format: FORMAT.into(),
             schema: SCHEMA,
@@ -336,7 +630,7 @@ impl N2SystemVm {
             main: self.main,
             threads,
             entities,
-            aliases,
+            aliases: filtered_aliases,
             next_entity,
             pages: self.pages.clone(),
             history: self.history.clone(),
@@ -376,9 +670,129 @@ impl N2SystemVm {
                 })
                 .collect(),
             style: self.style.clone(),
+            scrollbars: self.scrollbars.clone(),
+            cameras: self
+                .cameras
+                .iter()
+                .map(|(&id, c)| (id, c.snapshot(now)))
+                .collect(),
+            blurs: self
+                .blurs
+                .iter()
+                .map(|(&id, b)| (id, b.snapshot(now)))
+                .collect(),
+            cubes: self
+                .cubes
+                .iter()
+                .map(|(&id, c)| (id, c.snapshot(now)))
+                .collect(),
+            backlogs: self
+                .backlogs
+                .iter()
+                .map(|(&id, b)| (id, b.snapshot()))
+                .collect(),
+            shakes: self
+                .shakes
+                .iter()
+                .map(|(&id, s)| (id, s.snapshot(now)))
+                .collect(),
+            paths: self
+                .paths
+                .iter()
+                .map(|(&id, p)| {
+                    (
+                        id,
+                        PathTrackCp {
+                            segments: p.segments.clone(),
+                            progress: TweenCp::capture(&p.progress, now),
+                        },
+                    )
+                })
+                .collect(),
+            mask_transitions: self
+                .mask_transitions
+                .iter()
+                .map(|(&id, m)| {
+                    (
+                        id,
+                        MaskTrackCp {
+                            progress: TweenCp::capture(&m.progress, now),
+                            asset: m.asset.clone(),
+                            feather: m.feather,
+                        },
+                    )
+                })
+                .collect(),
+            alpha_masks: self.alpha_masks.clone(),
+            stencils: self.stencils.clone(),
+            rgba_masks: self.rgba_masks.clone(),
+            surfaces: self.surfaces.clone(),
+            effects: self
+                .effects
+                .iter()
+                .map(|(&id, e)| {
+                    (
+                        id,
+                        PlainEffectCp {
+                            passive: e.passive,
+                            color: e.color,
+                            rebuild_view: e.rebuild_view,
+                        },
+                    )
+                })
+                .collect(),
+            ripples: self
+                .ripples
+                .iter()
+                .map(|(&id, r)| (id, r.snapshot(now)))
+                .collect(),
+            lenses: self
+                .lenses
+                .iter()
+                .map(|(&id, l)| (id, l.snapshot()))
+                .collect(),
+            particles: self
+                .particles
+                .iter()
+                .map(|(&id, p)| (id, p.snapshot()))
+                .collect(),
+            movies: self.movies.clone(),
+            frame_animations: self.frame_animations.clone(),
+            shades: self
+                .shades
+                .iter()
+                .map(|(&id, s)| (id, s.snapshot()))
+                .collect(),
+            captured_images: self
+                .captured_images
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, p)| (id, p.clone()))
+                .collect(),
+            animation_image_leases: self
+                .animation_image_leases
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, p)| (id, p.clone()))
+                .collect(),
+            framed_images: self.framed_images.clone(),
+            bitmap_formats: self.bitmap_formats.clone(),
+            shortcuts: self.shortcuts.clone(),
+            hidden_for_text: self.hidden_for_text.clone(),
+            history_newline: self.history_newline,
+            interrupt: self.interrupt,
+            fullscreen: self.fullscreen,
+            video_hold: self.video_hold.clone(),
+            stencil_plane_ids: self.stencil_planes.keys().copied().collect(),
+            stencil_bitmap_ids: self.stencil_bitmaps.keys().copied().collect(),
+            tone_backup_ids: self.tone_backups.keys().copied().collect(),
+            embedded_images: BTreeMap::new(),
         };
         checkpoint.validate()?;
-        Ok(checkpoint)
+        Ok(PendingCheckpoint {
+            checkpoint,
+            images: images_map.into_iter().collect(),
+        })
     }
     fn machine_clone_complete(&self, thread: &mut Thread) -> Result<()> {
         // `Machine::complete` mutates only the supplied thread.

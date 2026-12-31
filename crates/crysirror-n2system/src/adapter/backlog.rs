@@ -6,18 +6,56 @@ use super::*;
 use crate::text::{self, Page, Part};
 use crysirror_text::line_viewport::LineViewport;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BacklogCp {
+    pub style: text::Style,
+    pub width: u32,
+    pub rows: u32,
+    pub pitch: u32,
+}
+
 pub(super) struct Backlog {
-    style: text::Style,
-    width: u32,
-    rows: u32,
-    pitch: u32,
-    revision: Option<u64>,
-    pending: Option<Task<(u64, text::Layout)>>,
-    layout: Option<text::Layout>,
-    first: Option<u32>,
+    pub(super) style: text::Style,
+    pub(super) width: u32,
+    pub(super) rows: u32,
+    pub(super) pitch: u32,
+    pub(super) revision: Option<u64>,
+    pub(super) pending: Option<Task<(u64, text::Layout)>>,
+    pub(super) layout: Option<text::Layout>,
+    pub(super) first: Option<u32>,
+}
+impl Backlog {
+    pub(super) fn snapshot(&self) -> BacklogCp {
+        BacklogCp {
+            style: self.style.clone(),
+            width: self.width,
+            rows: self.rows,
+            pitch: self.pitch,
+        }
+    }
+    pub(super) fn from_cp(cp: BacklogCp) -> Self {
+        Self {
+            style: cp.style,
+            width: cp.width,
+            rows: cp.rows,
+            pitch: cp.pitch,
+            revision: None,
+            pending: None,
+            layout: None,
+            first: None,
+        }
+    }
 }
 impl N2SystemVm {
-    pub(super) fn append_backlog(&mut self, mut text: String) -> Result<()> {
+    pub(super) fn append_backlog(&mut self, text: String) -> Result<()> {
+        self.append_backlog_entry(text, String::new(), String::new())
+    }
+    pub(super) fn append_backlog_entry(
+        &mut self,
+        mut text: String,
+        voice: String,
+        speaker: String,
+    ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -31,7 +69,7 @@ impl N2SystemVm {
         self.machine
             .variables
             .insert("SYSTEM_last_text".into(), Value::String(text.clone()));
-        self.history.push((text, String::new(), String::new()));
+        self.history.push((text, voice, speaker));
         self.history_newline = false;
         self.history_revision = self
             .history_revision

@@ -7,6 +7,14 @@
 use super::*;
 use crysirror_scene::animation::ScalarTween;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct CameraCp {
+    pub position: [f32; 3],
+    pub motion: Option<[super::checkpoint::TweenCp; 3]>,
+    pub rotation: [f32; 3],
+    pub angular_motion: Option<[super::checkpoint::TweenCp; 3]>,
+}
+
 #[derive(Clone)]
 pub(super) struct Camera {
     position: [f32; 3],
@@ -16,6 +24,45 @@ pub(super) struct Camera {
     published: Option<([f32; 16], [f32; 3], f32)>,
 }
 impl Camera {
+    pub(super) fn snapshot(&self, now: u64) -> CameraCp {
+        CameraCp {
+            position: self.position,
+            motion: self
+                .motion
+                .as_ref()
+                .map(|m| m.each_ref().map(|t| super::checkpoint::TweenCp::capture(t, now))),
+            rotation: self.rotation,
+            angular_motion: self
+                .angular_motion
+                .as_ref()
+                .map(|m| m.each_ref().map(|t| super::checkpoint::TweenCp::capture(t, now))),
+        }
+    }
+    pub(super) fn restore(cp: &CameraCp, now: u64) -> Result<Self> {
+        let motion = match &cp.motion {
+            Some(m) => Some([
+                m[0].restore(now)?,
+                m[1].restore(now)?,
+                m[2].restore(now)?,
+            ]),
+            None => None,
+        };
+        let angular_motion = match &cp.angular_motion {
+            Some(m) => Some([
+                m[0].restore(now)?,
+                m[1].restore(now)?,
+                m[2].restore(now)?,
+            ]),
+            None => None,
+        };
+        Ok(Self {
+            position: cp.position,
+            motion,
+            rotation: cp.rotation,
+            angular_motion,
+            published: None,
+        })
+    }
     fn sample(&self, now: u64) -> [f32; 3] {
         self.motion.as_ref().map_or(self.position, |tracks| {
             tracks.each_ref().map(|track| track.sample(now).trunc())

@@ -39,6 +39,8 @@ crysirror-sqlite-vfs = { path = "../crysirror-sqlite-vfs", optional = true }
 
 [features]
 default = ["full-image"]
+tga = ["image/tga"]
+dds = ["image/dds"]
 full-image = [
     "dep:qrcodegen",
     "dep:image-webp",
@@ -53,8 +55,8 @@ full-image = [
     "dep:tiny-skia",
     "dep:texture2ddecoder",
     "image/hdr",
-    "image/dds",
-    "image/tga",
+    "dds",
+    "tga",
     "image/webp",
     "image/gif",
     "image/tiff",

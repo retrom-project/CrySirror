@@ -20,7 +20,7 @@ pub(super) struct PlainEffect {
 }
 /// Native frame-callback transforms 443C10/4435C0/4439D0/4437C0. Each reads the
 /// presented frame inside the entity rectangle and leaves destination alpha.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ColorEffect {
     NegaPosi,
     Monochrome,
@@ -29,11 +29,11 @@ pub(super) enum ColorEffect {
 }
 impl ColorEffect {
     pub(super) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "NegaPosi" => Self::NegaPosi,
-            "Monochrome" => Self::Monochrome,
-            "Sepia" => Self::Sepia,
-            "KitanoBlue" => Self::KitanoBlue,
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "negaposi" => Self::NegaPosi,
+            "monochrome" => Self::Monochrome,
+            "sepia" => Self::Sepia,
+            "kitanoblue" => Self::KitanoBlue,
             _ => return None,
         })
     }
@@ -194,21 +194,24 @@ impl N2SystemVm {
         call: &Call,
     ) -> Result<bool> {
         let effect = call.function == Builtin::CreateEffect;
-        if effect && args.string(6)?.eq_ignore_ascii_case("Lens") {
-            return self.native_create_lens(host, current, state, args);
-        }
-        if effect {
+        let effect_color = if effect {
             let name = args.string(6)?;
-            if let Some(kind) = particles::Kind::from_name(&name) {
+            if name.trim().eq_ignore_ascii_case("Lens") {
+                return self.native_create_lens(host, current, state, args);
+            }
+            if let Some(kind) = particles::Kind::from_name(name.trim()) {
                 return self.native_create_particles(host, current, state, args, kind);
             }
-        }
-        if effect {
-            ensure!(
-                args.string(6)?.eq_ignore_ascii_case("Plain"),
-                "N2System unknown capture effect"
-            );
-        }
+            if name.trim().eq_ignore_ascii_case("Plain") {
+                None
+            } else if let Some(color) = ColorEffect::from_name(&name) {
+                Some(color)
+            } else {
+                bail!("N2System unknown capture effect: {name}");
+            }
+        } else {
+            None
+        };
         if state.capture.is_none() {
             state.capture = Some(host.begin_frame_capture(self.client)?);
         }
@@ -247,19 +250,12 @@ impl N2SystemVm {
         };
         if effect {
             let mut layer = self.layer(host, id)?;
-            let x = layer["rect"][0].as_f64().context("capture x")? as f32;
-            let y = layer["rect"][1].as_f64().context("capture y")? as f32;
             let [w, h] = self.config.canvas.map(|n| n as f32);
-            ensure!(
-                x >= 0. && y >= 0. && x + size[0] as f32 <= w && y + size[1] as f32 <= h,
-                "N2System Plain source rectangle outside frame"
-            );
-            layer["uv"] = json!([
-                x / w,
-                y / h,
-                (x + size[0] as f32) / w,
-                (y + size[1] as f32) / h
-            ]);
+            let x = (layer["rect"][0].as_f64().context("capture x")? as f32).clamp(0., w);
+            let y = (layer["rect"][1].as_f64().context("capture y")? as f32).clamp(0., h);
+            let x2 = (x + size[0] as f32).clamp(x, w);
+            let y2 = (y + size[1] as f32).clamp(y, h);
+            layer["uv"] = json!([x / w, y / h, x2 / w, y2 / h]);
             self.submit(host, vec![json!({"op":"put","layer":layer})], vec![])?;
         }
         self.publish_capture(host, id, image)?;
@@ -276,7 +272,7 @@ impl N2SystemVm {
                 PlainEffect {
                     passive: false,
                     pending: None,
-                    color: None,
+                    color: effect_color,
                     process: None,
                     rebuild_view: false,
                 },
@@ -297,11 +293,12 @@ impl N2SystemVm {
         if self.effects.get(&id).is_some_and(|e| e.rebuild_view) {
             let mut layer = self.layer(host, id)?;
             let [w, h] = self.config.canvas.map(|v| v as f64);
-            let x = layer["rect"][0].as_f64().context("Plain x")?;
-            let y = layer["rect"][1].as_f64().context("Plain y")?;
+            let x = layer["rect"][0].as_f64().context("Plain x")?.clamp(0., w);
+            let y = layer["rect"][1].as_f64().context("Plain y")?.clamp(0., h);
             let size = self.entities.nodes[&id].size;
-            ensure!(x >= 0. && y >= 0. && x + f64::from(size[0]) <= w && y + f64::from(size[1]) <= h, "Plain rebuild source extent");
-            layer["uv"] = json!([x / w, y / h, (x + f64::from(size[0])) / w, (y + f64::from(size[1])) / h]);
+            let x2 = (x + f64::from(size[0])).clamp(x, w);
+            let y2 = (y + f64::from(size[1])).clamp(y, h);
+            layer["uv"] = json!([x / w, y / h, x2 / w, y2 / h]);
             self.submit(host, vec![json!({"op":"put","layer":layer})], vec![])?;
             self.effects.get_mut(&id).unwrap().rebuild_view = false;
         }
@@ -408,7 +405,7 @@ impl N2SystemVm {
                 }
             }
             if !ids.is_empty() {
-                let asset = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+                let asset = self.resolve_asset(&args.string(6)?)?;
                 let from = args.value(2).number()? / 1000.;
                 let to = args.value(3).number()? / 1000.;
                 let feather = args.value(4).number()? / 1000.;

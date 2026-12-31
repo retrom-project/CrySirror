@@ -2,7 +2,7 @@
 //! Bounded asynchronous bitmap leases for native destructive operations.
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState, ImageResource};
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct BitmapFormat {
     pub origin: Option<String>,
     pub alpha: Option<bool>,

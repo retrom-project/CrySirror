@@ -7,14 +7,16 @@ rust-version.workspace = true
 
 [features]
 default = ["full-audio"]
+mp3 = ["symphonia/mp3"]
+flac = ["symphonia/flac"]
 full-audio = [
     "dep:crysirror-acoustics",
     "dep:rustysynth",
     "dep:lewton",
     "dep:flate2",
     "dep:opus-decoder",
-    "symphonia/mp3",
-    "symphonia/flac",
+    "mp3",
+    "flac",
     "symphonia/aac",
     "symphonia/isomp4",
     "symphonia/mkv",

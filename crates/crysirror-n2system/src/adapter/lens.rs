@@ -9,10 +9,29 @@ use crysirror_core::image_processing::{
     FieldWarpSpec, ImageInput, ImageJob, ImageProcessState, LensTable,
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct LensCp {
+    pub size: u32,
+    pub curvature: f64,
+    pub distance: f64,
+}
+
 pub(super) struct LensEffect {
-    table: Arc<LensTable>,
-    capture: Option<ImageJob>,
-    process: Option<ImageJob>,
+    pub(super) table: Arc<LensTable>,
+    pub(super) size: u32,
+    pub(super) curvature: f64,
+    pub(super) distance: f64,
+    pub(super) capture: Option<ImageJob>,
+    pub(super) process: Option<ImageJob>,
+}
+impl LensEffect {
+    pub(super) fn snapshot(&self) -> LensCp {
+        LensCp {
+            size: self.size,
+            curvature: self.curvature,
+            distance: self.distance,
+        }
+    }
 }
 impl N2SystemVm {
     pub(super) fn native_create_lens(
@@ -29,18 +48,18 @@ impl N2SystemVm {
             "N2System Lens requires a square extent"
         );
         let n = w as u32;
+        let variable = |name: &str, fallback: f64| -> Result<f64> {
+            Ok(self
+                .machine
+                .variables
+                .get(name)
+                .map(Value::number)
+                .transpose()?
+                .map_or(fallback, f64::from))
+        };
+        let curvature = variable("SYSTEM_effect_lens_curvature", 1000.)? / 1000.;
+        let distance = variable("SYSTEM_effect_lens_distance", 1.)?;
         if state.lens_table.is_none() {
-            let variable = |name: &str, fallback: f64| -> Result<f64> {
-                Ok(self
-                    .machine
-                    .variables
-                    .get(name)
-                    .map(Value::number)
-                    .transpose()?
-                    .map_or(fallback, f64::from))
-            };
-            let curvature = variable("SYSTEM_effect_lens_curvature", 1000.)? / 1000.;
-            let distance = variable("SYSTEM_effect_lens_distance", 1.)?;
             let client = self.client;
             match self.pool.as_ref().unwrap().spawn(move |cancel| {
                 crysirror_image::lens::prepare(client, n, curvature, distance, &|| cancel.check())
@@ -73,6 +92,9 @@ impl N2SystemVm {
             id,
             LensEffect {
                 table,
+                size: n,
+                curvature,
+                distance,
                 capture: None,
                 process: None,
             },

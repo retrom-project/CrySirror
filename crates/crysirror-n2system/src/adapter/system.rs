@@ -198,6 +198,45 @@ impl N2SystemVm {
         Ok(())
     }
 
+    pub(super) fn trigger_shortcut(
+        &mut self,
+        host: &mut dyn HostServices,
+        key: &str,
+    ) -> Result<()> {
+        let lower = key.trim().to_ascii_lowercase();
+        let Some(mask) = buttons::NAMES
+            .iter()
+            .find(|(name, _)| *name == lower)
+            .map(|(_, mask)| *mask)
+        else {
+            return Ok(());
+        };
+        if let Some(path) = self.shortcuts.get(&mask).cloned() {
+            let module = vm::module_name(path.split("->").next().unwrap())?;
+            if self.machine.modules.contains_key(&module) {
+                self.start_shortcut(host, &path)?;
+            } else if self.shortcut_job.is_none() {
+                let storage = self.storage.as_ref().unwrap().clone();
+                let catalog = self.catalog.as_ref().unwrap().clone();
+                let config = self.config.clone();
+                let existing = self.machine.modules.keys().cloned().collect();
+                let task = self.pool.as_ref().unwrap().spawn(move |cancel| {
+                    resource::modules(
+                        storage,
+                        catalog,
+                        &config.script_root,
+                        &module,
+                        &config.encoding,
+                        existing,
+                        &cancel,
+                    )
+                })?;
+                self.shortcut_job = Some((path, task));
+            }
+        }
+        Ok(())
+    }
+
     fn start_shortcut(&mut self, host: &mut dyn HostServices, path: &str) -> Result<()> {
         ensure!(
             self.threads.len() < 255,
@@ -242,7 +281,11 @@ impl N2SystemVm {
                     let request = DesktopRequest::OpenUrl {
                         url: url.to_owned(),
                     };
-                    request.validate()?;
+                    if let Err(err) = request.validate() {
+                        log::warn!("N2System System OPEN rejected URL {url:?}: {err:#}");
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    }
                     state.desktop = Some(host.begin_desktop_request(self.client, request)?);
                 }
                 match state.desktop.as_mut().unwrap().poll()? {
@@ -252,6 +295,11 @@ impl N2SystemVm {
                         bail!("N2System System OPEN returned an unrelated host response")
                     }
                 }
+                Value::Null
+            }
+            Builtin::KickShortcut => {
+                let key = args.string(0)?;
+                self.trigger_shortcut(host, &key)?;
                 Value::Null
             }
             Builtin::SetShortcut => {
@@ -318,16 +366,33 @@ impl N2SystemVm {
                     if self.native_dialog.is_some() {
                         return Ok(false);
                     }
-                    let kind = args.string(2)?.to_ascii_uppercase();
+                    let kind = if args.len() > 2 {
+                        args.string(2)?.trim().to_ascii_uppercase()
+                    } else {
+                        String::new()
+                    };
                     let buttons: &[(&str, u32)] = match kind.as_str() {
                         "" | "OK" => &[("OK", 1)],
                         "YESNO" => &[("Yes", 2), ("No", 3)],
-                        other => bail!("N2System Message button profile {other}"),
+                        "OKCANCEL" => &[("OK", 1), ("Cancel", 4)],
+                        "YESNOCANCEL" | "YESNOCANCE" => &[("Yes", 2), ("No", 3), ("Cancel", 4)],
+                        other => {
+                            log::warn!("N2System Message unknown button profile {other:?}; falling back to OK");
+                            &[("OK", 1)]
+                        }
                     };
+                    let raw_title = args.string(0)?;
+                    let raw_message = args.string(1)?;
+                    let title = self
+                        .translate_plain(&raw_title)
+                        .unwrap_or(raw_title);
+                    let message = self
+                        .translate_plain(&raw_message)
+                        .unwrap_or(raw_message);
                     let dialog = DialogSpec {
                         id: 1,
-                        title: args.string(0)?,
-                        message: args.string(1)?,
+                        title,
+                        message,
                         buttons: buttons
                             .iter()
                             .map(|(label, id)| DialogButton {

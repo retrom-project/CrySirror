@@ -10,8 +10,10 @@ description = "Archive, image and audio format plugins for CrySirror"
 [features]
 default = ["all-formats"]
 qlie = []
+n2system = ["crysirror-resource/aes"]
 all-formats = [
     "qlie",
+    "n2system",
     "dep:crysirror-audio",
     "dep:cridecoder",
     "dep:argon2",

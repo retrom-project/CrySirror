@@ -4,19 +4,20 @@
 //! NSS is the native source language. Any lowered instructions here are an
 //! internal execution representation, not a claim about native binary opcodes.
 #![forbid(unsafe_code)]
-mod adapter;
+pub mod adapter;
 pub mod archive;
 mod arguments;
 mod array;
 pub mod catalog;
 mod entity;
 mod native_save;
+pub mod pe_keys;
 pub mod program;
-mod resource;
+pub mod resource;
 pub mod source;
-mod text;
+pub mod text;
 pub mod value;
 pub mod vm;
 #[cfg(feature = "runtime")]
-pub use adapter::register;
+pub use adapter::{register, register_with_text_hook};
 pub use adapter::{Config, N2SystemVm};

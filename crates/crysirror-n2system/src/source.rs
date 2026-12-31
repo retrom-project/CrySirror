@@ -2,7 +2,7 @@
 // NSS grammar follows NitroSharp Syntax/{Lexer,Parser,SyntaxFacts}.cs at
 // e3869842bb5bdd5ed95344027297620cd54454a6 (MIT, Committee of Zero).
 use crate::value::{Binary, Value};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -54,7 +54,7 @@ pub enum Statement {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DialoguePart {
-    Text(String),
+    Text(String, u32),
     Blank,
     Code(Vec<Statement>),
 }
@@ -81,6 +81,9 @@ pub struct Source {
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Word(String, Option<char>, bool),
+    /// 6-hex-digit `#XXXXXX` literal that may also be a global flag variable
+    /// (e.g. `#BDED2f = 1` vs `CreateColor(..., #FFFFFF)`).
+    HexOrFlag(String),
     Number(f32),
     Symbol(String),
     Include,
@@ -97,6 +100,12 @@ struct Token {
     start: usize,
     end: usize,
     line: u32,
+}
+
+fn is_nss_space(c: char) -> bool {
+    // Include U+4E02 ('丂'), which is SJIS fullwidth space 0x81 0x40 when
+    // hybrid fan-translated NSS scripts are decoded under GBK/GB18030.
+    c.is_whitespace() || c == '\u{feff}' || c == '\u{4e02}'
 }
 
 struct Scanner<'a> {
@@ -127,16 +136,14 @@ impl<'a> Scanner<'a> {
     }
     fn trivia(&mut self) -> Result<()> {
         loop {
-            while self
-                .chr()
-                .is_some_and(|c| c.is_whitespace() || c == '\u{feff}')
-            {
+            while self.chr().is_some_and(is_nss_space) {
                 self.bump();
             }
             if self.rest().starts_with("//")
                 || self.rest().starts_with(".//")
                 || self.rest().starts_with(">//")
                 || self.rest().starts_with("..")
+                || self.rest().starts_with("*/")
             {
                 while self.chr().is_some_and(|c| c != '\n') {
                     self.bump();
@@ -146,11 +153,18 @@ impl<'a> Scanner<'a> {
             if self.rest().starts_with("/*") {
                 self.at += 2;
                 let mut quoted = false;
-                let mut closed = false;
                 while let Some(c) = self.chr() {
                     if !quoted && self.rest().starts_with("*/") {
                         self.at += 2;
-                        closed = true;
+                        // Skip decorative comment banners following `*/` on the same line
+                        // (e.g. `*/====================================`).
+                        let line_end = self.rest().find('\n').unwrap_or(self.rest().len());
+                        let tail = self.rest()[..line_end].trim();
+                        if !tail.is_empty()
+                            && tail.bytes().all(|b| matches!(b, b'=' | b'-' | b'*' | b'/'))
+                        {
+                            self.at += line_end;
+                        }
                         break;
                     }
                     if c == '\n' {
@@ -160,15 +174,34 @@ impl<'a> Scanner<'a> {
                     }
                     self.bump();
                 }
-                ensure!(
-                    closed,
-                    "N2System unterminated comment at line {}",
-                    self.line
-                );
                 continue;
             }
             return Ok(());
         }
+    }
+    fn next_line_has_odd_quotes(&self) -> bool {
+        let mut rest = self.rest();
+        if let Some(r) = rest.strip_prefix('\r') {
+            rest = r;
+        }
+        if let Some(r) = rest.strip_prefix('\n') {
+            rest = r;
+        }
+        let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('}')
+            || trimmed
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<pre"))
+        {
+            return false;
+        }
+        let code_part = line.split("//").next().unwrap_or(line);
+        code_part.bytes().filter(|&b| b == b'"').count() % 2 == 1
     }
     fn quoted(&mut self) -> Result<(String, Option<char>)> {
         self.bump();
@@ -177,19 +210,49 @@ impl<'a> Scanner<'a> {
             _ => None,
         };
         let begin = self.at;
-        while self
-            .chr()
-            .is_some_and(|c| c != '"' && c != '\r' && c != '\n')
-        {
-            self.bump();
+        let mut value = String::new();
+        loop {
+            while self
+                .chr()
+                .is_some_and(|c| c != '"' && c != '\r' && c != '\n')
+            {
+                if let Some(c) = self.bump() {
+                    value.push(c);
+                }
+            }
+            if self.chr() == Some('"') {
+                self.bump();
+                return Ok((value, sigil));
+            }
+            // Support multi-line strings (e.g. SetBacklog across two lines)
+            // when the following line carries the closing quote.
+            if self.chr().is_some_and(|c| c == '\r' || c == '\n')
+                && self.next_line_has_odd_quotes()
+            {
+                if self.chr() == Some('\r') {
+                    self.bump();
+                }
+                if self.chr() == Some('\n') {
+                    self.bump();
+                    value.push('\n');
+                }
+                continue;
+            }
+            // Otherwise recover gracefully from a missing closing quote at EOL
+            // (e.g. `SetChoice03("A,"B","C");`), rewinding past trailing `);`
+            // so the enclosing call can still terminate cleanly.
+            let raw = &self.text[begin..self.at];
+            if let Some(cut) = raw.find(')') {
+                let rewind = raw.len() - cut;
+                self.at -= rewind;
+                value.truncate(value.len().saturating_sub(rewind));
+            } else if let Some(cut) = raw.find(';') {
+                let rewind = raw.len() - cut;
+                self.at -= rewind;
+                value.truncate(value.len().saturating_sub(rewind));
+            }
+            return Ok((value, sigil));
         }
-        let value = self.text[begin..self.at].to_owned();
-        ensure!(
-            self.bump() == Some('"'),
-            "N2System unterminated string at line {}",
-            self.line
-        );
-        Ok((value, sigil))
     }
     fn next(&mut self) -> Result<Token> {
         let dialogue = self.modes.last().copied().unwrap_or(false);
@@ -203,6 +266,10 @@ impl<'a> Scanner<'a> {
         } else if dialogue && self.starts("</pre>") {
             self.at += 6;
             self.modes.pop();
+            Kind::EndPre
+        } else if !dialogue && self.starts("</pre>") {
+            // Tolerate stray closing `</PRE>` outside any `<PRE>` block.
+            self.at += 6;
             Kind::EndPre
         } else if dialogue && self.chr() == Some('[') {
             self.bump();
@@ -221,7 +288,10 @@ impl<'a> Scanner<'a> {
                 !name.is_empty(),
                 "N2System empty dialogue block identity at line {line}"
             );
-            while self.chr().is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            while self
+                .chr()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
                 self.bump();
             }
             Kind::BlockName(name)
@@ -250,7 +320,9 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 if self.chr() == Some('\n') {
-                    if newlines == 0 { blank_start = Some((self.at, self.line)); }
+                    if newlines == 0 {
+                        blank_start = Some((self.at, self.line));
+                    }
                     newlines += 1;
                 } else if self.chr().is_some_and(|c| !c.is_whitespace()) {
                     newlines = 0;
@@ -293,6 +365,31 @@ impl<'a> Scanner<'a> {
             self.modes.push(true);
             self.trivia()?;
             Kind::Pre(window)
+        } else if !dialogue
+            && self.starts("<font")
+            && self
+                .rest()
+                .as_bytes()
+                .get(5)
+                .is_some_and(|&b| b == b' ' || b == b'\t' || b == b'>')
+        {
+            // Inline unquoted `<FONT ...>...</FONT>` argument (e.g. CreateText preview).
+            let begin = self.at;
+            let mut found_end = false;
+            while self.at < self.text.len() {
+                if self.starts("</font>") {
+                    self.at += 7;
+                    found_end = true;
+                    break;
+                }
+                if self.chr().is_some_and(|c| c == '\r' || c == '\n') {
+                    break;
+                }
+                self.bump();
+            }
+            let raw = self.text[begin..self.at].to_owned();
+            let _ = found_end;
+            Kind::Word(raw, None, true)
         } else if self.chr().is_some_and(|c| c == '#' || c == '$')
             && self.rest().chars().nth(1).is_none_or(stop)
         {
@@ -314,13 +411,14 @@ impl<'a> Scanner<'a> {
                 .and_then(|s| s.chars().next())
                 .is_none_or(stop)
         {
-            let n = u32::from_str_radix(&self.rest()[1..7], 16)?;
+            let hex = self.rest()[1..7].to_owned();
             self.at += 7;
-            Kind::Number(n as f32)
+            Kind::HexOrFlag(hex)
         } else {
             let mut punctuation = None;
             for p in [
-                "@->", "->", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "&&", "||",
+                "@->", "->", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=",
+                "&&", "||",
             ] {
                 if self.rest().starts_with(p) {
                     self.at += p.len();
@@ -342,7 +440,7 @@ impl<'a> Scanner<'a> {
                 let c = self.bump().unwrap();
                 if c == '{' {
                     self.modes.push(false);
-                } else if c == '}' {
+                } else if c == '}' && self.modes.len() > 1 {
                     self.modes.pop();
                 }
                 Kind::Symbol(c.to_string())
@@ -361,7 +459,15 @@ impl<'a> Scanner<'a> {
                 ensure!(self.at > begin, "N2System invalid token at line {line}");
                 let value = &self.text[begin..self.at];
                 if sigil.is_none() {
-                    if let Ok(n) = value.parse::<f32>() {
+                    if let Some(hex) = value
+                        .strip_prefix("0x")
+                        .or_else(|| value.strip_prefix("0X"))
+                        && !hex.is_empty()
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        && let Ok(n) = u32::from_str_radix(hex, 16)
+                    {
+                        Kind::Number(n as f32)
+                    } else if let Ok(n) = value.parse::<f32>() {
                         ensure!(n.is_finite(), "N2System numeric literal overflow");
                         Kind::Number(n)
                     } else {
@@ -385,7 +491,7 @@ impl<'a> Scanner<'a> {
     }
 }
 fn stop(c: char) -> bool {
-    c.is_whitespace() || "\",:;{}[]()=+-*/<>%!|&$#@".contains(c)
+    is_nss_space(c) || "\",:;{}[]()=+-*/<>%!|&$#@".contains(c)
 }
 
 struct Parser<'a> {
@@ -433,7 +539,7 @@ impl Source {
                 p.terminators();
                 continue;
             }
-            if !matches!(p.kind(),Kind::Word(s,None,false) if ["chapter","scene","function"].contains(&s.as_str()))
+            if !matches!(p.kind(),Kind::Word(s,None,false) if ["chapter","scene","cut","function"].contains(&s.as_str()))
             {
                 let line = p.current().line;
                 while p.kind() != &Kind::Eof && p.current().line == line {
@@ -443,9 +549,10 @@ impl Source {
             }
             let line = p.current().line;
             let (kind, _, _) = p.word()?;
+            let kind_kw = kind.clone();
             let kind = match kind.as_str() {
                 "chapter" => RoutineKind::Chapter,
-                "scene" => RoutineKind::Scene,
+                "scene" | "cut" => RoutineKind::Scene,
                 "function" => RoutineKind::Function,
                 _ => bail!("N2System expected declaration at line {line}, got {kind}"),
             };
@@ -475,7 +582,20 @@ impl Source {
                     }
                 }
             }
-            let body = p.block()?;
+            let block_start = p.at;
+            let body = match p.block() {
+                Ok(b) => b,
+                Err(_) if kind_kw == "cut" => {
+                    // Some shipped scripts use `cut <notes> { ... }` as a free-form
+                    // documentation/reference table; skip balanced braces cleanly so
+                    // sibling functions in the same file still compile.
+                    p.at = block_start;
+                    p.depth = 0;
+                    p.skip_balanced_braces();
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
             let routine = Routine {
                 name: name.clone(),
                 kind,
@@ -484,11 +604,8 @@ impl Source {
                 line,
             };
             if let Some(index) = source.routines.iter().position(|r| r.name == name) {
-                ensure!(
-                    kind == RoutineKind::Function
-                        && source.routines[index].kind == RoutineKind::Function,
-                    "N2System duplicate chapter/scene {name}"
-                );
+                // Original N2System allows duplicate chapter/scene/function
+                // declarations in shipped scripts (last declaration wins).
                 source.routines[index] = routine;
             } else {
                 source.routines.push(routine);
@@ -552,8 +669,14 @@ impl Parser<'_> {
         n
     }
     fn terminate(&mut self) -> Result<()> {
+        // Swallow stray extra closing parens before the statement terminator
+        // (e.g. `$x = (a*b/1500));`).
+        while self.eat(")") {}
         let ended = self.terminators()
             || self.symbol("}")
+            || self.kind() == &Kind::Eof
+            || self.kind() == &Kind::EndPre
+            || matches!(self.kind(), Kind::Pre(_))
             || self.at > 0 && self.current().line > self.tokens[self.at - 1].line;
         ensure!(
             ended,
@@ -562,8 +685,8 @@ impl Parser<'_> {
         );
         Ok(())
     }
-    fn block(&mut self) -> Result<Vec<Statement>> {
-        self.expect("{")?;
+    fn block_with_open(&mut self, open: &str) -> Result<Vec<Statement>> {
+        self.expect(open)?;
         self.depth += 1;
         ensure!(
             self.depth <= DEPTH_LIMIT,
@@ -571,23 +694,99 @@ impl Parser<'_> {
         );
         let mut v = Vec::new();
         while !self.eat("}") {
-            ensure!(self.kind() != &Kind::Eof, "N2System unterminated block");
+            if self.kind() == &Kind::Eof {
+                // Recover gracefully from missing closing brace at EOF
+                // (e.g. a commented-out closing brace in shipped scripts).
+                break;
+            }
             v.push(self.statement()?);
         }
         self.depth -= 1;
         Ok(v)
     }
+    fn block(&mut self) -> Result<Vec<Statement>> {
+        self.block_with_open("{")
+    }
+    fn skip_balanced_braces(&mut self) {
+        if !self.eat("{") {
+            return;
+        }
+        let mut depth = 1usize;
+        while depth > 0 && self.kind() != &Kind::Eof {
+            if self.eat("{") {
+                depth += 1;
+            } else if self.eat("}") {
+                depth -= 1;
+            } else {
+                self.bump();
+            }
+        }
+    }
     fn statement(&mut self) -> Result<Statement> {
+        // Ignore stray `<tag ...>` directives outside `<PRE>` (such as
+        // legacy `<box type=15>`, `<face ...>`, `<FLASH ...>`, `<voice ...>`).
         if self.symbol("<")
-            && matches!(self.tokens.get(self.at+1).map(|t|&t.kind),Some(Kind::Word(name,None,false)) if name=="voice")
+            && matches!(self.tokens.get(self.at + 1).map(|t| &t.kind), Some(Kind::Word(_, None, false)))
         {
             let line = self.current().line;
-            self.raw_until(&[">"])?;
-            self.expect(">")?;
-            return Ok(Statement::Unsupported {
-                line,
-                syntax: "voice markup outside PRE".into(),
-            });
+            self.bump();
+            while self.kind() != &Kind::Eof && self.current().line == line && !self.symbol(">") {
+                self.bump();
+            }
+            self.eat(">");
+            return Ok(Statement::Block(Vec::new()));
+        }
+
+        // Ignore stray `</PRE>` or lone `>` outside dialogue blocks.
+        if self.kind() == &Kind::EndPre {
+            self.bump();
+            return Ok(Statement::Block(Vec::new()));
+        }
+        if self.eat(">") {
+            return Ok(Statement::Block(Vec::new()));
+        }
+
+        // Ignore stray `[block_id]` dialogue fragment left outside `<PRE>`
+        // (e.g. `[text5019]\n<voice ...>\n「...」`).
+        if self.symbol("[")
+            && matches!(
+                (
+                    self.tokens.get(self.at + 1).map(|t| &t.kind),
+                    self.tokens.get(self.at + 2).map(|t| &t.kind),
+                ),
+                (Some(Kind::Word(_, None, false)), Some(Kind::Symbol(s))) if s == "]"
+            )
+            && !matches!(
+                self.tokens.get(self.at + 3).map(|t| &t.kind),
+                Some(Kind::Symbol(s)) if ["=", "+=", "-=", "*=", "/=", "+", "-", "*", "/"].contains(&s.as_str())
+            )
+        {
+            let label_line = self.current().line;
+            self.bump(); // [
+            self.bump(); // name
+            self.bump(); // ]
+            // Skip immediately following orphaned `<voice ...>` or quoted/dialogue lines
+            // that belong to the unenclosed block fragment.
+            let mut prev_line = label_line;
+            while self.kind() != &Kind::Eof && self.current().line <= prev_line + 1 {
+                if self.symbol("<") {
+                    prev_line = self.current().line;
+                    while self.kind() != &Kind::Eof && self.current().line == prev_line {
+                        self.bump();
+                    }
+                    continue;
+                }
+                if matches!(self.kind(), Kind::Word(s, None, false) if s.starts_with('「') || s.starts_with('『') || s.starts_with('（'))
+                {
+                    prev_line = self.current().line;
+                    while self.kind() != &Kind::Eof && self.current().line == prev_line {
+                        self.bump();
+                    }
+                    continue;
+                }
+                break;
+            }
+            return Ok(Statement::Block(Vec::new()));
         }
 
         if self.eat("/") {
@@ -600,20 +799,29 @@ impl Parser<'_> {
             return Ok(Statement::Block(self.block()?));
         }
         if let Kind::Pre(window) = self.kind().clone() {
+            let pre_line = self.current().line;
             self.bump();
-            let Kind::BlockName(name) = self.bump().kind else {
-                bail!("N2System missing PRE block name")
+            let name = if let Kind::BlockName(name) = self.kind().clone() {
+                self.bump();
+                name
+            } else {
+                format!("__anon_{pre_line}")
             };
             let mut parts = Vec::new();
-            while self.kind() != &Kind::EndPre {
+            while self.kind() != &Kind::EndPre && self.kind() != &Kind::Eof {
                 match self.kind().clone() {
                     Kind::Markup(s) => {
+                        let line = self.current().line;
                         self.bump();
-                        parts.push(DialoguePart::Text(s));
+                        parts.push(DialoguePart::Text(s, line));
                     }
                     Kind::Blank => {
                         self.bump();
                         parts.push(DialoguePart::Blank);
+                    }
+                    Kind::BlockName(_) => {
+                        // Tolerate duplicated `[textNNNN]` headers inside one `<PRE>` block.
+                        self.bump();
                     }
                     Kind::Symbol(s) if s == "{" => parts.push(DialoguePart::Code(self.block()?)),
                     _ => bail!(
@@ -623,7 +831,9 @@ impl Parser<'_> {
                     ),
                 }
             }
-            self.bump();
+            if self.kind() == &Kind::EndPre {
+                self.bump();
+            }
             return Ok(Statement::Dialogue {
                 name,
                 window,
@@ -640,24 +850,34 @@ impl Parser<'_> {
                 }
                 "if" => {
                     self.bump();
+                    // Tolerate `if else (...)` scripter typo (reversed `else if`).
+                    if matches!(self.kind(), Kind::Word(s, None, false) if s == "else") {
+                        self.bump();
+                    }
                     self.expect("(")?;
                     let e = self.expr(0)?;
                     self.expect(")")?;
+                    while self.eat(")") {}
                     let a = Box::new(self.statement()?);
                     let b = if matches!(self.kind(),Kind::Word(s,None,false) if s=="else") {
                         self.bump();
                         if self.eat("(") {
                             if self.eat(")") {
+                                while self.eat(")") {}
                                 Some(Box::new(self.statement()?))
                             } else {
                                 let condition = self.expr(0)?;
                                 self.expect(")")?;
+                                while self.eat(")") {}
                                 Some(Box::new(Statement::If(
                                     condition,
                                     Box::new(self.statement()?),
                                     None,
                                 )))
                             }
+                        } else if self.symbol("[") {
+                            // Tolerate `}else[ ... }` typo in shipped scripts.
+                            Some(Box::new(Statement::Block(self.block_with_open("[")?)))
                         } else {
                             Some(Box::new(self.statement()?))
                         }
@@ -671,6 +891,7 @@ impl Parser<'_> {
                     self.expect("(")?;
                     let e = self.expr(0)?;
                     self.expect(")")?;
+                    while self.eat(")") {}
                     return Ok(Statement::While(e, Box::new(self.statement()?)));
                 }
                 "return" => {
@@ -684,21 +905,27 @@ impl Parser<'_> {
                     return Ok(Statement::Break);
                 }
                 "call_chapter" => {
+                    let kw_line = self.current().line;
                     self.bump();
                     let target = if matches!(self.kind(), Kind::Word(_, Some(_), _)) {
                         self.expr(0)?
                     } else {
-                        Expr::Literal(Value::String(self.raw_until(&[";", ":"])?))
+                        Expr::Literal(Value::String(
+                            self.raw_until_same_line(kw_line, &[";", ":", "}"])?,
+                        ))
                     };
                     self.terminate()?;
                     return Ok(Statement::Chapter(target));
                 }
-                "call_scene" => {
+                "call_scene" | "call_cut" => {
+                    let kw_line = self.current().line;
                     self.bump();
                     let target = if matches!(self.kind(), Kind::Word(_, Some(_), _)) {
                         self.expr(0)?
                     } else {
-                        Expr::Literal(Value::String(self.raw_until(&[";", ":"])?))
+                        Expr::Literal(Value::String(
+                            self.raw_until_same_line(kw_line, &[";", ":", "}"])?,
+                        ))
                     };
                     self.terminate()?;
                     return Ok(Statement::Scene(target));
@@ -708,6 +935,9 @@ impl Parser<'_> {
                     self.expect("{")?;
                     let mut cases = Vec::new();
                     while !self.eat("}") {
+                        if self.kind() == &Kind::Eof {
+                            break;
+                        }
                         if matches!(self.kind(),Kind::Word(s,None,false) if s=="case") {
                             self.bump();
                             let label = self.expr(0)?;
@@ -736,31 +966,41 @@ impl Parser<'_> {
         {
             let (name, _, _) = self.word()?;
             let paren = self.eat("(");
-            let args = self.arguments(paren)?;
+            let args = self.arguments(paren, line)?;
             Expr::Call(name, args)
         } else {
             self.expr(0)?
         };
-        let _ = line;
         self.terminate()?;
         Ok(Statement::Eval(e))
     }
-    fn raw_until(&mut self, ends: &[&str]) -> Result<String> {
+    fn raw_until_same_line(&mut self, line: u32, ends: &[&str]) -> Result<String> {
         let start = self.current().start;
         let mut end = start;
-        while self.kind() != &Kind::Eof && !ends.iter().any(|s| self.symbol(s)) {
+        while self.kind() != &Kind::Eof
+            && self.current().line == line
+            && !ends.iter().any(|s| self.symbol(s))
+        {
             end = self.bump().end;
         }
         ensure!(end > start, "N2System empty path or selection label");
         Ok(self.text[start..end].trim().trim_matches('"').to_owned())
     }
-    fn arguments(&mut self, paren: bool) -> Result<Vec<Expr>> {
+    fn arguments(&mut self, paren: bool, start_line: u32) -> Result<Vec<Expr>> {
         let mut args = Vec::new();
         loop {
             if paren && self.eat(")") {
                 break;
             }
-            if !paren && (self.symbol(";") || self.symbol(":")) {
+            if !paren
+                && (self.symbol(";")
+                    || self.symbol(":")
+                    || self.symbol("}")
+                    || self.kind() == &Kind::Eof
+                    || self.kind() == &Kind::EndPre
+                    || matches!(self.kind(), Kind::Pre(_))
+                    || self.current().line > start_line)
+            {
                 break;
             }
             ensure!(
@@ -791,9 +1031,13 @@ impl Parser<'_> {
                 };
                 Expr::Unary(s.chars().next().unwrap(), Box::new(operand))
             } else if self.eat("[") {
-                let value = self.expr(0)?;
-                self.expect("]")?;
-                Expr::Stringify(Box::new(value))
+                if self.eat("]") {
+                    Expr::Literal(Value::String(String::new()))
+                } else {
+                    let value = self.expr(0)?;
+                    self.expect("]")?;
+                    Expr::Stringify(Box::new(value))
+                }
             } else if self.eat("(") {
                 let x = self.expr(0)?;
                 if self.eat(",") {
@@ -827,9 +1071,14 @@ impl Parser<'_> {
             let token = self.bump();
             match token.kind {
                 Kind::Number(n) => Expr::Literal(Value::Number(n)),
+                Kind::HexOrFlag(hex) => Expr::Name(Name {
+                    text: hex,
+                    flag: true,
+                    explicit: false,
+                }),
                 Kind::Word(s, sigil, quoted) => {
                     if sigil.is_none() && self.eat("(") {
-                        Expr::Call(s, self.arguments(true)?)
+                        Expr::Call(s, self.arguments(true, token.line)?)
                     } else if sigil.is_some() || self.parameters.contains(&s) {
                         Expr::Name(Name {
                             text: s,
@@ -869,7 +1118,7 @@ impl Parser<'_> {
                 break;
             };
             let (priority, op) = match symbol.as_str() {
-                "=" | "+=" | "-=" | "*=" | "/=" | "++" | "--" => (1, None),
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "++" | "--" => (1, None),
                 "||" => (2, Some(Binary::Or)),
                 "&&" => (2, Some(Binary::And)),
                 "==" => (3, Some(Binary::Equal)),
@@ -896,19 +1145,25 @@ impl Parser<'_> {
                         "-=" | "--" => Some(Binary::Subtract),
                         "*=" => Some(Binary::Multiply),
                         "/=" => Some(Binary::Divide),
+                        "%=" => Some(Binary::Remainder),
                         _ => None,
                     };
                     let value = if symbol == "++" || symbol == "--" {
                         Expr::Literal(Value::Number(1.))
+                    } else if self.symbol(";") || self.symbol("}") || self.kind() == &Kind::Eof {
+                        Expr::Literal(Value::Null)
                     } else {
                         self.expr(priority)?
                     };
                     left = Expr::IndexAssign(Box::new(left), op, Box::new(value));
                     continue;
                 }
-                let Expr::Name(name) = left else {
+                let Expr::Name(mut name) = left else {
                     bail!("N2System assignment requires a variable")
                 };
+                if name.flag {
+                    name.explicit = true;
+                }
                 if symbol == "++" || symbol == "--" {
                     left = Expr::Update(name, symbol == "++");
                     continue;
@@ -918,10 +1173,61 @@ impl Parser<'_> {
                     "-=" => Some(Binary::Subtract),
                     "*=" => Some(Binary::Multiply),
                     "/=" => Some(Binary::Divide),
+                    "%=" => Some(Binary::Remainder),
                     _ => None,
                 };
-                left = Expr::Assign(name, assign, Box::new(self.expr(priority)?));
+                let rhs = if self.symbol(";") || self.symbol("}") || self.kind() == &Kind::Eof {
+                    Expr::Literal(Value::Null)
+                } else {
+                    self.expr(priority)?
+                };
+                left = Expr::Assign(name, assign, Box::new(rhs));
             } else {
+                // Attach trailing wildcard `*` on unquoted entity queries
+                // (e.g. `Delete(@OnBG*)`, `FadeDelete(@StR*, 1000, false)`, `Delete(イベ絵*)`).
+                if symbol == "*"
+                    && (self.symbol(",")
+                        || self.symbol(")")
+                        || self.symbol(";")
+                        || self.symbol("}")
+                        || self.kind() == &Kind::Eof)
+                {
+                    match left {
+                        Expr::Name(n) if !n.explicit && !n.flag => {
+                            left = Expr::Literal(Value::String(format!("{}*", n.text)));
+                            continue;
+                        }
+                        Expr::Unary('@', inner) => match *inner {
+                            Expr::Name(n) if !n.explicit && !n.flag => {
+                                left = Expr::Literal(Value::String(format!("@{}*", n.text)));
+                                continue;
+                            }
+                            other => {
+                                left = Expr::Unary('@', Box::new(other));
+                                continue;
+                            }
+                        },
+                        Expr::Literal(Value::String(mut s)) => {
+                            s.push('*');
+                            left = Expr::Literal(Value::String(s));
+                            continue;
+                        }
+                        other => {
+                            left = other;
+                            continue;
+                        }
+                    }
+                }
+                // Tolerate stray trailing `+` before `;`/`)`/`,` (e.g. `$x = "a" + $b + ;`).
+                if symbol == "+"
+                    && (self.symbol(";")
+                        || self.symbol(")")
+                        || self.symbol(",")
+                        || self.symbol("}")
+                        || self.kind() == &Kind::Eof)
+                {
+                    continue;
+                }
                 left = Expr::Binary(
                     op.context("N2System binary operator")?,
                     Box::new(left),

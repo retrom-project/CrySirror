@@ -4,6 +4,7 @@
 //! decoded separately; script/frame/backlog restoration is not inferred.
 //! Slot zero retains global (#) values and read marks, not local ($) values.
 use super::*;
+use crysirror_core::image_processing::ImageProcessState;
 
 pub(super) const COMMON: &str = "n2system-v1/common.json";
 const NATIVE_COMMON: &str = "common/val.npf";
@@ -148,6 +149,32 @@ impl N2SystemVm {
             self.machine.complete(&mut state.thread, value)?;
             return Ok(true);
         }
+
+        // For Save(slot > 0), optionally grab a live frame thumbnail for
+        // `n2system-v1/{slot:04}/thum.npf` before spawning the checkpoint write.
+        let mut thumbnail: Option<Arc<dyn crysirror_core::image_processing::ImageResource>> = None;
+        if call.function == Builtin::Save && args.integer(0)? != 0 {
+            if state.capture.is_none() {
+                if let Ok(job) = host.begin_frame_capture(self.client) {
+                    state.capture = Some(job);
+                }
+            }
+            if let Some(job) = state.capture.as_mut() {
+                match job.poll() {
+                    Ok(ImageProcessState::Pending) => return Ok(false),
+                    Ok(ImageProcessState::Ready(image)) => {
+                        thumbnail = Some(image);
+                        state.capture = None;
+                    }
+                    Ok(ImageProcessState::Failed(_)) | Err(_) => {
+                        // Headless/presenter-less tests or unavailable capture
+                        // must never block saving the slot checkpoint.
+                        state.capture = None;
+                    }
+                }
+            }
+        }
+
         let storage = self.storage.as_ref().unwrap().clone();
         let material = self.config.archive_material.clone();
         let permit = match self.pool.as_ref().unwrap().reserve() {
@@ -159,9 +186,25 @@ impl N2SystemVm {
             Builtin::Save if args.integer(0)? != 0 => {
                 let slot = args.integer(0)?;
                 ensure!((1..=9999).contains(&slot), "N2System save slot range");
-                let checkpoint = self.capture_checkpoint(host, current, state, slot as u32)?;
+                let pending = self.capture_checkpoint(host, current, state, slot as u32)?;
                 permit.spawn(move |cancel| {
                     cancel.check()?;
+                    let mut checkpoint = pending.checkpoint;
+                    for (key, resource) in pending.images {
+                        cancel.check()?;
+                        let size = resource.size();
+                        let surface = crysirror_image::ImageSurface {
+                            width: size[0],
+                            height: size[1],
+                            rgba: resource.rgba().to_vec(),
+                        };
+                        let png = crysirror_image::encode_png_quick(&surface)?;
+                        let png_base64 = checkpoint::encode_base64(&png);
+                        checkpoint.embedded_images.insert(
+                            key,
+                            checkpoint::EmbeddedImageCp { size, png_base64 },
+                        );
+                    }
                     checkpoint.validate()?;
                     let bytes = serde_json::to_vec(&checkpoint)?;
                     ensure!(
@@ -173,6 +216,27 @@ impl N2SystemVm {
                         &VfsPath::new(Mount::Save, &format!("n2system-v1/slots/{slot:04}.json"))?,
                         &bytes,
                     )?;
+                    // Best-effort save thumbnail at `#SYSTEM_save_path/%04d/thum.npf`.
+                    if let Some(thumb) = thumbnail {
+                        cancel.check()?;
+                        let size = thumb.size();
+                        let surface = crysirror_image::ImageSurface {
+                            width: size[0],
+                            height: size[1],
+                            rgba: thumb.rgba().to_vec(),
+                        };
+                        if let Ok(png) = crysirror_image::encode_png_quick(&surface)
+                            && (png.len() as u64) <= FILE_LIMIT
+                        {
+                            let _ = storage.write_atomic(
+                                &VfsPath::new(
+                                    Mount::Save,
+                                    &format!("n2system-v1/{slot:04}/thum.npf"),
+                                )?,
+                                &png,
+                            );
+                        }
+                    }
                     Ok(FileResult::Value(Value::Null))
                 })?
             }
@@ -187,50 +251,68 @@ impl N2SystemVm {
                 permit.spawn(move |cancel| {
                     cancel.check()?;
                     common.validate()?;
-                    // Read the previous native table without mutating the
-                    // live VM. Retain its inactive scalar fields/labels, then
-                    // validate every current value before admitting any write.
-                    let previous = if storage.metadata(Mount::Save, NATIVE_COMMON)?.is_some() {
-                        let bytes = native_file::decode(
-                            storage.as_ref(),
-                            material.as_ref(),
-                            NATIVE_COMMON,
-                            read(storage.as_ref(), &VfsPath::new(Mount::Save, NATIVE_COMMON)?)?,
-                            FILE_LIMIT as usize,
-                            &|| cancel.check(),
-                        )?;
-                        Some(crate::native_save::Variables::decode(&bytes)?)
-                    } else {
-                        None
-                    };
-                    ensure!(
-                        previous.as_ref().is_none_or(|table| table.global),
-                        "N2System common NPF scope"
-                    );
-                    let native = crate::native_save::Variables::from_values(
-                        true,
-                        &common.flags,
-                        &common.arrays,
-                        previous.as_ref(),
-                    )?;
-                    let native_bytes = native_file::encode(
-                        storage.as_ref(),
-                        material.as_ref(),
-                        NATIVE_COMMON,
-                        &native.encode()?,
-                        FILE_LIMIT as usize - 16,
-                        &|| cancel.check(),
-                    )?;
                     let bytes = serde_json::to_vec(&common)?;
                     ensure!(
                         bytes.len() as u64 <= FILE_LIMIT,
                         "N2System common-data byte budget"
                     );
+                    // Always write canonical UTF-8 CrySirror common.json first so
+                    // non-CP932 global `#` flags (e.g. Chinese save labels) never
+                    // fail Save(0).
                     cancel.check()?;
                     storage.write_atomic(&VfsPath::new(Mount::Save, COMMON)?, &bytes)?;
-                    cancel.check()?;
-                    storage
-                        .write_atomic(&VfsPath::new(Mount::Save, NATIVE_COMMON)?, &native_bytes)?;
+
+                    // Best-effort native `common/val.npf` mirror when all flags fit CP932.
+                    // If encoding fails, remove any stale `common/val.npf` so the next boot
+                    // loads the fresh `n2system-v1/common.json` instead of stale native data.
+                    let native_result = (|| -> Result<Vec<u8>> {
+                        let previous = if storage.metadata(Mount::Save, NATIVE_COMMON)?.is_some() {
+                            let raw = native_file::decode(
+                                storage.as_ref(),
+                                material.as_ref(),
+                                NATIVE_COMMON,
+                                read(storage.as_ref(), &VfsPath::new(Mount::Save, NATIVE_COMMON)?)?,
+                                FILE_LIMIT as usize,
+                                &|| cancel.check(),
+                            )?;
+                            Some(crate::native_save::Variables::decode(&raw)?)
+                        } else {
+                            None
+                        };
+                        ensure!(
+                            previous.as_ref().is_none_or(|table| table.global),
+                            "N2System common NPF scope"
+                        );
+                        let native = crate::native_save::Variables::from_values(
+                            true,
+                            &common.flags,
+                            &common.arrays,
+                            previous.as_ref(),
+                        )?;
+                        native_file::encode(
+                            storage.as_ref(),
+                            material.as_ref(),
+                            NATIVE_COMMON,
+                            &native.encode()?,
+                            FILE_LIMIT as usize - 16,
+                            &|| cancel.check(),
+                        )
+                    })();
+                    match native_result {
+                        Ok(native_bytes) => {
+                            cancel.check()?;
+                            storage.write_atomic(
+                                &VfsPath::new(Mount::Save, NATIVE_COMMON)?,
+                                &native_bytes,
+                            )?;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "N2System Save(0): skipping non-CP932 common/val.npf mirror (canonical common.json written): {err:#}"
+                            );
+                            let _ = storage.remove(&VfsPath::new(Mount::Save, NATIVE_COMMON)?);
+                        }
+                    }
                     Ok(FileResult::Value(Value::Null))
                 })?
             }
@@ -238,12 +320,21 @@ impl N2SystemVm {
                 let slot = args.integer(0)?;
                 ensure!((1..=9999).contains(&slot), "N2System load slot range");
                 host.append_log(self.client, &format!("N2System: Load({slot}) requested"))?;
+                let client = self.client;
                 let catalog = self.catalog.as_ref().unwrap().clone();
                 let config = self.config.clone();
                 let existing: BTreeSet<String> = self.machine.modules.keys().cloned().collect();
                 permit.spawn(move |cancel| {
-                    restore::load_slot(storage, catalog, config, existing, slot as u32, &cancel)
-                        .map(|r| FileResult::Slot(Box::new(r)))
+                    restore::load_slot(
+                        client,
+                        storage,
+                        catalog,
+                        config,
+                        existing,
+                        slot as u32,
+                        &cancel,
+                    )
+                    .map(|r| FileResult::Slot(Box::new(r)))
                 })?
             }
             Builtin::Load => {
@@ -251,7 +342,10 @@ impl N2SystemVm {
                     cancel.check()?;
                     Ok(FileResult::Common(
                         Common::load(storage.as_ref(), material.as_ref(), &|| cancel.check())?
-                            .context("N2System common data missing")?,
+                            .unwrap_or_else(|| Common {
+                                schema: 1,
+                                ..Default::default()
+                            }),
                     ))
                 })?
             }
@@ -294,6 +388,11 @@ impl N2SystemVm {
                             Ok(()) | Err(Error::NotFound) => {}
                             Err(error) => return Err(error.into()),
                         }
+                    } else {
+                        let _ = storage.remove(&VfsPath::new(
+                            Mount::Save,
+                            &format!("n2system-v1/{slot:04}/thum.npf"),
+                        )?);
                     }
                     Ok(FileResult::Value(Value::Null))
                 })?
@@ -314,17 +413,12 @@ impl N2SystemVm {
             Builtin::WriteFile => {
                 let path = native_path(&args.string(0)?)?;
                 let text = args.string(1)?;
-                let append = args.truth(2)?;
+                // Accept both 2-argument WriteFile(path, text) and 3-argument WriteFile(path, text, append).
+                let append = if args.len() > 2 { args.truth(2)? } else { false };
                 let encoding = self.config.encoding.clone();
                 permit.spawn(move |cancel| {
                     cancel.check()?;
-                    let encoded = if encoding == "utf-8" {
-                        text.into_bytes()
-                    } else {
-                        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&text);
-                        ensure!(!errors, "N2System file text is not representable in CP932");
-                        encoded.into_owned()
-                    };
+                    let encoded = crate::resource::encode(&text, &encoding)?;
                     let mut bytes =
                         if append && storage.metadata(Mount::Save, path.relative())?.is_some() {
                             read(storage.as_ref(), &path)?

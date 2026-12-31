@@ -47,10 +47,13 @@ fn string(record: &[u8], offset: &mut usize, limit: usize) -> Result<String> {
         len < limit && tail.get(len..len + 4) == Some(&[0, 0, 0, 0]),
         "N2 variable NPF string extent"
     );
-    let (text, _, errors) = encoding_rs::SHIFT_JIS.decode(&tail[..len]);
-    ensure!(!errors, "N2 variable NPF malformed CP932");
+    let slice = &tail[..len];
+    let text = match encoding_rs::SHIFT_JIS.decode(slice) {
+        (text, _, false) => text.into_owned(),
+        _ => crate::resource::decode(slice, "auto").context("N2 variable NPF string decode")?,
+    };
     *offset += len + 4;
-    Ok(text.into_owned())
+    Ok(text)
 }
 impl Variables {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {

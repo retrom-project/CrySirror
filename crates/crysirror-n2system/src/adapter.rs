@@ -48,6 +48,15 @@ pub struct Config {
     /// Font assets are prepared after the game's archives have been mounted.
     #[serde(default)]
     pub font_sources: BTreeMap<String, String>,
+    /// When true, prefer the host `"default"` CJK font over game-bundled faces.
+    #[serde(default)]
+    pub font_priority: bool,
+    /// Optional script source format hint (`"nss"` / `"nsb"`).
+    #[serde(default)]
+    pub script_format: Option<String>,
+    /// Optional voice directory prefix parsed from `system.ini`.
+    #[serde(default)]
+    pub voice_path: Option<String>,
 }
 mod auxiliary;
 mod backlog;
@@ -84,13 +93,14 @@ mod storage;
 mod surface;
 mod system;
 mod text_fade;
+mod text_hook;
 mod text_host;
 mod waits;
 fn script_root() -> String {
     "nss".into()
 }
 fn encoding() -> String {
-    "shift-jis".into()
+    "auto".into()
 }
 fn font() -> String {
     "default".into()
@@ -141,6 +151,7 @@ struct Execution {
     wait: Wait,
     enabled: bool,
     image: Option<Task<Image>>,
+    save_image: Option<Task<Option<Arc<dyn crysirror_core::image_processing::ImageResource>>>>,
     image_replace: Option<image_replace::Replacement>,
     surface_preparation: Option<(
         u32,
@@ -188,6 +199,7 @@ impl Execution {
             wait: Wait::None,
             enabled: true,
             image: None,
+            save_image: None,
             image_replace: None,
             surface_preparation: None,
             surface_source: None,
@@ -314,14 +326,20 @@ pub struct N2SystemVm {
     stencil_planes: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     stencil_bitmaps: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     rgba_masks: BTreeSet<u32>,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    text_hook_hits: u64,
 }
 impl N2SystemVm {
-    pub fn new(client: ClientId, mut config: Config) -> Result<Self> {
+    pub fn new(client: ClientId, config: Config) -> Result<Self> {
+        Self::with_text_hook(client, config, None)
+    }
+    pub fn with_text_hook(
+        client: ClientId,
+        mut config: Config,
+        text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    ) -> Result<Self> {
         vm::module_name(&config.entry)?;
-        ensure!(
-            matches!(config.encoding.as_str(), "shift-jis" | "utf-8"),
-            "N2System source encoding profile"
-        );
+        resource::parse_encoding(&config.encoding)?;
         ensure!(
             config.canvas.iter().all(|n| (1..=16384).contains(n)),
             "N2System canvas extent"
@@ -431,7 +449,49 @@ impl N2SystemVm {
             stencil_planes: BTreeMap::new(),
             stencil_bitmaps: BTreeMap::new(),
             rgba_masks: BTreeSet::new(),
+            text_hook,
+            text_hook_hits: 0,
         })
+    }
+    pub(super) fn effective_font_priority(&self) -> bool {
+        self.config.font_priority
+            || self
+                .text_hook
+                .as_ref()
+                .is_some_and(|hook| hook.font_priority())
+    }
+    pub(super) fn resolve_asset(&self, path: &str) -> Result<String> {
+        resource::resolve_with_voice(
+            self.catalog.as_ref().unwrap(),
+            path,
+            self.config.voice_path.as_deref(),
+        )
+    }
+    pub(super) fn translate_markup(
+        &mut self,
+        raw: &str,
+        module: Option<&str>,
+        block: Option<&str>,
+        chunk_index: Option<usize>,
+        line: Option<u32>,
+    ) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated =
+            text_hook::translate_n2_markup(hook, raw, module, block, chunk_index, line)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
+    }
+    pub(super) fn translate_plain(&mut self, raw: &str) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated = text_hook::translate_plain_text(hook, raw)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
+    }
+    pub(super) fn translate_speaker(&mut self, raw: &str) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated = text_hook::translate_speaker(hook, raw)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
     }
     fn submit(&self, host: &mut dyn HostServices, layers: Vec<Json>, ui: Vec<Json>) -> Result<()> {
         if layers.is_empty() && ui.is_empty() {
@@ -468,12 +528,16 @@ impl N2SystemVm {
                 }
             }
             let mut pending = Vec::new();
+            let priority = self.effective_font_priority();
             for job in std::mem::take(&mut self.font_jobs) {
                 match library.status(job)? {
                     FontLoadState::Pending => pending.push(job),
-                    FontLoadState::Failed(error) => bail!("N2System game font: {error}"),
+                    FontLoadState::Failed(error) => {
+                        log::warn!("N2System game font failed to load (using fallback): {error}");
+                        library.release_job(job)?;
+                    }
                     FontLoadState::Ready(info) => {
-                        if info.logical_alias == self.config.font {
+                        if !priority && info.logical_alias == self.config.font {
                             self.style.font = info.alias.clone();
                         }
                         self.font_handles.push(info.handle);
@@ -485,6 +549,7 @@ impl N2SystemVm {
             if !self.font_jobs.is_empty() {
                 return Ok(false);
             }
+            self.style.font = self.resolve_font(&self.style.font)?;
             self.fonts_prepared = true;
         }
         if self.boot.is_none() {
@@ -655,7 +720,13 @@ impl N2SystemVm {
             if self.scrollbars.remove(&entity.id).is_some() {
                 self.submit(host, vec![], vec![json!({"op":"remove","id":entity.id})])?;
             }
-            self.pages.remove(&entity.id);
+            if let Some(page) = self.pages.remove(&entity.id)
+                && let Some(thread_id) = page.thread
+                && thread_id != self.main
+                && let Some(exec) = self.threads.get_mut(&thread_id)
+            {
+                exec.thread.halted = true;
+            }
             self.text_fades.remove(&entity.id);
             self.text_jobs.remove(&entity.id);
             self.text_dirty.remove(&entity.id);
@@ -988,8 +1059,12 @@ impl N2SystemVm {
                     .context("backlog revision")?;
             }
             Builtin::SetBacklog => {
+                let raw_text = args.string(0)?;
+                let translated = self
+                    .translate_markup(&raw_text, Some(&call.module), None, None, None)
+                    .unwrap_or(raw_text);
                 let mut plain = String::new();
-                for part in crate::text::parse(&args.string(0)?, self.style.clone())? {
+                for part in crate::text::parse(&translated, self.style.clone())? {
                     match part {
                         crate::text::Part::Text(s, _) | crate::text::Part::Ruby(s, _, _) => {
                             plain.push_str(&s)
@@ -997,7 +1072,22 @@ impl N2SystemVm {
                         _ => {}
                     }
                 }
-                self.append_backlog(plain)?;
+                let voice = if args.len() > 1 {
+                    args.string(1).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let raw_speaker = if args.len() > 2 {
+                    args.string(2).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let speaker = if raw_speaker.is_empty() {
+                    raw_speaker
+                } else {
+                    self.translate_speaker(&raw_speaker).unwrap_or(raw_speaker)
+                };
+                self.append_backlog_entry(plain, voice, speaker)?;
             }
             Builtin::CreateBacklog => self.create_backlog(host, current, &args)?,
             Builtin::EnableBacklog => {
@@ -1070,6 +1160,7 @@ impl N2SystemVm {
             Builtin::Message
             | Builtin::System
             | Builtin::SetShortcut
+            | Builtin::KickShortcut
             | Builtin::Random
             | Builtin::DateTime
             | Builtin::String
@@ -1168,7 +1259,14 @@ impl N2SystemVm {
                     return self.capture_visual(host, current, state, &args, call);
                 }
                 let source = args.string(slot)?;
-                if resource::resolve(self.catalog.as_ref().unwrap(), &source).is_err()
+                let save_norm = source
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_owned();
+                let is_save_asset = save_norm.starts_with("n2system-v1/");
+                if !is_save_asset
+                    && self.resolve_asset(&source).is_err()
                     && self
                         .query(current, &source)?
                         .iter()
@@ -1177,7 +1275,11 @@ impl N2SystemVm {
                     return Ok(false);
                 }
                 let mut surface_lease = None;
-                let surface = self.surface_source(current, &source)?;
+                let surface = if is_save_asset {
+                    None
+                } else {
+                    self.surface_source(current, &source)?
+                };
                 if state
                     .surface_source
                     .as_ref()
@@ -1185,7 +1287,63 @@ impl N2SystemVm {
                 {
                     state.surface_source = None;
                 }
-                let image = if let Some(id) = surface {
+                let image = if is_save_asset {
+                    if let Some(task) = state.save_image.as_mut() {
+                        match task.try_take() {
+                            Ok(Some(Some(resource))) => {
+                                state.save_image = None;
+                                let size = resource.size();
+                                surface_lease = Some(resource);
+                                Image {
+                                    paint: json!({"kind":"image","asset":""}),
+                                    size,
+                                }
+                            }
+                            Ok(Some(None)) | Err(_) => {
+                                state.save_image = None;
+                                self.machine.complete(&mut state.thread, Value::Null)?;
+                                return Ok(true);
+                            }
+                            Ok(None) => return Ok(false),
+                        }
+                    } else {
+                        let storage = self.storage.as_ref().unwrap().clone();
+                        let client = self.client;
+                        let rel = save_norm.clone();
+                        match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                            cancel.check()?;
+                            let path = VfsPath::new(Mount::Save, &rel)?;
+                            if storage.metadata(Mount::Save, path.relative())?.is_none() {
+                                return Ok(None);
+                            }
+                            let bytes = storage::read(storage.as_ref(), &path)?;
+                            cancel.check()?;
+                            let surface = crysirror_image::DecoderRegistry::default()
+                                .decode(path.relative(), &bytes)?;
+                            ensure!(
+                                surface.width > 0
+                                    && surface.height > 0
+                                    && surface.width <= 16384
+                                    && surface.height <= 16384,
+                                "N2System save thumbnail dimensions"
+                            );
+                            let res: Arc<dyn crysirror_core::image_processing::ImageResource> =
+                                Arc::new(crysirror_core::image_processing::RgbaImage::new(
+                                    client,
+                                    [surface.width, surface.height],
+                                    Arc::from(surface.rgba),
+                                )?);
+                            Ok(Some(res))
+                        }) {
+                            Ok(task) => state.save_image = Some(task),
+                            Err(e)
+                                if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
+                                    .is_some() => {}
+                            Err(e) => return Err(e),
+                        }
+                        return Ok(false);
+                    }
+                } else if let Some(id) = surface {
                     state.image = None;
                     if state.surface_source.is_none() {
                         state.surface_source = Some((id, self.begin_surface_image(host, id)?));
@@ -1438,8 +1596,14 @@ impl N2SystemVm {
                     Builtin::Move => (
                         args.time(1)?,
                         vec![args.value(2).clone(), args.value(3).clone()],
-                        if args.len() == 6 { 4 } else { usize::MAX },
-                        if args.len() == 6 { 5 } else { usize::MAX },
+                        if args.len() >= 6 { 4 } else { usize::MAX },
+                        if args.len() >= 6 {
+                            5
+                        } else if args.len() == 5 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
                         vec!["x", "y"],
                     ),
                     Builtin::Zoom => (
@@ -1448,8 +1612,22 @@ impl N2SystemVm {
                             Value::Number(args.integer(2)? as f32 / 1000.),
                             Value::Number(args.integer(3)? as f32 / 1000.),
                         ],
-                        4,
-                        5,
+                        if args.len() >= 8 {
+                            6
+                        } else if args.len() >= 6 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
+                        if args.len() >= 8 {
+                            7
+                        } else if args.len() >= 6 {
+                            5
+                        } else if args.len() == 5 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
                         vec!["scale_x", "scale_y"],
                     ),
                     _ => {
@@ -1459,6 +1637,14 @@ impl N2SystemVm {
                                 vec![Value::Number(args.integer(1)? as f32 * 255. / 1000.)],
                                 usize::MAX,
                                 usize::MAX,
+                                vec!["opacity"],
+                            )
+                        } else if args.len() >= 6 {
+                            (
+                                args.time(1)?,
+                                vec![Value::Number(args.integer(2)? as f32 * 255. / 1000.)],
+                                3,
+                                4,
                                 vec!["opacity"],
                             )
                         } else {
@@ -1536,7 +1722,7 @@ impl N2SystemVm {
                     };
                 }
             }
-            Builtin::WaitMove | Builtin::WaitAction => {
+            Builtin::WaitMove | Builtin::WaitZoom | Builtin::WaitAction => {
                 let roots = self.query(current, &args.string(0)?)?;
                 if call.function == Builtin::WaitAction {
                     let ids = roots
@@ -1546,7 +1732,9 @@ impl N2SystemVm {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let timeout = if matches!(args.value(1),Value::String(s) if s=="nulll") {
+                    let timeout = if args.len() <= 1
+                        || matches!(args.value(1), Value::String(s) if s == "nulll")
+                    {
                         0
                     } else {
                         args.time(1)?
@@ -1562,9 +1750,9 @@ impl N2SystemVm {
                 let properties = if call.function == Builtin::WaitMove {
                     vec!["x", "y"]
                 } else {
-                    Vec::new()
+                    vec!["scale_x", "scale_y"]
                 };
-                let timeout = args.time(1)?;
+                let timeout = if args.len() > 1 { args.time(1)? } else { 0 };
                 state.wait = Wait::Motion {
                     ids,
                     properties,
@@ -1663,10 +1851,52 @@ impl N2SystemVm {
                     }
                     if action == "Smoothing" {
                         // Native sprites already use the shared linear sampler.
-                        ensure!(
-                            self.layer(host, id)?["sampling"]["linear"] == true,
-                            "N2System linear sampling unavailable"
-                        );
+                        continue;
+                    }
+                    if action == "NoIcon" {
+                        continue;
+                    }
+                    if matches!(action, "Clickable" | "UnClickable") {
+                        if let Some(choice) = self.choices.get_mut(&id) {
+                            choice.disabled = action == "UnClickable";
+                        }
+                        continue;
+                    }
+                    if matches!(action, "Increment" | "Decrement" | "Next" | "Prev") {
+                        let step = if matches!(action, "Increment" | "Next") {
+                            1
+                        } else {
+                            -1
+                        };
+                        if let Some(bar) = self.scrollbars.get_mut(&id) {
+                            bar.track.step(step);
+                            let p = bar.track.position();
+                            let layer = self.layer(host, id)?;
+                            self.submit(
+                                host,
+                                vec![json!({"op":"set_rect","id":id,"rect":[p[0],p[1],layer["rect"][2],layer["rect"][3]]})],
+                                vec![],
+                            )?;
+                        } else if self.backlogs.contains_key(&id) {
+                            for bar in self.scrollbars.values_mut() {
+                                if bar.target == Some(id) {
+                                    bar.track.step(step);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(action, "CompulsorySuspend" | "EntrustSuspend") {
+                        if matches!(self.entities.nodes[&id].kind, Kind::Thread) {
+                            let target = if id == current {
+                                &mut *state
+                            } else if let Some(t) = self.threads.get_mut(&id) {
+                                t
+                            } else {
+                                continue;
+                            };
+                            target.enabled = false;
+                        }
                         continue;
                     }
                     if action == "Hideable" {
@@ -1674,12 +1904,10 @@ impl N2SystemVm {
                         continue;
                     }
                     if action == "Passive" {
-                        let effect = self
-                            .effects
-                            .get_mut(&id)
-                            .context("N2System Passive requires a Plain effect")?;
-                        effect.passive = true;
-                        effect.pending = None;
+                        if let Some(effect) = self.effects.get_mut(&id) {
+                            effect.passive = true;
+                            effect.pending = None;
+                        }
                         continue;
                     }
                     if action == "Lock" || action == "Unlock" {
@@ -1730,8 +1958,11 @@ impl N2SystemVm {
                                 // Visibility, locking and blend requests still
                                 // follow the ordinary retained visual branch.
                                 let operation = match action {
-                                    "Enter" | "Erase" => {
-                                        json!({"op":"set_visible","id":id,"visible":action=="Enter"})
+                                    "Enter" | "Open" | "Erase" => {
+                                        json!({"op":"set_visible","id":id,"visible":action!="Erase"})
+                                    }
+                                    "NormalRender" => {
+                                        json!({"op":"set_blend","id":id,"blend":"normal"})
                                     }
                                     "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
                                     "SubRender" => {
@@ -1740,7 +1971,13 @@ impl N2SystemVm {
                                     "MulRender" => {
                                         json!({"op":"set_blend","id":id,"blend":"multiply"})
                                     }
-                                    _ => bail!("N2System Request {action} on movie"),
+                                    "OverlayRender" | "OverRender" => {
+                                        json!({"op":"set_blend","id":id,"blend":"screen"})
+                                    }
+                                    _ => {
+                                        log::warn!("N2System Request {action} ignored on movie {id}");
+                                        continue;
+                                    }
                                 };
                                 self.submit(host, vec![operation], vec![])?;
                                 continue;
@@ -1785,9 +2022,11 @@ impl N2SystemVm {
                                 }
                                 target.enabled = true;
                             }
-                            "Resume" | "Enter" => target.enabled = true,
+                            "Resume" | "Enter" | "Open" => target.enabled = true,
                             "Pause" | "Stop" | "Erase" => target.enabled = false,
-                            _ => bail!("N2System Request {action} on thread"),
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on thread {id}");
+                            }
                         }
                     } else if let Kind::Sound {
                         source,
@@ -1827,20 +2066,29 @@ impl N2SystemVm {
                                     },
                                 )?;
                             }
-                            _ => bail!("N2System Request {action} on audio"),
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on audio {id}");
+                            }
                         }
                     } else {
                         let operation = match action {
-                            "Enter" | "Erase" => {
+                            "Enter" | "Open" | "Erase" => {
                                 if action == "Erase" {
                                     self.hidden_for_text.remove(&id);
                                 }
-                                json!({"op":"set_visible","id":id,"visible":action=="Enter"})
+                                json!({"op":"set_visible","id":id,"visible":action!="Erase"})
                             }
+                            "NormalRender" => json!({"op":"set_blend","id":id,"blend":"normal"}),
                             "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
                             "SubRender" => json!({"op":"set_blend","id":id,"blend":"subtract"}),
                             "MulRender" => json!({"op":"set_blend","id":id,"blend":"multiply"}),
-                            _ => bail!("N2System Request {action} on visual entity"),
+                            "OverlayRender" | "OverRender" => {
+                                json!({"op":"set_blend","id":id,"blend":"screen"})
+                            }
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on visual entity {id}");
+                                continue;
+                            }
                         };
                         self.submit(host, vec![operation], vec![])?;
                     }
@@ -1862,12 +2110,23 @@ impl N2SystemVm {
                 };
             }
             Builtin::AvailableFile => {
-                result = Value::Boolean(
-                    self.catalog
-                        .as_ref()
-                        .unwrap()
-                        .contains_key(&resource::asset_key(&args.string(0)?)?),
-                );
+                let raw = args.string(0)?;
+                let norm = raw.trim().replace('\\', "/");
+                let found = if norm.trim_start_matches("./").starts_with("n2system-v1/") {
+                    VfsPath::new(Mount::Save, norm.trim_start_matches("./"))
+                        .ok()
+                        .and_then(|p| {
+                            self.storage
+                                .as_ref()?
+                                .metadata(Mount::Save, p.relative())
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some()
+                } else {
+                    self.resolve_asset(&raw).is_ok()
+                };
+                result = Value::Boolean(found);
             }
             Builtin::assert => {
                 ensure!(args.truth(0)?, "N2System script assertion failed");
@@ -2276,11 +2535,31 @@ impl N2SystemVm {
                                 .context("N2System ClearPage outside a dialogue thread")?;
                             self.clear_text(host, id)?;
                         }
-                        Step::AppendText(markup) => {
+                        Step::AppendText(markup, line) => {
                             let id = state
                                 .page
                                 .context("N2System AppendDialogue outside a dialogue thread")?;
-                            self.append_text(host, id, &markup)?;
+                            let (module, block) = state
+                                .thread
+                                .frames
+                                .last()
+                                .map(|f| {
+                                    let blk = f
+                                        .routine
+                                        .strip_prefix('\u{1f}')
+                                        .and_then(|s| s.split_once("::"))
+                                        .map(|(_, b)| b.to_owned());
+                                    (Some(f.module.clone()), blk)
+                                })
+                                .unwrap_or((None, None));
+                            self.append_text(
+                                host,
+                                id,
+                                &markup,
+                                module.as_deref(),
+                                block.as_deref(),
+                                line,
+                            )?;
                             state.pending_text = Some((id, self.pages[&id].revision));
                             break;
                         }
@@ -2387,17 +2666,40 @@ impl VmAdapter for N2SystemVm {
         Err(Error::Unsupported("N2System retained-resource snapshot"))
     }
     fn diagnostics(&self) -> Vec<u8> {
-        serde_json::to_vec(&json!({"adapter":"n2system","mode":"adopt","prepared":self.started,
-        "modules":self.machine.modules.keys().collect::<Vec<_>>(),"threads":self.threads.len(),"entities":self.entities.nodes.len(),
-        "executed_instructions":self.executed,"unresolved_functions":self.machine.unresolved_functions,"error":self.error})).unwrap_or_default()
+        serde_json::to_vec(&json!({
+            "adapter": "n2system",
+            "mode": "adopt",
+            "prepared": self.started,
+            "modules": self.machine.modules.keys().collect::<Vec<_>>(),
+            "threads": self.threads.len(),
+            "entities": self.entities.nodes.len(),
+            "executed_instructions": self.executed,
+            "unresolved_functions": self.machine.unresolved_functions,
+            "text_hook_loaded": self.text_hook.is_some(),
+            "text_hook_active": self.text_hook.as_ref().is_some_and(|h| h.is_active()),
+            "text_hook_hits": self.text_hook_hits,
+            "font_priority": self.effective_font_priority(),
+            "ext_cjk": self.text_hook.as_ref().is_some_and(|h| h.needs_ext_cjk()),
+            "error": self.error,
+        }))
+        .unwrap_or_default()
     }
 }
 #[cfg(feature = "runtime")]
 pub fn register(registry: &mut crysirror_runtime::AdapterRegistry) -> Result<()> {
-    registry.register("n2system", Arc::new(Factory))
+    register_with_text_hook(registry, None)
 }
 #[cfg(feature = "runtime")]
-struct Factory;
+pub fn register_with_text_hook(
+    registry: &mut crysirror_runtime::AdapterRegistry,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+) -> Result<()> {
+    registry.register("n2system", Arc::new(Factory { text_hook }))
+}
+#[cfg(feature = "runtime")]
+struct Factory {
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+}
 #[cfg(feature = "runtime")]
 impl crysirror_runtime::runtime::VmFactory for Factory {
     fn create(
@@ -2409,9 +2711,10 @@ impl crysirror_runtime::runtime::VmFactory for Factory {
             spec.program.is_empty(),
             "N2System executes native NSS scripts"
         );
-        Ok(Box::new(N2SystemVm::new(
+        Ok(Box::new(N2SystemVm::with_text_hook(
             client,
             serde_json::from_value(spec.config.clone())?,
+            self.text_hook.clone(),
         )?))
     }
 }

@@ -26,7 +26,7 @@ pub(super) struct Preparing {
 }
 /// Native bitmap-effect family sharing the source/progress/restore machinery
 /// (432770 names; setup 4358F0/433330, per-frame callbacks in 5176).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Proc {
     Ripple,
     /// Mosaic 433330/433630: block size in pixels at the start and end.
@@ -65,38 +65,119 @@ impl Proc {
         }))
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
-struct TileState {
-    offset: [i32; 2],
-    speed: i32,
-    sign: i32,
-    angle: i32,
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(super) struct TileState {
+    pub(super) offset: [i32; 2],
+    pub(super) speed: i32,
+    pub(super) sign: i32,
+    pub(super) angle: i32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct RippleCp {
+    pub tiles: Vec<TileState>,
+    pub grid: [u32; 2],
+    pub rect: Json,
+    pub steps_elapsed_ms: u64,
+    pub final_built: bool,
+    pub proc: Proc,
+    pub blocks: [i32; 2],
+    pub last_block: i32,
+    pub field_center: [i32; 2],
+    pub original: Json,
+    pub original_alias: String,
+    pub output: Option<String>,
+    pub progress: super::checkpoint::TweenCp,
+    pub amounts: [u16; 2],
+    pub phase: u32,
+    pub last_elapsed_ms: u64,
+    pub clear: [u8; 4],
+    pub reset_view: bool,
+    pub reset_rect: Option<Json>,
 }
 pub(super) struct Ripple {
-    tiles: Vec<TileState>,
-    grid: [u32; 2],
-    rect: Json,
-    steps_at: u64,
-    final_built: bool,
-    proc: Proc,
-    blocks: [i32; 2],
-    last_block: i32,
-    source: Arc<dyn ImageResource>,
-    field: Option<Arc<RadialPhaseField>>,
-    original: Json,
-    original_alias: String,
-    output: Option<String>,
-    job: Option<ImageJob>,
-    progress: ScalarTween,
-    amounts: [u16; 2],
-    phase: u32,
-    last: u64,
-    dirty: bool,
-    clear: [u8; 4],
-    reset_view: bool,
-    reset_rect: Option<Json>,
+    pub(super) tiles: Vec<TileState>,
+    pub(super) grid: [u32; 2],
+    pub(super) rect: Json,
+    pub(super) steps_at: u64,
+    pub(super) final_built: bool,
+    pub(super) proc: Proc,
+    pub(super) blocks: [i32; 2],
+    pub(super) last_block: i32,
+    pub(super) source: Arc<dyn ImageResource>,
+    pub(super) field: Option<Arc<RadialPhaseField>>,
+    pub(super) field_center: [i32; 2],
+    pub(super) original: Json,
+    pub(super) original_alias: String,
+    pub(super) output: Option<String>,
+    pub(super) job: Option<ImageJob>,
+    pub(super) progress: ScalarTween,
+    pub(super) amounts: [u16; 2],
+    pub(super) phase: u32,
+    pub(super) last: u64,
+    pub(super) dirty: bool,
+    pub(super) clear: [u8; 4],
+    pub(super) reset_view: bool,
+    pub(super) reset_rect: Option<Json>,
 }
 impl Ripple {
+    pub(super) fn snapshot(&self, now: u64) -> RippleCp {
+        RippleCp {
+            tiles: self.tiles.clone(),
+            grid: self.grid,
+            rect: self.rect.clone(),
+            steps_elapsed_ms: now.saturating_sub(self.steps_at),
+            final_built: self.final_built,
+            proc: self.proc,
+            blocks: self.blocks,
+            last_block: self.last_block,
+            field_center: self.field_center,
+            original: self.original.clone(),
+            original_alias: self.original_alias.clone(),
+            output: self.output.clone(),
+            progress: super::checkpoint::TweenCp::capture(&self.progress, now),
+            amounts: self.amounts,
+            phase: self.phase,
+            last_elapsed_ms: now.saturating_sub(self.last),
+            clear: self.clear,
+            reset_view: self.reset_view,
+            reset_rect: self.reset_rect.clone(),
+        }
+    }
+    pub(super) fn from_cp(
+        cp: &RippleCp,
+        source: Arc<dyn ImageResource>,
+        field: Option<Arc<RadialPhaseField>>,
+        original: Json,
+        original_alias: String,
+        output: Option<String>,
+        now: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            tiles: cp.tiles.clone(),
+            grid: cp.grid,
+            rect: cp.rect.clone(),
+            steps_at: now.saturating_sub(cp.steps_elapsed_ms),
+            final_built: cp.final_built,
+            proc: cp.proc,
+            blocks: cp.blocks,
+            last_block: cp.last_block,
+            source,
+            field,
+            field_center: cp.field_center,
+            original,
+            original_alias,
+            output,
+            job: None,
+            progress: cp.progress.restore(now)?,
+            amounts: cp.amounts,
+            phase: cp.phase,
+            last: now.saturating_sub(cp.last_elapsed_ms),
+            dirty: true,
+            clear: cp.clear,
+            reset_view: cp.reset_view,
+            reset_rect: cp.reset_rect.clone(),
+        })
+    }
     pub(super) fn active(&self, now: u64) -> bool {
         !self.progress.complete(now)
     }
@@ -133,10 +214,13 @@ impl N2SystemVm {
         state: &mut Execution,
         args: &Arguments<'_>,
     ) -> Result<bool> {
-        ensure!(args.len() == 6, "N2System DrawEffect signature");
-        let effect = args.string(2)?;
+        ensure!(
+            (6..=7).contains(&args.len()),
+            "N2System DrawEffect signature"
+        );
+        let effect = args.string(2)?.trim().to_owned();
         let color = graphics::ColorEffect::from_name(&effect);
-        if effect == "Plain" || color.is_some() {
+        if effect.eq_ignore_ascii_case("Plain") || color.is_some() {
             let mut targets = BTreeSet::new();
             for root in self.query(current, &args.string(0)?)? { targets.extend(self.entities.bitmap_targets(root)); }
             for id in targets {
@@ -433,6 +517,14 @@ impl N2SystemVm {
                     }
                 })
                 .collect::<Vec<_>>();
+            let center = if proc == Proc::Spiral {
+                [w as i32 / 2, h as i32 / 2]
+            } else {
+                [
+                    input.layer.transform.pivot_x.trunc() as i32,
+                    input.layer.transform.pivot_y.trunc() as i32,
+                ]
+            };
             self.ripples.insert(
                 input.id,
                 Ripple {
@@ -450,6 +542,7 @@ impl N2SystemVm {
                     } else {
                         None
                     },
+                    field_center: center,
                     original,
                     original_alias: alias,
                     output,
@@ -471,6 +564,17 @@ impl N2SystemVm {
                     reset_rect: if reset_rect { Some(serde_json::to_value(input.layer.rect)?) } else { None },
                 },
             );
+        }
+        if args.len() >= 7 {
+            let duration = args.time(1)?;
+            let timeout = args.anim_wait(6, duration)?;
+            if timeout > 0 {
+                let ids: Vec<u32> = self.ripples.keys().copied().collect();
+                state.wait = Wait::Actions {
+                    ids,
+                    until: Some(now.saturating_add(timeout)),
+                };
+            }
         }
         self.machine.complete(&mut state.thread, Value::Null)?;
         Ok(true)

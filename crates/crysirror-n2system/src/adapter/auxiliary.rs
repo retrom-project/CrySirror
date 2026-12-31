@@ -184,8 +184,9 @@ impl N2SystemVm {
     pub(super) fn reboot_native_session(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let client = self.client;
         let config = self.config.clone();
+        let text_hook = self.text_hook.clone();
         // Allocate/validate the replacement before clearing the current world.
-        let fresh = Self::new(client, config)?;
+        let fresh = Self::with_text_hook(client, config, text_hook)?;
         self.clear_native_world(host)?;
         self.clear_preloaded(host)?;
         if let Some(library) = &self.fonts {

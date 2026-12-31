@@ -127,7 +127,7 @@ impl ByteTransform for Builtin {
         match spec.algorithm.as_str() {
             #[cfg(feature = "full-resource")]
             "malie-camellia" | "malie-cfi" => malie::apply(spec, input, context),
-            #[cfg(feature = "full-resource")]
+            #[cfg(any(feature = "full-resource", feature = "aes"))]
             "aes-cbc" | "aes256-cbc" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]

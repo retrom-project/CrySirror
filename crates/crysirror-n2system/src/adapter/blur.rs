@@ -5,15 +5,49 @@
 //! rewinds movement/rotation/scale channels; replacements reset that channel.
 use super::*;
 use crysirror_scene::{
-    animation::ScalarTween,
+    animation::{CubicBezierPath, ScalarTween},
     layer::{
         LayerSpec, MotionProperty,
         pose_copies::{LaggedPose, PoseCopies, PoseCopy},
     },
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BlurChannelCp {
+    pub property: MotionProperty,
+    pub start: f32,
+    pub end: f32,
+    pub elapsed_ms: u64,
+    pub duration_ms: u64,
+    pub easing: crysirror_scene::layer::Easing,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BlurPathCp {
+    pub start: f32,
+    pub end: f32,
+    pub elapsed_ms: u64,
+    pub duration_ms: u64,
+    pub easing: crysirror_scene::layer::Easing,
+    pub segments: Vec<CubicBezierPath>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BlurCp {
+    pub seed: PoseCopy,
+    pub channels: Vec<BlurChannelCp>,
+    pub path: Option<BlurPathCp>,
+    pub count: usize,
+    pub interval: u64,
+    pub opacity: u16,
+    pub before: bool,
+}
+
 pub(super) struct Blur {
     poses: LaggedPose,
+    seed: PoseCopy,
+    channels: BTreeMap<MotionProperty, ScalarTween>,
+    path: Option<(ScalarTween, Vec<CubicBezierPath>)>,
     count: usize,
     interval: u64,
     opacity: u16,
@@ -21,6 +55,78 @@ pub(super) struct Blur {
     published: bool,
 }
 impl Blur {
+    pub(super) fn snapshot(&self, now: u64) -> BlurCp {
+        let channels = self
+            .channels
+            .iter()
+            .map(|(&property, t)| BlurChannelCp {
+                property,
+                start: t.start,
+                end: t.end,
+                elapsed_ms: now.saturating_sub(t.started_ms),
+                duration_ms: t.duration_ms,
+                easing: t.easing,
+            })
+            .collect();
+        let path = self.path.as_ref().map(|(t, segments)| BlurPathCp {
+            start: t.start,
+            end: t.end,
+            elapsed_ms: now.saturating_sub(t.started_ms),
+            duration_ms: t.duration_ms,
+            easing: t.easing,
+            segments: segments.clone(),
+        });
+        BlurCp {
+            seed: self.seed.clone(),
+            channels,
+            path,
+            count: self.count,
+            interval: self.interval,
+            opacity: self.opacity,
+            before: self.before,
+        }
+    }
+    pub(super) fn restore(cp: &BlurCp, now: u64) -> Result<Self> {
+        let mut poses = LaggedPose::new(cp.seed.clone())?;
+        let mut channels = BTreeMap::new();
+        for ch in &cp.channels {
+            let tween = super::checkpoint::rebase_tween_from(
+                ch.start,
+                ch.end,
+                ch.elapsed_ms,
+                ch.duration_ms,
+                ch.easing,
+                now,
+            )?;
+            poses.begin(ch.property, tween)?;
+            channels.insert(ch.property, tween);
+        }
+        let path = if let Some(p) = &cp.path {
+            let tween = super::checkpoint::rebase_tween_from(
+                p.start,
+                p.end,
+                p.elapsed_ms,
+                p.duration_ms,
+                p.easing,
+                now,
+            )?;
+            poses.begin_path(tween, p.segments.clone())?;
+            Some((tween, p.segments.clone()))
+        } else {
+            None
+        };
+        Ok(Self {
+            poses,
+            seed: cp.seed.clone(),
+            channels,
+            path,
+            count: cp.count,
+            interval: cp.interval,
+            opacity: cp.opacity,
+            before: cp.before,
+            published: false,
+        })
+    }
     pub(super) fn active(&self, now: u64) -> Result<bool> {
         let current = self.poses.sample(now)?;
         for age in 1..=self.count {
@@ -42,11 +148,36 @@ impl N2SystemVm {
         current: u32,
         args: &Arguments<'_>,
     ) -> Result<()> {
-        ensure!(args.len() == 6, "N2System SetBlur signature");
-        let enabled = args.string(1)?.eq_ignore_ascii_case("true");
-        let count = args.integer(2)?;
-        let opacity = args.integer(3)?;
-        let interval = args.integer(4)?;
+        ensure!(
+            matches!(args.len(), 2 | 5 | 6),
+            "N2System SetBlur signature"
+        );
+        let (enabled, count, opacity, interval, before) = if args.len() == 2 {
+            (args.truth(1).unwrap_or(false), 0, 0, 0, false)
+        } else if args.len() == 5
+            && matches!(args.value(1), Value::Number(_))
+            && matches!(args.value(2), Value::Boolean(_))
+        {
+            // Swapped 5-argument form: SetBlur(target, count, enabled, opacity, interval)
+            (
+                args.truth(2)?,
+                args.integer(1)?,
+                args.integer(3)?,
+                args.integer(4)?,
+                false,
+            )
+        } else {
+            let enabled = args.truth(1)?;
+            let count = args.integer(2)?;
+            let opacity = args.integer(3)?;
+            let interval = args.integer(4)?;
+            let before = if args.len() >= 6 {
+                args.truth(5)?
+            } else {
+                false
+            };
+            (enabled, count, opacity, interval, before)
+        };
         // 465B80 rejects these before changing the previous allocation.
         if enabled && (count > 128 || !(1..=1000).contains(&opacity)) {
             return Ok(());
@@ -55,7 +186,6 @@ impl N2SystemVm {
             !enabled || interval >= 0,
             "N2System negative echo interval has an unaudited native clock conversion"
         );
-        let before = args.string(5)?.eq_ignore_ascii_case("true");
         let mut targets = BTreeSet::new();
         for root in self.query(current, &args.string(0)?)? {
             targets.extend(self.entities.bitmap_targets(root));
@@ -80,11 +210,15 @@ impl N2SystemVm {
                 );
             }
             let blur = if enabled && count > 0 {
+                let seed = PoseCopy {
+                    position: [layer.rect[0], layer.rect[1]],
+                    transform: layer.transform,
+                };
                 Some(Blur {
-                    poses: LaggedPose::new(PoseCopy {
-                        position: [layer.rect[0], layer.rect[1]],
-                        transform: layer.transform,
-                    })?,
+                    poses: LaggedPose::new(seed.clone())?,
+                    seed,
+                    channels: BTreeMap::new(),
+                    path: None,
                     count: count as usize,
                     interval: interval as u64,
                     opacity: opacity as u16,
@@ -163,16 +297,16 @@ impl N2SystemVm {
             duration,
             serde_json::from_value(easing)?,
         )?;
-        self.blurs
-            .get_mut(&id)
-            .unwrap()
-            .poses
-            .begin(property, curve)
+        let blur = self.blurs.get_mut(&id).unwrap();
+        blur.poses.begin(property, curve)?;
+        blur.channels.insert(property, curve);
+        Ok(())
     }
     pub(super) fn record_blur_path(&mut self, id: u32, path: &graphics::PathTrack) -> Result<()> {
         if let Some(blur) = self.blurs.get_mut(&id) {
             blur.poses
                 .begin_path(path.progress, path.segments.clone())?;
+            blur.path = Some((path.progress, path.segments.clone()));
         }
         Ok(())
     }
@@ -211,10 +345,11 @@ impl N2SystemVm {
             return Ok(());
         }
         let layer: LayerSpec = serde_json::from_value(self.layer(host, id)?)?;
-        let poses = LaggedPose::new(PoseCopy {
+        let seed = PoseCopy {
             position: [layer.rect[0], layer.rect[1]],
             transform: layer.transform,
-        })?;
+        };
+        let poses = LaggedPose::new(seed.clone())?;
         self.submit(
             host,
             vec![json!({"op":"set_pose_copies","id":id,"copies":null})],
@@ -222,6 +357,9 @@ impl N2SystemVm {
         )?;
         let blur = self.blurs.get_mut(&id).unwrap();
         blur.poses = poses;
+        blur.seed = seed;
+        blur.channels.clear();
+        blur.path = None;
         blur.published = false;
         Ok(())
     }

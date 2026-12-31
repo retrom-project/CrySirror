@@ -20,14 +20,96 @@ struct Face {
 pub(super) struct Preparing {
     faces: Vec<Face>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct CubeCp {
+    pub size: [f32; 2],
+    pub face_assets: Vec<String>,
+    pub face_size: u32,
+    pub pose: [f32; 9],
+    pub tracks: BTreeMap<usize, super::checkpoint::TweenCp>,
+    pub fov: f32,
+}
+
 pub(super) struct Cube {
     mesh: Arc<MeshFrame>,
+    face_assets: Vec<String>,
+    face_size: u32,
     pose: [f32; 9],
     tracks: BTreeMap<usize, ScalarTween>,
     fov: f32,
     published: Option<([f32; 9], f32)>,
 }
 impl Cube {
+    pub(super) fn snapshot(&self, now: u64) -> CubeCp {
+        CubeCp {
+            size: self.mesh.size,
+            face_assets: self.face_assets.clone(),
+            face_size: self.face_size,
+            pose: self.pose,
+            tracks: self
+                .tracks
+                .iter()
+                .map(|(&i, t)| (i, super::checkpoint::TweenCp::capture(t, now)))
+                .collect(),
+            fov: self.fov,
+        }
+    }
+    pub(super) fn from_cp(cp: &CubeCp, remapped_assets: Vec<String>, now: u64) -> Result<Self> {
+        ensure!(remapped_assets.len() == 6, "N2System cube checkpoint face count");
+        let h = 500.;
+        let n = -h;
+        let positions = [
+            [[n, h, n], [n, n, n], [h, h, n], [h, n, n]],
+            [[h, h, h], [h, n, h], [n, h, h], [n, n, h]],
+            [[h, h, n], [h, n, n], [h, h, h], [h, n, h]],
+            [[n, h, h], [n, n, h], [n, h, n], [n, n, n]],
+            [[n, h, h], [n, h, n], [h, h, h], [h, h, n]],
+            [[n, n, n], [n, n, h], [h, n, n], [h, n, h]],
+        ];
+        let inset = 0.5 / cp.face_size.max(1) as f32;
+        let end = 1. - inset;
+        let uv = [[inset, inset], [inset, end], [end, inset], [end, end]];
+        let parts = positions
+            .into_iter()
+            .zip(remapped_assets.iter().cloned())
+            .map(|(face, path)| Part {
+                program: None,
+                depth_test: false,
+                depth_write: false,
+                vertices: face
+                    .into_iter()
+                    .zip(uv)
+                    .map(|(v, uv)| Vertex {
+                        varyings: Vec::new(),
+                        position: [v[0], v[1], v[2], 1.],
+                        uv,
+                        color: [1.; 4],
+                    })
+                    .collect(),
+                indices: vec![0, 1, 2, 2, 1, 3],
+                texture: Some(path),
+                blend: None,
+                add: [0.; 3],
+                linear: true,
+            })
+            .collect();
+        let mut tracks = BTreeMap::new();
+        for (&i, t) in &cp.tracks {
+            tracks.insert(i, t.restore(now)?);
+        }
+        Ok(Self {
+            mesh: Arc::new(MeshFrame {
+                size: cp.size,
+                parts,
+            }),
+            face_assets: remapped_assets,
+            face_size: cp.face_size,
+            pose: cp.pose,
+            tracks,
+            fov: cp.fov,
+            published: None,
+        })
+    }
     fn sample(&self, now: u64) -> [f32; 9] {
         core::array::from_fn(|i| {
             self.tracks
@@ -242,7 +324,7 @@ impl N2SystemVm {
             let uv = [[inset, inset], [inset, end], [end, inset], [end, end]];
             let parts = positions
                 .into_iter()
-                .zip(paths)
+                .zip(paths.iter().cloned())
                 .map(|(face, path)| Part { program: None, depth_test: false, depth_write: false,
                     vertices: face
                         .into_iter()
@@ -265,6 +347,8 @@ impl N2SystemVm {
                     size: extent.map(|v| v as f32),
                     parts,
                 }),
+                face_assets: paths,
+                face_size: size[0],
                 pose: [0., 0., 0., 0., 0., 0., 1000., 1000., 1000.],
                 tracks: BTreeMap::new(),
                 fov: 60.,

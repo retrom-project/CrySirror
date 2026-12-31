@@ -82,21 +82,25 @@ impl Value {
         })
     }
     pub fn constant(name: &str) -> Option<Self> {
-        let name = match name {
-            "Clickable" => "Enter",
-            "UnClickable" => "Erase",
-            "UnLock" => "Unlock",
-            "OverlayRender" => "AddRender",
-            other => other,
+        let canonical = match name.to_ascii_lowercase().as_str() {
+            "unlock" => "Unlock",
+            "smooting" => "Smoothing",
+            _ => name,
         };
         CONSTANTS
             .iter()
-            .position(|s| s.to_lowercase() == name.to_lowercase())
+            .position(|s| s.eq_ignore_ascii_case(canonical))
             .and_then(|n| u8::try_from(n).ok())
             .map(Self::Constant)
     }
     pub fn is_constant(&self, name: &str) -> bool {
-        matches!(self, Self::Constant(n) if CONSTANTS.get(usize::from(*n)).is_some_and(|s| s.eq_ignore_ascii_case(name)))
+        match self.scalar() {
+            Self::Constant(n) => CONSTANTS
+                .get(usize::from(*n))
+                .is_some_and(|s| s.eq_ignore_ascii_case(name)),
+            Self::String(s) => s.eq_ignore_ascii_case(name),
+            _ => false,
+        }
     }
     pub fn equivalent(&self, other: &Self) -> bool {
         if let (Ok(a), Ok(b)) = (self.number(), other.number()) {

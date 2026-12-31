@@ -5,23 +5,49 @@
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState, ImageResource};
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ShadeCp {
+    pub source_paint: Json,
+    pub resource: bool,
+    pub surface: bool,
+    pub original_alias: Option<String>,
+    pub source_uv: Option<[f32; 4]>,
+    pub crop_extent: Option<[u32; 2]>,
+    pub passes: u8,
+    pub queued: Vec<u8>,
+    pub output: Option<String>,
+}
+
 pub(super) struct Shade {
-    source_paint: Json,
-    resource: bool,
-    surface: bool,
-    surface_readback: Option<ImageJob>,
-    original_alias: Option<String>,
-    source_uv: Option<[f32; 4]>,
-    crop_extent: Option<[u32; 2]>,
-    input: Option<ImageInput>,
-    preparing: Option<Task<ImageInput>>,
-    pending: Option<(u64, ImageJob)>,
-    passes: u8,
-    generation: u64,
-    queued: std::collections::VecDeque<u8>,
-    output: Option<String>,
+    pub(super) source_paint: Json,
+    pub(super) resource: bool,
+    pub(super) surface: bool,
+    pub(super) surface_readback: Option<ImageJob>,
+    pub(super) original_alias: Option<String>,
+    pub(super) source_uv: Option<[f32; 4]>,
+    pub(super) crop_extent: Option<[u32; 2]>,
+    pub(super) input: Option<ImageInput>,
+    pub(super) preparing: Option<Task<ImageInput>>,
+    pub(super) pending: Option<(u64, ImageJob)>,
+    pub(super) passes: u8,
+    pub(super) generation: u64,
+    pub(super) queued: std::collections::VecDeque<u8>,
+    pub(super) output: Option<String>,
 }
 impl Shade {
+    pub(super) fn snapshot(&self) -> ShadeCp {
+        ShadeCp {
+            source_paint: self.source_paint.clone(),
+            resource: self.resource,
+            surface: self.surface,
+            original_alias: self.original_alias.clone(),
+            source_uv: self.source_uv,
+            crop_extent: self.crop_extent,
+            passes: self.passes,
+            queued: self.queued.iter().copied().collect(),
+            output: self.output.clone(),
+        }
+    }
     pub(super) fn pending(&self) -> bool {
         self.surface_readback.is_some()
             || self.pending.is_some()
@@ -40,25 +66,37 @@ impl N2SystemVm {
         // Even unrecognised strings are accepted: 46F860 explicitly returns 0
         // without changing the bitmap. Do not turn them into guessed strengths.
         let strength = args.value(1).string()?;
-        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&strength);
-        ensure!(
-            !errors && encoded.len() <= 4096,
-            "N2System shade strength encoding/length"
-        );
-        let hash: u32 = encoded
-            .iter()
-            .map(|&b| u32::from(if b >= 0x5a { b - 32 } else { b }))
-            .sum();
-        let passes = match hash {
-            592 | 315 => 0,
-            764 => 1,
-            376 => 2,
-            449 => 4,
-            683 => 8,
-            381 => 16,
-            769 => 24,
-            464 => 32,
-            _ => return Ok(()),
+        let normalized = strength.trim().to_ascii_uppercase();
+        let passes = match normalized.as_str() {
+            "" | "NULL" | "NONE" | "NOMORE" => 0,
+            "EXTRALIGHT" => 1,
+            "LIGHT" | "LIGHIT" => 2,
+            "SEMILIGHT" => 4,
+            "MEDIUM" | "MEIDUM" | "MIDEUM" | "MIDDLE" => 8,
+            "SEMIHEAVY" => 16,
+            "HEAVY" => 24,
+            "EXTRAHEAVY" => 32,
+            _ => {
+                let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&strength);
+                if errors || encoded.len() > 4096 {
+                    return Ok(());
+                }
+                let hash: u32 = encoded
+                    .iter()
+                    .map(|&b| u32::from(if b >= 0x5a { b - 32 } else { b }))
+                    .sum();
+                match hash {
+                    592 | 315 => 0,
+                    764 => 1,
+                    376 => 2,
+                    449 => 4,
+                    683 => 8,
+                    381 => 16,
+                    769 => 24,
+                    464 => 32,
+                    _ => return Ok(()),
+                }
+            }
         };
         let mut targets = BTreeSet::new();
         for root in self.query(current, &args.string(0)?)? {

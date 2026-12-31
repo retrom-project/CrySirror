@@ -1,7 +1,9 @@
 // Title secrets are
 // supplied by the client key provider; no upstream title key tables are copied.
 use super::*;
+#[cfg(any(feature = "all-formats", feature = "qlie"))]
 mod qlie31;
+#[cfg(any(feature = "all-formats", feature = "qlie"))]
 mod qlie_keys;
 #[cfg(feature = "all-formats")]
 pub(super) mod cpz3;
@@ -157,43 +159,6 @@ fn kaguya_spans(b: &[u8], anm: bool) -> Result<Vec<(usize, usize)>> {
     Ok(spans)
 }
 
-pub(in crate::legacy::f) fn npa_sg(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let key = key_bytes(cx, "nitroplus/npa-sg")?;
-    let size = u32_at(s, 0)? as u64;
-    let mut table = index(s, cx, 4, size)?;
-    key.with_bytes(|k| {
-        for (i, b) in table.iter_mut().enumerate() {
-            *b ^= k[i % k.len()]
-        }
-    });
-    let mut c = Cursor::new(&table);
-    let n = c.le32()? as usize;
-    limits(cx, n)?;
-    let mut rows = Vec::new();
-    for _ in 0..n {
-        let ns = c.le32()? as usize;
-        let path = utf16(c.take(ns)?)?;
-        let size = u64::from(c.le32()?);
-        let at = u64::from(c.le32()?);
-        c.take(4)?;
-        let key = key.clone();
-        rows.push(Row::packed(
-            path,
-            at,
-            size,
-            size,
-            decode(move |b, _| {
-                Ok(key.with_bytes(|k| {
-                    b.iter()
-                        .enumerate()
-                        .map(|(i, b)| b ^ k[i % k.len()])
-                        .collect()
-                }))
-            }),
-        ));
-    }
-    Ok(rows)
-}
 fn num(p: &serde_json::Value, name: &str) -> Result<u32> {
     let n = p[name]
         .as_u64()
@@ -210,182 +175,6 @@ fn array<const N: usize>(p: &serde_json::Value, name: &str) -> Result<[u32; N]> 
         out[i] = u32::try_from(n.as_u64().context("native profile unsigned integer")?)?;
     }
     Ok(out)
-}
-fn key_word(cx: &DecodeContext, p: &serde_json::Value, field: &str) -> Result<u32> {
-    let alias = p[field]
-        .as_str()
-        .with_context(|| format!("NPA profile requires client key alias {field}"))?;
-    cx.keys
-        .key(cx.client, alias)?
-        .with_bytes(|b| -> Result<u32> {
-            ensure!(
-                b.len() == 4,
-                "NPA key word must contain four little-endian bytes"
-            );
-            Ok(u32::from_le_bytes(b.try_into().unwrap()))
-        })
-}
-pub(in crate::legacy::f) fn npa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let p = profile(cx, "nitroplus/npa")?;
-    let h = bytes(s, 7, 34, 34)?;
-    let k1 = le32(&h, 0)?;
-    let k2 = le32(&h, 4)?;
-    // Standard NPA names use the archive-header product (GARbro ArcNPA.cs
-    // GetArchiveKey/DecryptName). Retain explicitly supplied variant keys.
-    let name_key = if p["file_name_key_source"].as_str()==Some("header_product") {
-        k1.wrapping_mul(k2)
-    } else { key_word(cx, &p, "file_name_key_id")? };
-    let comp = h[8] != 0;
-    let encrypted = h[9] != 0;
-    let n = le32(&h, 10)? as usize;
-    limits(cx, n)?;
-    let table_size = u64::from(le32(&h, 30)?);
-    let base = 41 + table_size;
-    let table = index(s, cx, 41, table_size)?;
-    let mut c = Cursor::new(&table);
-    let perm = if encrypted {
-        let alias = p["key_id"]
-            .as_str()
-            .context("NPA encrypted profile requires key_id (256-byte permutation)")?;
-        let key = cx.keys.key(cx.client, alias)?;
-        Some(key.with_bytes(|k| -> Result<[u8; 256]> {
-            k.try_into().context("NPA permutation must have 256 bytes")
-        })?)
-    } else {
-        None
-    };
-    let dk = if encrypted {
-        key_word(cx, &p, "data_key_id")?
-    } else {
-        0
-    };
-    let mut rows = Vec::new();
-    for i in 0..n {
-        let len = c.le32()? as usize;
-        let mut name = c.take(len)?.to_vec();
-        for (j, b) in name.iter_mut().enumerate() {
-            let key = (j as u32)
-                .wrapping_mul(0xfc)
-                .wrapping_sub(name_key >> 24)
-                .wrapping_sub(name_key >> 16)
-                .wrapping_sub(name_key >> 8)
-                .wrapping_sub(name_key & 255)
-                .wrapping_sub((i >> 24) as u32)
-                .wrapping_sub((i >> 16) as u32)
-                .wrapping_sub((i >> 8) as u32)
-                .wrapping_sub(i as u32);
-            *b = b.wrapping_add(key as u8)
-        }
-        let kind = c.u8()?;
-        c.take(4)?;
-        let at = base + u64::from(c.le32()?);
-        let stored = u64::from(c.le32()?);
-        let orig = u64::from(c.le32()?);
-        if kind == 1 {
-            continue;
-        }
-        ensure!(kind == 2, "unknown NPA entry type");
-        let path = sjis(&name)?;
-        let plan = if encrypted || comp {
-            let perm = perm;
-            decode(move |b, e| {
-                let mut b = b.to_vec();
-                if let Some(perm) = perm {
-                    let mut k = dk;
-                    for n in &name {
-                        k = k.wrapping_sub(u32::from(*n));
-                    }
-                    k = k
-                        .wrapping_mul(name.len() as u32)
-                        .wrapping_add(k1.wrapping_mul(k2))
-                        .wrapping_mul(e.size as u32)
-                        & 255;
-                    for (i, b) in b.iter_mut().take(0x1000 + name.len()).enumerate() {
-                        *b = perm[*b as usize]
-                            .wrapping_sub(k as u8)
-                            .wrapping_sub(i as u8)
-                    }
-                }
-                if comp {
-                    inflate(&b, e.size as usize)
-                } else {
-                    Ok(b)
-                }
-            })
-        } else {
-            Plan::Raw
-        };
-        rows.push(Row::packed(path, at, stored, orig, plan));
-    }
-    Ok(rows)
-}
-
-pub(in crate::legacy::f) fn npk2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let key = key_bytes(cx, "nitroplus/npk2")?;
-    let iv: [u8; 16] = bytes(s, 8, 16, 16)?.try_into().unwrap();
-    let n = u32_at(s, 24)? as usize;
-    limits(cx, n)?;
-    let size = u64::from(u32_at(s, 28)?);
-    let encrypted = index(s, cx, 32, size)?;
-    let table = key.with_bytes(|k| crysirror_resource::aes256_cbc_decrypt(&encrypted, &iv, k))?;
-    let mut c = Cursor::new(&table);
-    let mut rows = Vec::new();
-    for _ in 0..n {
-        c.take(1)?;
-        let len = c.le16()? as usize;
-        let path = sjis(c.take(len)?)?;
-        c.take(36)?;
-        let count = c.le32()? as usize;
-        limits(cx, count)?;
-        let mut segments = Vec::new();
-        let (mut start, mut end, mut total) = (u64::MAX, 0u64, 0u64);
-        for _ in 0..count {
-            let at = c.le64()?;
-            let aligned = c.le32()? as usize;
-            let comp = c.le32()? as usize;
-            let orig = c.le32()? as usize;
-            range(length(s)?, at, aligned as u64)?;
-            start = start.min(at);
-            end = end.max(at + aligned as u64);
-            total = total
-                .checked_add(orig as u64)
-                .context("NPK2 size overflow")?;
-            segments.push((at, aligned, comp, orig));
-        }
-        sized(cx, total)?;
-        if segments.is_empty() {
-            start = 0
-        }
-        let key = key.clone();
-        rows.push(Row::packed(
-            path,
-            start,
-            end - start,
-            total,
-            decode(move |b, _| {
-                let mut out = Vec::with_capacity(total as usize);
-                for &(at, aligned, comp, orig) in &segments {
-                    let at = (at - start) as usize;
-                    let data = key.with_bytes(|k| {
-                        crysirror_resource::aes256_cbc_decrypt(&b[at..at + aligned], &iv, k)
-                    })?;
-                    if orig > comp {
-                        let mut decoded = Vec::new();
-                        flate2::read::DeflateDecoder::new(data.as_slice())
-                            .take(orig as u64 + 1)
-                            .read_to_end(&mut decoded)?;
-                        ensure!(decoded.len() == orig, "NPK2 segment size mismatch");
-                        out.extend(decoded);
-                    } else {
-                        ensure!(data.len() == orig, "NPK2 plain segment size mismatch");
-                        out.extend(data);
-                    }
-                }
-                Ok(out)
-            }),
-        ));
-    }
-    Ok(rows)
 }
 
 #[derive(Clone)]
@@ -895,11 +684,462 @@ pub(in crate::legacy::f) fn cpz(s: &dyn AssetReader, cx: &DecodeContext, v: u8) 
 #[cfg(feature = "all-formats")]
 pub(super) use other::*;
 
+#[cfg(any(feature = "all-formats", feature = "n2system"))]
+mod nitroplus {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn score_npa_name_sample(raw: &[u8], enc: &'static encoding_rs::Encoding) -> i64 {
+        let (decoded, had_errors) = enc.decode_without_bom_handling(raw);
+        let mut score: i64 = if had_errors { -10_000 } else { 0 };
+        for ch in decoded.chars() {
+            if ch == '\u{FFFD}' || ch.is_control() {
+                score -= 10_000;
+            } else if ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+                score -= 80;
+            } else if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+                score -= 500;
+            } else if ('\u{3040}'..='\u{30FF}').contains(&ch) {
+                score += 30;
+            } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                score += 10;
+            } else if ('\u{3000}'..='\u{303F}').contains(&ch)
+                || ('\u{FF01}'..='\u{FF60}').contains(&ch)
+            {
+                score += 4;
+            } else if !ch.is_ascii() {
+                score -= 5;
+            }
+        }
+        // Byte-range disambiguation for multi-byte CJK pairs that are valid in
+        // both Shift-JIS and GB18030: Shift-JIS JIS X 0208 Level 1 lives in
+        // lead bytes 0x81..=0x9F, whereas GB18030 lead 0x81..=0xA0 is rare
+        // GBK/3 and common Simplified Chinese (GB2312) lives in 0xA1..=0xF7 +
+        // 0xA1..=0xFE.
+        let is_gbk = std::ptr::eq(enc, encoding_rs::GB18030);
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            if b < 0x80 {
+                i += 1;
+                continue;
+            }
+            if is_gbk {
+                if (0x81..=0xFE).contains(&b) && i + 1 < raw.len() {
+                    let t = raw[i + 1];
+                    if (0xA1..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&t) {
+                        score += 12;
+                    } else if (0x81..=0xA0).contains(&b) && (0x40..=0xFE).contains(&t) && t != 0x7F {
+                        score -= 4;
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b))
+                && i + 1 < raw.len()
+            {
+                let t = raw[i + 1];
+                if (0x81..=0x9F).contains(&b) && ((0x40..=0x7E).contains(&t) || (0x80..=0xFC).contains(&t)) {
+                    score += 12;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        score
+    }
+
+    fn detect_npa_name_encoding(raw_names: &[&[u8]]) -> &'static encoding_rs::Encoding {
+        let mut sjis_total: i64 = 0;
+        let mut gbk_total: i64 = 0;
+        let mut sampled = 0usize;
+        for &raw in raw_names {
+            if !raw.iter().any(|&b| b >= 0x80) {
+                continue;
+            }
+            sjis_total += score_npa_name_sample(raw, encoding_rs::SHIFT_JIS);
+            gbk_total += score_npa_name_sample(raw, encoding_rs::GB18030);
+            sampled += 1;
+            if sampled >= 256 {
+                break;
+            }
+        }
+        if sampled > 0 && gbk_total > sjis_total {
+            encoding_rs::GB18030
+        } else {
+            encoding_rs::SHIFT_JIS
+        }
+    }
+
+    fn is_clean_npa_path(text: &str) -> bool {
+        !text.chars().any(|c| c == '\u{FFFD}' || c.is_control())
+    }
+
+    fn decode_npa_name(
+        raw: &[u8],
+        enc_hint: Option<&str>,
+        default_enc: &'static encoding_rs::Encoding,
+    ) -> String {
+        if raw.is_ascii() {
+            return String::from_utf8_lossy(raw).into_owned();
+        }
+        match enc_hint.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("gbk" | "gb18030") => {
+                let (text, err) = encoding_rs::GB18030.decode_without_bom_handling(raw);
+                if !err && is_clean_npa_path(&text) {
+                    return text.into_owned();
+                }
+                let (alt, alt_err) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(raw);
+                if !alt_err && is_clean_npa_path(&alt) {
+                    return alt.into_owned();
+                }
+                text.into_owned()
+            }
+            Some("utf-8" | "utf8") => String::from_utf8_lossy(raw).into_owned(),
+            Some("shift-jis" | "sjis") => {
+                let (text, err) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(raw);
+                if !err && is_clean_npa_path(&text) {
+                    return text.into_owned();
+                }
+                let (alt, alt_err) = encoding_rs::GB18030.decode_without_bom_handling(raw);
+                if !alt_err && is_clean_npa_path(&alt) {
+                    return alt.into_owned();
+                }
+                text.into_owned()
+            }
+            _ => {
+                let (primary, err) = default_enc.decode_without_bom_handling(raw);
+                if !err && is_clean_npa_path(&primary) {
+                    return primary.into_owned();
+                }
+                let secondary = if std::ptr::eq(default_enc, encoding_rs::GB18030) {
+                    encoding_rs::SHIFT_JIS
+                } else {
+                    encoding_rs::GB18030
+                };
+                let (alt, alt_err) = secondary.decode_without_bom_handling(raw);
+                if !alt_err && is_clean_npa_path(&alt) {
+                    return alt.into_owned();
+                }
+                if let Ok(text) = std::str::from_utf8(raw)
+                    && is_clean_npa_path(text)
+                {
+                    return text.to_owned();
+                }
+                primary.into_owned()
+            }
+        }
+    }
+
+    fn normalize_dir_key(path: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        for ch in path.chars() {
+            let c = if ch == '\\' { '/' } else { ch };
+            if c.is_ascii_uppercase() {
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out.trim_matches('/').to_owned()
+    }
+
+    pub(in crate::legacy::f) fn npa_sg(
+        s: &dyn AssetReader,
+        cx: &DecodeContext,
+    ) -> Result<Vec<Row>> {
+        let key = key_bytes(cx, "nitroplus/npa-sg")?;
+        let size = u32_at(s, 0)? as u64;
+        let mut table = index(s, cx, 4, size)?;
+        key.with_bytes(|k| {
+            for (i, b) in table.iter_mut().enumerate() {
+                *b ^= k[i % k.len()]
+            }
+        });
+        let mut c = Cursor::new(&table);
+        let n = c.le32()? as usize;
+        limits(cx, n)?;
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            let ns = c.le32()? as usize;
+            let path = utf16(c.take(ns)?)?;
+            let size = u64::from(c.le32()?);
+            let at = u64::from(c.le32()?);
+            c.take(4)?;
+            let key = key.clone();
+            rows.push(Row::packed(
+                path,
+                at,
+                size,
+                size,
+                decode(move |b, _| {
+                    Ok(key.with_bytes(|k| {
+                        b.iter()
+                            .enumerate()
+                            .map(|(i, b)| b ^ k[i % k.len()])
+                            .collect()
+                    }))
+                }),
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn key_word(cx: &DecodeContext, p: &serde_json::Value, field: &str) -> Result<u32> {
+        let alias = p[field]
+            .as_str()
+            .with_context(|| format!("NPA profile requires client key alias {field}"))?;
+        cx.keys
+            .key(cx.client, alias)?
+            .with_bytes(|b| -> Result<u32> {
+                ensure!(
+                    b.len() == 4,
+                    "NPA key word must contain four little-endian bytes"
+                );
+                Ok(u32::from_le_bytes(b.try_into().unwrap()))
+            })
+    }
+
+    pub(in crate::legacy::f) fn npa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+        let p = cx
+            .parameters
+            .get("nitroplus/npa")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"file_name_key_source": "header_product"}));
+        let h = bytes(s, 7, 34, 34)?;
+        let k1 = le32(&h, 0)?;
+        let k2 = le32(&h, 4)?;
+        // Standard NPA names use the archive-header product (GARbro ArcNPA.cs
+        // GetArchiveKey/DecryptName). Retain explicitly supplied variant keys.
+        let name_key = if p["file_name_key_source"].as_str() == Some("header_product")
+            || p.get("file_name_key_id").is_none()
+        {
+            k1.wrapping_mul(k2)
+        } else {
+            key_word(cx, &p, "file_name_key_id")?
+        };
+        let enc_hint = p["filename_encoding"].as_str();
+        let comp = h[8] != 0;
+        let encrypted = h[9] != 0;
+        let n = le32(&h, 10)? as usize;
+        limits(cx, n)?;
+        let table_size = u64::from(le32(&h, 30)?);
+        let base = 41 + table_size;
+        let table = index(s, cx, 41, table_size)?;
+        let mut c = Cursor::new(&table);
+        let perm = if encrypted {
+            let alias = p["key_id"]
+                .as_str()
+                .context("NPA encrypted profile requires key_id (256-byte permutation)")?;
+            let key = cx.keys.key(cx.client, alias)?;
+            Some(key.with_bytes(|k| -> Result<[u8; 256]> {
+                k.try_into().context("NPA permutation must have 256 bytes")
+            })?)
+        } else {
+            None
+        };
+        let dk = if encrypted {
+            key_word(cx, &p, "data_key_id")?
+        } else {
+            0
+        };
+        struct RawEntry {
+            name: Vec<u8>,
+            at: u64,
+            stored: u64,
+            orig: u64,
+        }
+        let mut raw_entries = Vec::with_capacity(n);
+        for i in 0..n {
+            let len = c.le32()? as usize;
+            let mut name = c.take(len)?.to_vec();
+            for (j, b) in name.iter_mut().enumerate() {
+                let key = (j as u32)
+                    .wrapping_mul(0xfc)
+                    .wrapping_sub(name_key >> 24)
+                    .wrapping_sub(name_key >> 16)
+                    .wrapping_sub(name_key >> 8)
+                    .wrapping_sub(name_key & 255)
+                    .wrapping_sub((i >> 24) as u32)
+                    .wrapping_sub((i >> 16) as u32)
+                    .wrapping_sub((i >> 8) as u32)
+                    .wrapping_sub(i as u32);
+                *b = b.wrapping_add(key as u8)
+            }
+            let kind = c.u8()?;
+            c.take(4)?;
+            let at = base + u64::from(c.le32()?);
+            let stored = u64::from(c.le32()?);
+            let orig = u64::from(c.le32()?);
+            if kind == 1 {
+                continue;
+            }
+            ensure!(kind == 2, "unknown NPA entry type");
+            raw_entries.push(RawEntry {
+                name,
+                at,
+                stored,
+                orig,
+            });
+        }
+        let default_enc = match enc_hint.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("gbk" | "gb18030") => encoding_rs::GB18030,
+            Some("shift-jis" | "sjis") => encoding_rs::SHIFT_JIS,
+            _ => {
+                let samples: Vec<&[u8]> = raw_entries.iter().map(|e| e.name.as_slice()).collect();
+                detect_npa_name_encoding(&samples)
+            }
+        };
+        let mut dir_prefixes: HashSet<String> = HashSet::new();
+        let mut decoded_entries = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let path = decode_npa_name(&entry.name, enc_hint, default_enc);
+            let norm = normalize_dir_key(&path);
+            let mut prefix = norm.as_str();
+            while let Some((dir, _)) = prefix.rsplit_once('/') {
+                if !dir.is_empty() {
+                    dir_prefixes.insert(dir.to_owned());
+                }
+                prefix = dir;
+            }
+            decoded_entries.push((entry, path, norm));
+        }
+        let mut rows = Vec::with_capacity(decoded_entries.len());
+        for (entry, path, norm) in decoded_entries {
+            // Skip bogus directory entries tagged kind==2 with zero payload
+            // (seen in real fan-repacked and shipped NPA archives).
+            if entry.stored == 0
+                && (entry.orig == 0
+                    && (norm.is_empty()
+                        || path.ends_with(['/', '\\'])
+                        || dir_prefixes.contains(&norm)
+                        || comp))
+            {
+                continue;
+            }
+            let name = entry.name;
+            let plan = if encrypted || comp {
+                let perm = perm;
+                decode(move |b, e| {
+                    let mut b = b.to_vec();
+                    if let Some(perm) = perm {
+                        let mut k = dk;
+                        for n in &name {
+                            k = k.wrapping_sub(u32::from(*n));
+                        }
+                        k = k
+                            .wrapping_mul(name.len() as u32)
+                            .wrapping_add(k1.wrapping_mul(k2))
+                            .wrapping_mul(e.size as u32)
+                            & 255;
+                        for (i, b) in b.iter_mut().take(0x1000 + name.len()).enumerate() {
+                            *b = perm[*b as usize]
+                                .wrapping_sub(k as u8)
+                                .wrapping_sub(i as u8)
+                        }
+                    }
+                    if comp {
+                        inflate(&b, e.size as usize)
+                    } else {
+                        Ok(b)
+                    }
+                })
+            } else {
+                Plan::Raw
+            };
+            rows.push(Row::packed(
+                path,
+                entry.at,
+                entry.stored,
+                entry.orig,
+                plan,
+            ));
+        }
+        Ok(rows)
+    }
+
+    pub(in crate::legacy::f) fn npk2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+        let key = key_bytes(cx, "nitroplus/npk2")?;
+        let iv: [u8; 16] = bytes(s, 8, 16, 16)?.try_into().unwrap();
+        let n = u32_at(s, 24)? as usize;
+        limits(cx, n)?;
+        let size = u64::from(u32_at(s, 28)?);
+        let encrypted = index(s, cx, 32, size)?;
+        let table =
+            key.with_bytes(|k| crysirror_resource::aes256_cbc_decrypt(&encrypted, &iv, k))?;
+        let mut c = Cursor::new(&table);
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            c.take(1)?;
+            let len = c.le16()? as usize;
+            let path = sjis(c.take(len)?)?;
+            c.take(36)?;
+            let count = c.le32()? as usize;
+            limits(cx, count)?;
+            let mut segments = Vec::new();
+            let (mut start, mut end, mut total) = (u64::MAX, 0u64, 0u64);
+            for _ in 0..count {
+                let at = c.le64()?;
+                let aligned = c.le32()? as usize;
+                let comp = c.le32()? as usize;
+                let orig = c.le32()? as usize;
+                range(length(s)?, at, aligned as u64)?;
+                start = start.min(at);
+                end = end.max(at + aligned as u64);
+                total = total
+                    .checked_add(orig as u64)
+                    .context("NPK2 size overflow")?;
+                segments.push((at, aligned, comp, orig));
+            }
+            sized(cx, total)?;
+            if segments.is_empty() {
+                start = 0
+            }
+            let key = key.clone();
+            rows.push(Row::packed(
+                path,
+                start,
+                end - start,
+                total,
+                decode(move |b, _| {
+                    let mut out = Vec::with_capacity(total as usize);
+                    for &(at, aligned, comp, orig) in &segments {
+                        let at = (at - start) as usize;
+                        let data = key.with_bytes(|k| {
+                            crysirror_resource::aes256_cbc_decrypt(&b[at..at + aligned], &iv, k)
+                        })?;
+                        if orig > comp {
+                            let mut decoded = Vec::new();
+                            flate2::read::DeflateDecoder::new(data.as_slice())
+                                .take(orig as u64 + 1)
+                                .read_to_end(&mut decoded)?;
+                            ensure!(decoded.len() == orig, "NPK2 segment size mismatch");
+                            out.extend(decoded);
+                        } else {
+                            ensure!(data.len() == orig, "NPK2 plain segment size mismatch");
+                            out.extend(data);
+                        }
+                    }
+                    Ok(out)
+                }),
+            ));
+        }
+        Ok(rows)
+    }
+}
+#[cfg(any(feature = "all-formats", feature = "n2system"))]
+pub(super) use nitroplus::*;
+
+#[cfg(any(feature = "all-formats", feature = "qlie"))]
+mod qlie_pack {
+use super::*;
+
 const PACK_MAGIC_V1: &[u8] = b"FilePackVer1.0\0\0";
 const PACK_MAGIC_V2: &[u8] = b"FilePackVer2.0\0\0";
 const PACK_MAGIC_V3: &[u8] = b"FilePackVer3.0\0\0";
 const PACK_MAGIC_V31: &[u8] = b"FilePackVer3.1\0\0";
-pub(super) fn probe_pack(s: &dyn AssetReader) -> Result<bool> {
+pub(in crate::legacy::f) fn probe_pack(s: &dyn AssetReader) -> Result<bool> {
     let n = length(s)?;
     if n < 28 {
         return Ok(false);
@@ -922,16 +1162,16 @@ fn pack_filename(raw: &[u8]) -> Result<String> {
     }
     anyhow::bail!("invalid QLiE archive filename encoding")
 }
-fn padd(a: u64, b: u64) -> u64 {
+pub(in crate::legacy::f::crypt) fn padd(a: u64, b: u64) -> u64 {
     u64::from((a as u32).wrapping_add(b as u32))
         | (u64::from((a >> 32) as u32).wrapping_add(u64::from((b >> 32) as u32)) & 0xffffffff) << 32
 }
-fn padw(a: u64, b: u64) -> u64 {
+pub(in crate::legacy::f::crypt) fn padw(a: u64, b: u64) -> u64 {
     (0..4).fold(0, |o, i| {
         o | (((a >> (i * 16)) as u16).wrapping_add((b >> (i * 16)) as u16) as u64) << (i * 16)
     })
 }
-fn padb(a: u64, b: u64) -> u64 {
+pub(in crate::legacy::f::crypt) fn padb(a: u64, b: u64) -> u64 {
     (0..8).fold(0, |o, i| {
         o | (((a >> (i * 8)) as u8).wrapping_add((b >> (i * 8)) as u8) as u64) << (i * 8)
     })
@@ -1053,7 +1293,7 @@ fn pack_decrypt(
     }
     out
 }
-pub(super) fn pack_decompress(b: &[u8], size: usize) -> Result<Vec<u8>> {
+pub(in crate::legacy::f) fn pack_decompress(b: &[u8], size: usize) -> Result<Vec<u8>> {
     let mut c = Cursor::new(b);
     ensure!(
         c.take(4)? == b"1PC\xff",
@@ -1125,7 +1365,7 @@ enum PackVersion {
     V2,
     V3,
 }
-pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(in crate::legacy::f) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let tail = length(s)?
         .checked_sub(28)
         .context("truncated QLiE footer")?;
@@ -1421,6 +1661,221 @@ pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
         );
     }
     Ok(rows)
+}
+}
+#[cfg(any(feature = "all-formats", feature = "qlie"))]
+pub(super) use qlie_pack::{pack, pack_decompress, probe_pack};
+#[cfg(any(feature = "all-formats", feature = "qlie"))]
+use qlie_pack::{padb, padd, padw};
+
+#[cfg(all(test, any(feature = "all-formats", feature = "n2system")))]
+mod n2system_archive_tests {
+    use crysirror_core::{service::MemoryAssetReader, state::ClientId};
+    use crysirror_resource::{DecodeContext, MemoryKeyProvider, read_all};
+    use std::sync::Arc;
+
+    #[test]
+    fn n2system_feature_exposes_nitroplus_and_evb_formats() {
+        let ids = crate::legacy_archive_ids();
+        for required in [
+            "evb/container",
+            "nitroplus/npa",
+            "nitroplus/npa-sg",
+            "nitroplus/npk2",
+            "nitroplus/pak",
+        ] {
+            assert!(
+                ids.contains(&required),
+                "missing expected n2system archive format {required} in {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn npa_decodes_gbk_filenames_and_skips_bogus_zero_byte_dirs() {
+        let mut perm = [0u8; 256];
+        for (i, b) in perm.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+        let mut inv = [0u8; 256];
+        for (i, &v) in perm.iter().enumerate() {
+            inv[v as usize] = i as u8;
+        }
+        let k1 = 0x1234_5678u32;
+        let k2 = 0x0000_0003u32;
+        let dk = 0x8765_4321u32;
+        let nk = k1.wrapping_mul(k2);
+        let dir_raw = b"cg".to_vec();
+        let (gbk_name, _, _) = encoding_rs::GB18030.encode("cg\\装甲.txt");
+        let file_raw = gbk_name.into_owned();
+        let payload = b"hello n2system!".to_vec();
+        let mut enc_payload = payload.clone();
+        let mut k = dk;
+        for &b in &file_raw {
+            k = k.wrapping_sub(u32::from(b));
+        }
+        k = k
+            .wrapping_mul(file_raw.len() as u32)
+            .wrapping_add(nk)
+            .wrapping_mul(payload.len() as u32)
+            & 255;
+        for (p, b) in enc_payload.iter_mut().enumerate() {
+            let target = b.wrapping_add(k as u8).wrapping_add(p as u8);
+            *b = inv[target as usize];
+        }
+        let enc_name = |raw: &[u8], idx: usize| -> Vec<u8> {
+            raw.iter()
+                .enumerate()
+                .map(|(j, &b)| {
+                    let key = (j as u32)
+                        .wrapping_mul(0xfc)
+                        .wrapping_sub(nk >> 24)
+                        .wrapping_sub(nk >> 16)
+                        .wrapping_sub(nk >> 8)
+                        .wrapping_sub(nk & 255)
+                        .wrapping_sub((idx >> 24) as u32)
+                        .wrapping_sub((idx >> 16) as u32)
+                        .wrapping_sub((idx >> 8) as u32)
+                        .wrapping_sub(idx as u32);
+                    b.wrapping_sub(key as u8)
+                })
+                .collect()
+        };
+        let mut table = Vec::new();
+        // Entry 0: bogus kind=2, stored=0, orig=0 directory record "cg"
+        let en0 = enc_name(&dir_raw, 0);
+        table.extend_from_slice(&(en0.len() as u32).to_le_bytes());
+        table.extend_from_slice(&en0);
+        table.push(2);
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        // Entry 1: encrypted GBK file "cg\\装甲.txt"
+        let en1 = enc_name(&file_raw, 1);
+        table.extend_from_slice(&(en1.len() as u32).to_le_bytes());
+        table.extend_from_slice(&en1);
+        table.push(2);
+        table.extend_from_slice(&1u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&(enc_payload.len() as u32).to_le_bytes());
+        table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"NPA\x01\0\0\0");
+        blob.extend_from_slice(&k1.to_le_bytes());
+        blob.extend_from_slice(&k2.to_le_bytes());
+        blob.push(0); // uncompressed
+        blob.push(1); // encrypted
+        blob.extend_from_slice(&2u32.to_le_bytes()); // total entries
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&2u32.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&table);
+        blob.extend_from_slice(&enc_payload);
+
+        let keys = Arc::new(MemoryKeyProvider::default());
+        keys.insert(ClientId(1), "perm", perm.to_vec()).unwrap();
+        keys.insert(ClientId(1), "dk", dk.to_le_bytes().to_vec())
+            .unwrap();
+        let mut cx = DecodeContext::new(ClientId(1));
+        cx.keys = keys;
+        cx.parameters.insert(
+            "nitroplus/npa".into(),
+            serde_json::json!({
+                "file_name_key_source": "header_product",
+                "key_id": "perm",
+                "data_key_id": "dk",
+                "filename_encoding": "gbk"
+            }),
+        );
+        let fmt = crate::legacy_archive("nitroplus/npa").unwrap();
+        let arc = fmt
+            .open(Arc::new(MemoryAssetReader(Arc::from(blob))), &cx)
+            .unwrap();
+        assert_eq!(arc.entries().len(), 1);
+        assert_eq!(arc.entries()[0].path, "cg\\装甲.txt");
+        let reader = arc.open(arc.entries()[0].id, &cx).unwrap();
+        assert_eq!(read_all(reader.as_ref(), 64).unwrap(), payload);
+
+        // Also verify automatic encoding detection without an explicit hint
+        // on GBK filenames containing 0xBE 0x80 (`結`), which Shift-JIS would
+        // mis-decode into a C1 control character (U+0080).
+        let gbk_c1_name = encoding_rs::GB18030
+            .encode("bg\\bg038_サーキット直結b_01.jpg")
+            .0
+            .into_owned();
+        let mut auto_table = Vec::new();
+        let enc_c1 = enc_name(&gbk_c1_name, 0);
+        auto_table.extend_from_slice(&(enc_c1.len() as u32).to_le_bytes());
+        auto_table.extend_from_slice(&enc_c1);
+        auto_table.push(2);
+        auto_table.extend_from_slice(&0u32.to_le_bytes());
+        auto_table.extend_from_slice(&0u32.to_le_bytes());
+        auto_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        auto_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let mut auto_blob = Vec::new();
+        auto_blob.extend_from_slice(b"NPA\x01\0\0\0");
+        auto_blob.extend_from_slice(&k1.to_le_bytes());
+        auto_blob.extend_from_slice(&k2.to_le_bytes());
+        auto_blob.push(0);
+        auto_blob.push(0);
+        auto_blob.extend_from_slice(&1u32.to_le_bytes());
+        auto_blob.extend_from_slice(&0u32.to_le_bytes());
+        auto_blob.extend_from_slice(&1u32.to_le_bytes());
+        auto_blob.extend_from_slice(&0u32.to_le_bytes());
+        auto_blob.extend_from_slice(&0u32.to_le_bytes());
+        auto_blob.extend_from_slice(&(auto_table.len() as u32).to_le_bytes());
+        auto_blob.extend_from_slice(&auto_table);
+        auto_blob.extend_from_slice(&payload);
+
+        let auto_cx = DecodeContext::new(ClientId(1));
+        let auto_arc = fmt
+            .open(Arc::new(MemoryAssetReader(Arc::from(auto_blob))), &auto_cx)
+            .unwrap();
+        let mounted = crysirror_resource::ArchiveMount::new(auto_arc, auto_cx).unwrap();
+        assert_eq!(mounted.entries().len(), 1);
+        assert_eq!(mounted.entries()[0].path, "bg\\bg038_サーキット直結b_01.jpg");
+
+        // Verify Shift-JIS archive auto-detection preserves JP kanji & kana.
+        let sjis_name = encoding_rs::SHIFT_JIS
+            .encode("voice\\日本語イベント.ogg")
+            .0
+            .into_owned();
+        let mut sjis_table = Vec::new();
+        let enc_sjis = enc_name(&sjis_name, 0);
+        sjis_table.extend_from_slice(&(enc_sjis.len() as u32).to_le_bytes());
+        sjis_table.extend_from_slice(&enc_sjis);
+        sjis_table.push(2);
+        sjis_table.extend_from_slice(&0u32.to_le_bytes());
+        sjis_table.extend_from_slice(&0u32.to_le_bytes());
+        sjis_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        sjis_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut sjis_blob = Vec::new();
+        sjis_blob.extend_from_slice(b"NPA\x01\0\0\0");
+        sjis_blob.extend_from_slice(&k1.to_le_bytes());
+        sjis_blob.extend_from_slice(&k2.to_le_bytes());
+        sjis_blob.push(0);
+        sjis_blob.push(0);
+        sjis_blob.extend_from_slice(&1u32.to_le_bytes());
+        sjis_blob.extend_from_slice(&0u32.to_le_bytes());
+        sjis_blob.extend_from_slice(&1u32.to_le_bytes());
+        sjis_blob.extend_from_slice(&0u32.to_le_bytes());
+        sjis_blob.extend_from_slice(&0u32.to_le_bytes());
+        sjis_blob.extend_from_slice(&(sjis_table.len() as u32).to_le_bytes());
+        sjis_blob.extend_from_slice(&sjis_table);
+        sjis_blob.extend_from_slice(&payload);
+        let sjis_cx = DecodeContext::new(ClientId(1));
+        let sjis_arc = fmt
+            .open(Arc::new(MemoryAssetReader(Arc::from(sjis_blob))), &sjis_cx)
+            .unwrap();
+        let sjis_mounted = crysirror_resource::ArchiveMount::new(sjis_arc, sjis_cx).unwrap();
+        assert_eq!(sjis_mounted.entries().len(), 1);
+        assert_eq!(sjis_mounted.entries()[0].path, "voice\\日本語イベント.ogg");
+    }
 }
 
 #[cfg(all(test, feature = "all-formats"))]

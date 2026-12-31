@@ -83,7 +83,7 @@ pub enum Step {
     Frame,
     Scene(String, String),
     ClearText,
-    AppendText(String),
+    AppendText(String, u32),
     LineEnd,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -393,6 +393,12 @@ impl Machine {
                             value,
                             reference: Some(name),
                         })?;
+                    } else if name.flag
+                        && name.text.len() == 6
+                        && name.text.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let rgb = u32::from_str_radix(&name.text, 16)?;
+                        thread.push(Value::Number(rgb as f32).into())?;
                     } else {
                         thread.push(
                             Value::constant(&name.text)
@@ -549,16 +555,14 @@ impl Machine {
                             thread.frames.last_mut().unwrap().pc = frame.pc;
                             return Ok(Step::Load(module));
                         }
-                        ensure!(
-                            self.unresolved_functions.len() < 256,
-                            "N2System unresolved function diagnostic capacity"
-                        );
-                        self.unresolved_functions.insert((
-                            frame.module,
-                            frame.routine,
-                            frame.pc,
-                            name,
-                        ));
+                        if self.unresolved_functions.len() < 256 {
+                            self.unresolved_functions.insert((
+                                frame.module,
+                                frame.routine,
+                                frame.pc,
+                                name,
+                            ));
+                        }
                         thread.push(Value::Null.into())?;
                         continue;
                     };
@@ -635,7 +639,7 @@ impl Machine {
                     frame.module
                 ),
                 Instruction::ClearText => return Ok(Step::ClearText),
-                Instruction::AppendText(text) => return Ok(Step::AppendText(text)),
+                Instruction::AppendText(text, line) => return Ok(Step::AppendText(text, line)),
                 Instruction::LineEnd => return Ok(Step::LineEnd),
                 Instruction::Activate(name) => {
                     self.variables.insert(

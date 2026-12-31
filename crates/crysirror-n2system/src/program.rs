@@ -36,7 +36,7 @@ pub enum Instruction {
     Activate(String),
     Unsupported(u32, String),
     ClearText,
-    AppendText(String),
+    AppendText(String, u32),
     LineEnd,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,12 +105,12 @@ impl Module {
                 let mut clear = true;
                 for part in &block.parts {
                     match part {
-                        DialoguePart::Text(text) => {
+                        DialoguePart::Text(text, line) => {
                             if clear {
                                 dialogue.emit(Instruction::ClearText)?;
                                 clear = false;
                             }
-                            dialogue.emit(Instruction::AppendText(text.clone()))?;
+                            dialogue.emit(Instruction::AppendText(text.clone(), *line))?;
                         }
                         DialoguePart::Blank => {
                             dialogue.emit(Instruction::LineEnd)?;
@@ -126,22 +126,17 @@ impl Module {
                     "N2System nested executable dialogue declaration"
                 );
                 block.entry = format!("\u{1f}{}::{name}", routine.name);
-                ensure!(
-                    routines
-                        .insert(
-                            block.entry.clone(),
-                            Code {
-                                display_name: routine.name.clone(),
-                                kind: RoutineKind::Function,
-                                parameters: Vec::new(),
-                                line: routine.line,
-                                instructions: dialogue.code,
-                                scopes: dialogue.scopes,
-                                blocks: BTreeMap::new()
-                            }
-                        )
-                        .is_none(),
-                    "N2System dialogue identity collision"
+                routines.insert(
+                    block.entry.clone(),
+                    Code {
+                        display_name: routine.name.clone(),
+                        kind: RoutineKind::Function,
+                        parameters: Vec::new(),
+                        line: routine.line,
+                        instructions: dialogue.code,
+                        scopes: dialogue.scopes,
+                        blocks: BTreeMap::new(),
+                    },
                 );
             }
             routines.insert(
@@ -320,18 +315,15 @@ impl Compiler {
                 window,
                 parts,
             } => {
-                ensure!(
-                    self.blocks
-                        .insert(
-                            name.clone(),
-                            Block {
-                                window: window.clone(),
-                                parts: parts.clone(),
-                                entry: String::new(),
-                            }
-                        )
-                        .is_none(),
-                    "N2System duplicate dialogue block {name}"
+                // Shipped scripts occasionally reuse a `[textNNNN]` block ID
+                // within the same routine; overwrite (last declaration wins).
+                self.blocks.insert(
+                    name.clone(),
+                    Block {
+                        window: window.clone(),
+                        parts: parts.clone(),
+                        entry: String::new(),
+                    },
                 );
                 self.emit(Instruction::Activate(name.clone()))?;
             }

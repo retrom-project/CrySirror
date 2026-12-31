@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Generic caller-key crypto primitives for resource profiles. No game key
 //! catalogue, generated executable code, filesystem or implicit title choice.
+#[cfg(any(feature = "full-resource", feature = "aes"))]
+use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 #[cfg(feature = "full-resource")]
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::BlockEncrypt;
 use anyhow::{Result, ensure};
 /// RSA public operation with PKCS#1 v1.5 type-1 padding. This is for legacy
 /// resource decoding, not an authentication API. Modulus bytes are big endian;
@@ -76,7 +78,7 @@ fn blowfish_le_crypt(input: &[u8], key: &[u8], prefix: usize, encrypt: bool) -> 
     Ok(out)
 }
 
-#[cfg(feature = "full-resource")]
+#[cfg(any(feature = "full-resource", feature = "aes"))]
 pub fn aes_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8], pkcs7: bool) -> Result<Vec<u8>> {
     ensure!(
         input.len().is_multiple_of(16),
@@ -115,7 +117,7 @@ pub fn aes_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8], pkcs7: bool) -> 
     }
     Ok(out)
 }
-#[cfg(feature = "full-resource")]
+#[cfg(any(feature = "full-resource", feature = "aes"))]
 pub fn aes256_cbc_decrypt(input: &[u8], iv: &[u8; 16], key: &[u8]) -> Result<Vec<u8>> {
     ensure!(key.len() == 32, "AES256 CBC needs a 32-byte key");
     aes_cbc_decrypt(input, iv, key, true)
@@ -222,23 +224,26 @@ mod tests {
             rc4_crypt(b"Plaintext", b"Key").unwrap(),
             [0xbb, 0xf3, 0x16, 0xe8, 0xd9, 0x40, 0xaf, 0x0a, 0xd3]
         );
-        let key = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
-            0x4f, 0x3c,
-        ];
-        let iv = std::array::from_fn(|i| i as u8);
-        let input = [
-            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9,
-            0x19, 0x7d,
-        ];
-        assert_eq!(
-            aes_cbc_decrypt(&input, &iv, &key, false).unwrap(),
-            [
-                0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
-                0x17, 0x2a
-            ]
-        );
-        assert!(aes_cbc_decrypt(&input[..15], &iv, &key, false).is_err());
-        assert!(aes_cbc_decrypt(&input, &iv, &key, true).is_err());
+        #[cfg(any(feature = "full-resource", feature = "aes"))]
+        {
+            let key = [
+                0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+                0x4f, 0x3c,
+            ];
+            let iv = std::array::from_fn(|i| i as u8);
+            let input = [
+                0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9,
+                0x19, 0x7d,
+            ];
+            assert_eq!(
+                aes_cbc_decrypt(&input, &iv, &key, false).unwrap(),
+                [
+                    0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73,
+                    0x93, 0x17, 0x2a
+                ]
+            );
+            assert!(aes_cbc_decrypt(&input[..15], &iv, &key, false).is_err());
+            assert!(aes_cbc_decrypt(&input, &iv, &key, true).is_err());
+        }
     }
 }
