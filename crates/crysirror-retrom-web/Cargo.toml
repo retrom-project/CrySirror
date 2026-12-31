@@ -1,0 +1,30 @@
+[package]
+name = "crysirror-retrom-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crysirror-core.workspace = true
+crysirror-tasks.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
+crysirror-audio = { path = "../crysirror-audio", default-features = false }
+crysirror-translation = { path = "../crysirror-translation", default-features = false }
+crysirror-runtime = { path = "../crysirror-runtime", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+crysirror-wgpu = { path = "../crysirror-wgpu", default-features = false, features = ["vn-2d"] }
+wgpu = { version = "=30.0.1", features = ["wgsl", "webgpu", "webgl"] }
+web-time = "1"
+gloo-timers = { version = "0.3", features = ["futures"] }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+js-sys = "=0.3.106"
+web-sys = { version = "=0.3.106", features = ["OffscreenCanvas", "console"] }

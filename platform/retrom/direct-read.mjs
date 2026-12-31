@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-// Bounded synchronous read transport for QLIE Worker (SYNC_WORKER + SAB fallback).
+// Bounded synchronous read transport shared across Retrom CrySirror Workers (SYNC_WORKER + SAB fallback).
 
 export const MAX_DIRECT_READ_BYTES = 8 * 1024 * 1024;
 
-export function readDirectChunked(direct, offset, out, maxChunkBytes = MAX_DIRECT_READ_BYTES) {
+export function readDirectChunked(
+  direct,
+  offset,
+  out,
+  maxChunkBytes = MAX_DIRECT_READ_BYTES,
+  errorPrefix = "QLIE",
+) {
   let copied = 0;
   while (copied < out.length) {
     const length = Math.min(out.length - copied, maxChunkBytes);
@@ -13,18 +19,26 @@ export function readDirectChunked(direct, offset, out, maxChunkBytes = MAX_DIREC
       out.subarray(copied, copied + length),
     );
     if (n !== length) {
-      throw new Error(`QLIE_DIRECT_READ_FAILED: expected ${length}, got ${n}`);
+      throw new Error(`${errorPrefix}_DIRECT_READ_FAILED: expected ${length}, got ${n}`);
     }
     copied += n;
   }
   return copied;
 }
 
-export function readViaSharedBuffer(state, data, post, fileId, offset, out) {
+export function readViaSharedBuffer(
+  state,
+  data,
+  post,
+  fileId,
+  offset,
+  out,
+  errorPrefix = "QLIE",
+) {
   let copied = 0;
   while (copied < out.length) {
     if (Atomics.load(state, 0) === -2) {
-      throw new Error("QLIE_READ_ABORTED");
+      throw new Error(`${errorPrefix}_READ_ABORTED`);
     }
     const length = Math.min(out.length - copied, data.length);
     Atomics.store(state, 0, 1);
@@ -35,7 +49,7 @@ export function readViaSharedBuffer(state, data, post, fileId, offset, out) {
     const status = Atomics.load(state, 0);
     const count = Atomics.load(state, 1);
     if (status !== 2 || count !== length) {
-      throw new Error("QLIE_READ_FAILED");
+      throw new Error(`${errorPrefix}_READ_FAILED`);
     }
     out.set(data.subarray(0, length), copied);
     copied += length;

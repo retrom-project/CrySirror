@@ -85,7 +85,12 @@ impl BrowserGpuSurface {
             caps.formats
                 .iter()
                 .copied()
-                .find(|f| matches!(f, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm))
+                .find(|f| {
+                    matches!(
+                        f,
+                        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                    )
+                })
                 .or_else(|| caps.formats.first().copied())
         }
         .context("browser surface has no supported texture format")?;
@@ -124,10 +129,6 @@ impl BrowserGpuSurface {
         surface.configure(&gpu.device, &config);
 
         let renderer = Renderer::new_for_surface(gpu.clone(), view_format);
-        // Pre-warm QLIE's StoredByte gamma-hw, filtered-Normal, and fallback
-        // fs_stored pipelines during silent GPU init so first use of a blend
-        // mode mid-scene never stalls WebGL2/WebGPU or starves audio playback.
-        renderer.prewarm_stored_gamma_pipelines();
 
         Ok(Self {
             backend: actual_backend,

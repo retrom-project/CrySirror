@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Retrom QLIE AudioWorkletProcessor: plays interleaved stereo 48 kHz Float32 PCM
-// pushed from the dedicated QLIE Worker with:
+// Retrom CrySirror AudioWorkletProcessor: plays interleaved stereo 48 kHz Float32 PCM
+// pushed from the dedicated engine Worker with:
 // - Contiguous allocation-free circular ring buffer (1.0 s capacity)
 // - 80 ms prefill jitter cushion to absorb multi-frame decode/network/GPU jitter
 // - Exact 1:1 passthrough at 48 kHz inside deadband + C1-continuous 4-point
@@ -32,7 +32,7 @@ function sanitizeSample(v) {
   return v;
 }
 
-export class QlieAudioRing {
+export class CrySirrorAudioRing {
   constructor({
     inputSampleRate = INPUT_SAMPLE_RATE,
     outputSampleRate = INPUT_SAMPLE_RATE,
@@ -350,12 +350,14 @@ export class QlieAudioRing {
   }
 }
 
+export { CrySirrorAudioRing as QlieAudioRing };
+
 if (typeof AudioWorkletProcessor === "function" && typeof registerProcessor === "function") {
-  class QlieAudioOutput extends AudioWorkletProcessor {
+  class CrySirrorAudioOutput extends AudioWorkletProcessor {
     constructor(options) {
       super();
       const inputSampleRate = options?.processorOptions?.inputSampleRate ?? INPUT_SAMPLE_RATE;
-      this.ring = new QlieAudioRing({
+      this.ring = new CrySirrorAudioRing({
         inputSampleRate,
         outputSampleRate: typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : INPUT_SAMPLE_RATE,
       });
@@ -382,5 +384,5 @@ if (typeof AudioWorkletProcessor === "function" && typeof registerProcessor === 
     }
   }
 
-  registerProcessor("qlie-output", QlieAudioOutput);
+  registerProcessor("crysirror-output", CrySirrorAudioOutput);
 }

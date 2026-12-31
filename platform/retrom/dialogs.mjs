@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// In-canvas scoped FileDialog picker for QLIE.
+// In-canvas scoped FileDialog picker shared across Retrom CrySirror web cores.
 // Always mounted inside `canvas.parentElement` (never document.body) so it
 // never blocks Retrom's top-bar Exit/Pause controls and never calls native
 // window.alert / window.confirm / window.prompt.
@@ -37,7 +37,7 @@ export function createDialogHost(canvas, onResolve) {
     }
 
     const overlay = doc.createElement("div");
-    overlay.dataset.retromQlieDialog = "true";
+    overlay.dataset.retromDialog = "true";
     Object.assign(overlay.style, {
       position: "absolute",
       inset: "0",

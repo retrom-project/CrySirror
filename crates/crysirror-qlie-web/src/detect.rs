@@ -2,9 +2,12 @@
 //! Universal QLIE game detection & asset catalog builder over `HostFileTable`.
 //! Ports `crysirror-launch/src/detect/qlie.rs` to range-backed `AssetReader`
 //! without filesystem paths, per-game whitelists, or whole-archive buffering.
-use crate::storage::{
-    AssetLayer, HostFile, HostFileTable, SaveHook, WebClientStorage, is_retrom_metadata_path,
-    normalize_rel, strip_overlay_prefix,
+use crysirror_retrom_web::{
+    is_tool_exe, is_valid_font_header, normalize_text_encoding, safe_font_alias,
+    storage::{
+        AssetLayer, HostFile, HostFileTable, SaveHook, WebClientStorage, normalize_rel,
+        partition_host_files,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
@@ -76,29 +79,7 @@ pub fn detect_and_mount(
     // Partition host files into:
     // - Base files: outside `.retrom/`
     // - Active overlay files: stripped relative paths grouped per overlay root
-    let mut base_files: Vec<&HostFile> = Vec::new();
-    let mut overlay_buckets: Vec<Vec<(String, HostFile)>> = vec![Vec::new(); overlay_roots.len()];
-
-    for file in table.files() {
-        let norm = normalize_rel(&file.path);
-        if norm.is_empty() {
-            continue;
-        }
-        let mut matched_overlay = false;
-        for (idx, root) in overlay_roots.iter().enumerate() {
-            if let Some(stripped) = strip_overlay_prefix(&norm, root) {
-                let rel = normalize_rel(stripped);
-                if !rel.is_empty() {
-                    overlay_buckets[idx].push((rel, file.clone()));
-                }
-                matched_overlay = true;
-                break;
-            }
-        }
-        if !matched_overlay && !is_retrom_metadata_path(&norm) {
-            base_files.push(file);
-        }
-    }
+    let (base_files, overlay_buckets) = partition_host_files(table, &overlay_roots);
 
     // Build base lookup map (case-insensitive) for resolver & exe probing.
     let mut base_by_lower: BTreeMap<String, &HostFile> = BTreeMap::new();
@@ -731,15 +712,6 @@ fn is_overlay_non_asset_file(lower: &str) -> bool {
         || lower.starts_with("metadata/")
 }
 
-fn normalize_text_encoding(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("sjis") | Some("shift_jis") | Some("cp932") => "sjis".into(),
-        Some("gbk") | Some("gb18030") | Some("cp936") => "gbk".into(),
-        Some("utf8") | Some("utf-8") => "utf8".into(),
-        _ => "auto".into(),
-    }
-}
-
 fn find_translation_patch(
     overlay_buckets: &[Vec<(String, HostFile)>],
     base_by_lower: &BTreeMap<String, &HostFile>,
@@ -820,22 +792,6 @@ fn insert_asset_with_encoding_aliases(
         }
     }
     assets.insert(logical, actual);
-}
-
-fn is_tool_exe(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "support",
-        "setup",
-        "config",
-        "uninst",
-        "launcher",
-        "update",
-        "crash",
-        "エンジン設定",
-    ]
-    .iter()
-    .any(|t| lower.contains(t))
 }
 
 fn read_pe_bytes(file: &HostFile) -> Option<Vec<u8>> {
@@ -986,35 +942,6 @@ fn find_companion_fkey(
     None
 }
 
-fn safe_font_alias(stem: &str, index: usize, existing: &BTreeSet<String>) -> String {
-    let mut alias = String::with_capacity(stem.len());
-    for b in stem.bytes() {
-        if b.is_ascii_alphanumeric() {
-            alias.push((b as char).to_ascii_lowercase());
-        } else if matches!(b, b'-' | b'_') {
-            alias.push(b as char);
-        } else if matches!(b, b' ' | b'.') {
-            alias.push('-');
-        }
-    }
-    let valid_base = !alias.is_empty()
-        && alias.len() <= 128
-        && alias != "default"
-        && !alias.starts_with("__font")
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    let base = if valid_base {
-        alias
-    } else {
-        format!("qlie-patch-font-{index}")
-    };
-    if !existing.contains(&base) {
-        return base;
-    }
-    format!("qlie-patch-font-{index}")
-}
-
 fn discover_loose_fonts(
     overlay_buckets: &[Vec<(String, HostFile)>],
     base_files: &[&HostFile],
@@ -1054,7 +981,7 @@ fn discover_loose_fonts(
         if host.reader.read_at(0, &mut header).ok() != Some(4) {
             continue;
         }
-        if !matches!(&header, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"ttcf" | b"true") {
+        if !is_valid_font_header(&header) {
             continue;
         }
         let file_name = rel.rsplit('/').next().unwrap_or(&rel);
@@ -1068,7 +995,7 @@ fn discover_loose_fonts(
         {
             continue;
         }
-        let alias = safe_font_alias(stem, out.len(), &seen_aliases);
+        let alias = safe_font_alias(stem, out.len(), "qlie-patch-font", &seen_aliases);
         seen_aliases.insert(alias.clone());
         out.push((alias, host));
     }
@@ -1153,7 +1080,7 @@ fn discover_packed_fonts(
         if reader.read_at(0, &mut header).ok() != Some(4) {
             continue;
         }
-        if !matches!(&header, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"ttcf" | b"true") {
+        if !is_valid_font_header(&header) {
             continue;
         }
         let Ok(bytes) = crysirror_resource::read_all(reader.as_ref(), MAX_FONT_BYTES)
@@ -1171,7 +1098,7 @@ fn discover_packed_fonts(
         {
             continue;
         }
-        let alias = safe_font_alias(stem, out.len(), &seen_aliases);
+        let alias = safe_font_alias(stem, out.len(), "qlie-patch-font", &seen_aliases);
         seen_aliases.insert(alias.clone());
         out.push((alias, bytes));
     }

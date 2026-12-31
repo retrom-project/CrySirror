@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::{fmt::Write, path::PathBuf};
 
-const QLIE_WGSL: &[&str] = &[
+const VN_WGSL: &[&str] = &[
     "composite.wgsl",
     "composite_filter.wgsl",
     "mesh.wgsl",
@@ -15,16 +15,17 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("wgsl");
     println!("cargo:rerun-if-changed={}", dir.display());
     let full = std::env::var_os("CARGO_FEATURE_FULL_SHADERS").is_some();
-    let qlie = std::env::var_os("CARGO_FEATURE_QLIE_SHADERS").is_some();
+    let vn = std::env::var_os("CARGO_FEATURE_VN_SHADERS").is_some()
+        || std::env::var_os("CARGO_FEATURE_QLIE_SHADERS").is_some();
     let mut files = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "wgsl"))
         .filter(|p| {
-            full || (qlie
+            full || (vn
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| QLIE_WGSL.contains(&n)))
+                    .is_some_and(|n| VN_WGSL.contains(&n)))
         })
         .collect::<Vec<_>>();
     files.sort();

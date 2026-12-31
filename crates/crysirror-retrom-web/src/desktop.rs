@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Browser-scoped desktop provider for QLIE.
+//! Browser-scoped desktop provider shared across Retrom CrySirror web cores.
 //! Handles in-canvas FileDialog prompts asynchronously via host callbacks,
 //! provides an in-memory clipboard, and never calls blocking browser dialogs.
 use crysirror_core::{
@@ -26,7 +26,7 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(js_name = qlieOpenFileDialog)]
+    #[wasm_bindgen(js_name = retromOpenFileDialog)]
     fn js_open_file_dialog(id: u32, request_json: &str);
 }
 

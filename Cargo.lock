@@ -3786,6 +3786,7 @@ dependencies = [
  "crysirror-image",
  "crysirror-qlie",
  "crysirror-resource",
+ "crysirror-retrom-web",
  "crysirror-runtime",
  "crysirror-scene",
  "crysirror-tasks",
@@ -3793,7 +3794,6 @@ dependencies = [
  "crysirror-translation",
  "crysirror-video",
  "crysirror-wgpu",
- "gloo-timers",
  "js-sys",
  "log",
  "serde",
@@ -3801,8 +3801,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "web-time",
- "wgpu",
 ]
 
 [[package]]
@@ -3915,6 +3913,29 @@ dependencies = [
  "xxhash-rust",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "crysirror-retrom-web"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-translation",
+ "crysirror-wgpu",
+ "gloo-timers",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "wgpu",
 ]
 
 [[package]]

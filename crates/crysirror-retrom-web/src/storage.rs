@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! On-demand streaming `AssetReader` and `ClientStorage` for browser QLIE.
-//! Directly mounts FilePack 1.0–3.1 and EVB `ArchiveMount` providers over
-//! range-backed `WebAssetReader` handles with zero full-pack buffering,
-//! respects active `overlayRoots` priority while excluding `.retrom/` metadata,
-//! and bridges virtual `Mount::Save` / `Mount::Cache` to the host `SaveStore`.
+//! On-demand streaming `AssetReader` and `ClientStorage` shared across Retrom
+//! CrySirror web cores. Directly mounts `ArchiveMount` providers (root-mounted
+//! or bank-prefixed via [`AssetLayer::archive_at`]) over range-backed
+//! `WebAssetReader` handles with zero full-pack buffering, respects active
+//! `overlayRoots` priority while excluding `.retrom/` metadata, and bridges
+//! virtual `Mount::Save` / `Mount::Cache` to the host `SaveStore`.
 use crysirror_core::{
     Error, Result,
     path::{Mount, VfsPath},
@@ -25,13 +26,13 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = qlieReadAt)]
+    #[wasm_bindgen(catch, js_name = retromReadAt)]
     fn js_read_at(file_id: u32, offset: f64, out: &mut [u8]) -> std::result::Result<u32, JsValue>;
 
-    #[wasm_bindgen(js_name = qlieSaveWrite)]
+    #[wasm_bindgen(js_name = retromSaveWrite)]
     fn js_save_write(path: &str, bytes: &[u8]);
 
-    #[wasm_bindgen(js_name = qlieSaveRemove)]
+    #[wasm_bindgen(js_name = retromSaveRemove)]
     fn js_save_remove(path: &str);
 }
 
@@ -104,7 +105,7 @@ impl AssetReader for WebAssetReader {
             let fetch_len = (self.size - offset).min(Self::CACHE_WINDOW_BYTES as u64) as usize;
             cache.data.resize(fetch_len, 0);
             let read = js_read_at(self.file_id, offset as f64, &mut cache.data[..fetch_len])
-                .map_err(|e| Error::Io(format!("qlieReadAt failed: {e:?}")))?;
+                .map_err(|e| Error::Io(format!("retromReadAt failed: {e:?}")))?;
             let got = (read as usize).min(fetch_len);
             cache.data.truncate(got);
             cache.offset = offset;
@@ -113,7 +114,7 @@ impl AssetReader for WebAssetReader {
             return Ok(copy);
         }
         let read = js_read_at(self.file_id, offset as f64, &mut output[..avail])
-            .map_err(|e| Error::Io(format!("qlieReadAt failed: {e:?}")))?;
+            .map_err(|e| Error::Io(format!("retromReadAt failed: {e:?}")))?;
         Ok((read as usize).min(avail))
     }
 }
@@ -188,9 +189,43 @@ pub fn strip_overlay_prefix<'a>(path: &'a str, overlay_root: &str) -> Option<&'a
     Some(&path[root_bytes.len() + 1..])
 }
 
+/// Partition `table` into base files (excluding `.retrom/` metadata) and
+/// per-overlay-root buckets (stripped relative paths), preserving strict
+/// `.retrom/` isolation outside active overlay roots.
+pub fn partition_host_files<'a>(
+    table: &'a HostFileTable,
+    overlay_roots: &[String],
+) -> (Vec<&'a HostFile>, Vec<Vec<(String, HostFile)>>) {
+    let mut base_files: Vec<&'a HostFile> = Vec::new();
+    let mut overlay_buckets: Vec<Vec<(String, HostFile)>> = vec![Vec::new(); overlay_roots.len()];
+
+    for file in table.files() {
+        let norm = normalize_rel(&file.path);
+        if norm.is_empty() {
+            continue;
+        }
+        let mut matched_overlay = false;
+        for (idx, root) in overlay_roots.iter().enumerate() {
+            if let Some(stripped) = strip_overlay_prefix(&norm, root) {
+                let rel = normalize_rel(stripped);
+                if !rel.is_empty() {
+                    overlay_buckets[idx].push((rel, file.clone()));
+                }
+                matched_overlay = true;
+                break;
+            }
+        }
+        if !matched_overlay && !is_retrom_metadata_path(&norm) {
+            base_files.push(file);
+        }
+    }
+
+    (base_files, overlay_buckets)
+}
+
 /// Layer in the asset resolution stack (checked from top/highest priority down).
 pub enum AssetLayer {
-    /// Virtual in-memory override (e.g. synthesized `crysirror-qlie-translation.json`).
+    /// Virtual in-memory override (e.g. synthesized translation patch config).
     Virtual {
         files: BTreeMap<String, Arc<[u8]>>,
         by_lower: BTreeMap<String, String>,
@@ -200,12 +235,23 @@ pub enum AssetLayer {
         files: BTreeMap<String, HostFile>,
         by_lower: BTreeMap<String, String>,
     },
-    /// Mounted archive (`qlie/pack` or `evb/container`).
+    /// Mounted archive (root-mounted when `mount_prefix` is empty, or mounted
+    /// beneath `mount_prefix`, e.g. `nss/`, `system/`, `cg/` for N2System banks).
     Archive {
         source: String,
+        mount_prefix: String,
         mount: Arc<ArchiveMount>,
-        by_lower: BTreeMap<String, String>,
+        /// Maps lowercase logical path -> `(logical_original_case, archive_entry_path)`.
+        by_lower: BTreeMap<String, (String, String)>,
     },
+}
+
+fn has_dir_prefix_ci(path: &str, prefix: &str) -> bool {
+    let p_bytes = path.as_bytes();
+    let pre_bytes = prefix.as_bytes();
+    p_bytes.len() > pre_bytes.len()
+        && p_bytes[..pre_bytes.len()].eq_ignore_ascii_case(pre_bytes)
+        && p_bytes[pre_bytes.len()] == b'/'
 }
 
 impl AssetLayer {
@@ -237,16 +283,46 @@ impl AssetLayer {
         Self::Loose { files, by_lower }
     }
 
+    /// Mount an archive at VFS root (`mount_prefix = ""`).
     pub fn archive(source: String, mount: Arc<ArchiveMount>) -> Self {
+        Self::archive_at(source, String::new(), mount, false)
+    }
+
+    /// Mount an archive beneath `mount_prefix` (e.g. `"nss"`, `"cg"`, `"sound"`).
+    /// When `dedup_prefix` is `true`, entries that already begin with
+    /// `{mount_prefix}/` (case-insensitive) are NOT double-prefixed.
+    pub fn archive_at(
+        source: String,
+        mount_prefix: impl Into<String>,
+        mount: Arc<ArchiveMount>,
+        dedup_prefix: bool,
+    ) -> Self {
+        let raw_prefix = normalize_rel(&mount_prefix.into());
+        let mount_prefix = if raw_prefix == "." {
+            String::new()
+        } else {
+            raw_prefix
+        };
         let mut by_lower = BTreeMap::new();
         for entry in mount.entries() {
-            let norm = normalize_rel(&entry.path);
-            if !norm.is_empty() {
-                by_lower.entry(norm.to_ascii_lowercase()).or_insert(norm);
+            let entry_norm = normalize_rel(&entry.path);
+            if entry_norm.is_empty() {
+                continue;
             }
+            let logical = if mount_prefix.is_empty() {
+                entry_norm.clone()
+            } else if dedup_prefix && has_dir_prefix_ci(&entry_norm, &mount_prefix) {
+                format!("{mount_prefix}/{}", &entry_norm[mount_prefix.len() + 1..])
+            } else {
+                format!("{mount_prefix}/{entry_norm}")
+            };
+            by_lower
+                .entry(logical.to_ascii_lowercase())
+                .or_insert((logical, entry_norm));
         }
         Self::Archive {
             source,
+            mount_prefix,
             mount,
             by_lower,
         }
@@ -268,11 +344,18 @@ impl AssetLayer {
                     by_lower.get(&rel.to_ascii_lowercase()).map(String::as_str)
                 }
             }
-            Self::Archive { mount, by_lower, .. } => {
-                if mount.exists(rel) {
+            Self::Archive {
+                mount_prefix,
+                mount,
+                by_lower,
+                ..
+            } => {
+                if mount_prefix.is_empty() && mount.exists(rel) {
                     Some(rel)
                 } else {
-                    by_lower.get(&rel.to_ascii_lowercase()).map(String::as_str)
+                    by_lower
+                        .get(&rel.to_ascii_lowercase())
+                        .map(|(_, entry_path)| entry_path.as_str())
                 }
             }
         }
@@ -283,9 +366,9 @@ impl AssetLayer {
             return Ok(None);
         };
         match self {
-            Self::Virtual { files, .. } => {
-                Ok(files.get(actual).map(|b| Arc::new(MemoryAssetReader(b.clone())) as Arc<dyn AssetReader>))
-            }
+            Self::Virtual { files, .. } => Ok(files
+                .get(actual)
+                .map(|b| Arc::new(MemoryAssetReader(b.clone())) as Arc<dyn AssetReader>)),
             Self::Loose { files, .. } => Ok(files.get(actual).map(|h| h.reader.clone())),
             Self::Archive { mount, .. } => {
                 let reader = mount
@@ -344,9 +427,10 @@ impl AssetLayer {
         }
         let prefix = format!("{}/", rel.to_ascii_lowercase());
         let is_dir = match self {
-            Self::Virtual { by_lower, .. }
-            | Self::Loose { by_lower, .. }
-            | Self::Archive { by_lower, .. } => by_lower.keys().any(|k| k.starts_with(&prefix)),
+            Self::Virtual { by_lower, .. } | Self::Loose { by_lower, .. } => {
+                by_lower.keys().any(|k| k.starts_with(&prefix))
+            }
+            Self::Archive { by_lower, .. } => by_lower.keys().any(|k| k.starts_with(&prefix)),
         };
         Ok(is_dir.then_some(StorageMetadata {
             is_directory: true,
@@ -363,31 +447,36 @@ impl AssetLayer {
         } else {
             format!("{}/", dir.to_ascii_lowercase())
         };
-        let iter_keys = |map: &BTreeMap<String, String>, out: &mut BTreeSet<String>| {
-            for (lower, orig) in map {
-                if let Some(rest_lower) = lower.strip_prefix(&prefix) {
-                    if rest_lower.is_empty() {
-                        continue;
-                    }
-                    let rest_orig = if prefix.is_empty() {
-                        orig.as_str()
-                    } else if orig.len() >= prefix.len() {
-                        &orig[prefix.len()..]
-                    } else {
-                        rest_lower
-                    };
-                    if let Some(child) = rest_orig.split('/').next() {
-                        if !child.is_empty() {
-                            out.insert(child.to_owned());
-                        }
+        let push_child = |lower: &str, orig: &str, out: &mut BTreeSet<String>| {
+            if let Some(rest_lower) = lower.strip_prefix(&prefix) {
+                if rest_lower.is_empty() {
+                    return;
+                }
+                let rest_orig = if prefix.is_empty() {
+                    orig
+                } else if orig.len() >= prefix.len() && orig.is_char_boundary(prefix.len()) {
+                    &orig[prefix.len()..]
+                } else {
+                    rest_lower
+                };
+                if let Some(child) = rest_orig.split('/').next() {
+                    if !child.is_empty() {
+                        out.insert(child.to_owned());
                     }
                 }
             }
         };
         match self {
-            Self::Virtual { by_lower, .. }
-            | Self::Loose { by_lower, .. }
-            | Self::Archive { by_lower, .. } => iter_keys(by_lower, out),
+            Self::Virtual { by_lower, .. } | Self::Loose { by_lower, .. } => {
+                for (lower, orig) in by_lower {
+                    push_child(lower, orig, out);
+                }
+            }
+            Self::Archive { by_lower, .. } => {
+                for (lower, (logical_orig, _)) in by_lower {
+                    push_child(lower, logical_orig, out);
+                }
+            }
         }
     }
 }
@@ -495,7 +584,7 @@ impl StorageWrite for ImmediateWrite {
 
 pub type SaveHook = Arc<dyn Fn(&str, Option<&[u8]>) + Send + Sync>;
 
-/// Unified capability storage for QLIE in the browser.
+/// Unified capability storage shared across CrySirror web cores in the browser.
 pub struct WebClientStorage {
     /// Ordered from HIGHEST priority (index 0) to LOWEST priority.
     layers: Vec<AssetLayer>,
@@ -768,9 +857,14 @@ impl ClientStorage for WebClientStorage {
     fn container_mount(&self, source: &str) -> Result<Option<String>> {
         let want = normalize_rel(source);
         for layer in &self.layers {
-            if let AssetLayer::Archive { source: src, .. } = layer {
+            if let AssetLayer::Archive {
+                source: src,
+                mount_prefix,
+                ..
+            } = layer
+            {
                 if src.eq_ignore_ascii_case(&want) {
-                    return Ok(Some(String::new()));
+                    return Ok(Some(mount_prefix.clone()));
                 }
             }
         }
@@ -789,7 +883,11 @@ impl ClientStorage for WebClientStorage {
         for layer in &self.layers {
             if layer.resolve_exact(&norm).is_some() {
                 return match layer {
-                    AssetLayer::Archive { source, .. } => Some((source.clone(), String::new())),
+                    AssetLayer::Archive {
+                        source,
+                        mount_prefix,
+                        ..
+                    } => Some((source.clone(), mount_prefix.clone())),
                     AssetLayer::Virtual { .. } | AssetLayer::Loose { .. } => None,
                 };
             }

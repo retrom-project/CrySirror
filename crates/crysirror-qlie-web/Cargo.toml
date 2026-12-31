@@ -30,13 +30,11 @@ crysirror-audio = { path = "../crysirror-audio", default-features = false }
 crysirror-video = { path = "../crysirror-video", default-features = false, features = ["theora", "imoavi"] }
 crysirror-runtime = { path = "../crysirror-runtime", default-features = false, features = ["arc-formats", "video-theora", "video-imoavi"] }
 crysirror-qlie = { path = "../crysirror-qlie", default-features = false, features = ["runtime"] }
+crysirror-retrom-web.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-crysirror-wgpu = { path = "../crysirror-wgpu", default-features = false, features = ["qlie-2d"] }
-wgpu = { version = "=30.0.1", features = ["wgsl", "webgpu", "webgl"] }
-web-time = "1"
-gloo-timers = { version = "0.3", features = ["futures"] }
+crysirror-wgpu = { path = "../crysirror-wgpu", default-features = false, features = ["vn-2d"] }
 wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "=0.4.79"
 js-sys = "=0.3.106"
-web-sys = { version = "=0.3.106", features = ["OffscreenCanvas", "console"] }
+web-sys = { version = "=0.3.106", features = ["OffscreenCanvas"] }
