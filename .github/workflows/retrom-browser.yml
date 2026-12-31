@@ -20,6 +20,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: wasm32-unknown-unknown
+      - name: Pin RUSTUP_TOOLCHAIN over upstream rust-toolchain.toml
+        run: |
+          echo "RUSTUP_TOOLCHAIN=1.101.0" >> "$GITHUB_ENV"
+          RUSTUP_TOOLCHAIN=1.101.0 rustc --version
+          RUSTUP_TOOLCHAIN=1.101.0 rustup target list --installed
       - uses: Swatinem/rust-cache@v2
       - name: Install exact bindgen and binaryen wasm-opt
         run: |
