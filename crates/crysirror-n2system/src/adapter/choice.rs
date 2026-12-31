@@ -152,12 +152,10 @@ impl N2SystemVm {
         }
         let mut z = layer.order[0];
         for &peer in priority_peers {
-            if peer != visual_id {
-                if let Ok(peer_layer) = self.layer(host, peer) {
-                    if let Some(order) = peer_layer["order"][0].as_i64() {
-                        z = z.max(order as i32);
-                    }
-                }
+            if peer != visual_id
+                && let Ok(Some(peer_summary)) = self.layer_summary(host, peer)
+            {
+                z = z.max(peer_summary.order[0]);
             }
         }
         Ok(Some(([min[0], min[1], width, height], z, visible)))

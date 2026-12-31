@@ -536,6 +536,14 @@ pub enum Distortion {
         cycles: f32,
         phase: f32,
     },
+    /// Radial concentric sine-wave displacement toward `center` (UV).
+    /// `phase` and `amplitude` are in source pixels; `frequency` is radians per pixel.
+    RadialRipple {
+        center: [f32; 2],
+        phase: f32,
+        frequency: f32,
+        amplitude: f32,
+    },
     /// Multiply alpha by `fade` where luminance ≤ `threshold` (or ≥ when `invert`).
     ThresholdFade {
         fade: f32,
@@ -644,6 +652,16 @@ impl LayerFilter {
                         center.iter().all(|c| f(*c, -10., 10.))
                             && f(power, 0., 10_000.)
                             && f(coeff, 0., 1000.),
+                    Distortion::RadialRipple {
+                        center,
+                        phase,
+                        frequency,
+                        amplitude,
+                    } =>
+                        center.iter().all(|c| f(*c, -10., 10.))
+                            && phase.is_finite()
+                            && f(frequency, 0., 1000.)
+                            && f(amplitude, 0., 1000.),
                     Distortion::ThresholdFade {
                         fade, threshold, ..
                     } => f(fade, 0., 1.) && f(threshold, 0., 1.),
@@ -2035,6 +2053,19 @@ fn viewport_clip_valid(rect: [f32; 4]) -> bool {
         && (rect[0] + rect[2]).is_finite()
         && (rect[1] + rect[3]).is_finite()
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlyphAlphaUpdate {
+    pub index: usize,
+    pub alpha: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_alpha: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_alpha: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_alpha: Option<u8>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayerCommand {
@@ -2188,6 +2219,11 @@ pub enum LayerCommand {
     },
     ///Update positioned-glyph clips without replacing paint or canceling motion.
     SetGlyphCrops {id:u32,crops:Vec<Option<[f32;4]>>},
+    /// Incrementally update per-glyph alphas without re-sending the entire glyph run.
+    SetGlyphAlphas {
+        id: u32,
+        updates: Vec<GlyphAlphaUpdate>,
+    },
     SetFilter {
         id: u32,
         filter: Option<LayerFilter>,
@@ -2253,6 +2289,9 @@ impl LayerSystem {
     pub fn motion_status(&self, client: ClientId, id: u32) -> Result<MotionStatus> {
         ensure!(self.get(client, id).is_some(), "motion layer missing");
         Ok(self.motions.status(client.0, id))
+    }
+    pub fn has_active_motion_track(&self, client: ClientId, id: u32) -> bool {
+        self.motions.has_active_track(client.0, id)
     }
     pub fn sequence_status(&self,client:ClientId,id:u32)->Result<Option<queued::SequenceStatus>>{
         ensure!(self.get(client,id).is_some(),"sequence layer missing");Ok(self.sequences.status(client.0,id))
@@ -3090,6 +3129,7 @@ impl LayerSystem {
                         | LayerCommand::SetViewportClip { id, .. }
                         | LayerCommand::SetSourceCrop { id, .. }
                         | LayerCommand::SetGlyphCrops { id, .. }
+                        | LayerCommand::SetGlyphAlphas { id, .. }
                         | LayerCommand::SetFilter { id, .. } => id,
                         _ => unreachable!(),
                     };
@@ -3131,6 +3171,36 @@ impl LayerSystem {
                                 for (glyph,crop) in glyphs.iter_mut().zip(crops){glyph.crop=*crop;}
                             }
                             _=>bail!("glyph crop target is not a positioned glyph run"),
+                        },
+                        LayerCommand::SetGlyphAlphas { updates, .. } => match &mut layer.paint {
+                            Paint::GlyphRun { glyphs, color, .. } => {
+                                for u in updates {
+                                    let glyph = glyphs
+                                        .get_mut(u.index)
+                                        .context("positioned glyph alpha index out of bounds")?;
+                                    let mut c = glyph.color.unwrap_or(*color);
+                                    c[3] = u.alpha;
+                                    glyph.color = Some(c);
+                                    if let Some(style) = &mut glyph.style {
+                                        if let (Some(outline), Some(oa)) =
+                                            (&mut style.outline, u.outline_alpha)
+                                        {
+                                            outline.color[3] = oa;
+                                        }
+                                        if let (Some(shadow), Some(sa)) =
+                                            (&mut style.shadow, u.shadow_alpha)
+                                        {
+                                            shadow.color[3] = sa;
+                                        }
+                                    }
+                                    if let (Some(image), Some(ia)) =
+                                        (&mut glyph.image, u.image_alpha)
+                                    {
+                                        image.tint[3] = ia;
+                                    }
+                                }
+                            }
+                            _ => bail!("glyph alpha target is not a positioned glyph run"),
                         },
                         LayerCommand::SetFilter { filter, .. } => layer.filter = filter.clone(),
                         _ => unreachable!(),

@@ -35,31 +35,25 @@ impl N2SystemVm {
         }
         Ok(false)
     }
-    pub(super) fn action_wait_active(&self, host: &mut dyn HostServices, id: u32) -> Result<bool> {
+    pub(super) fn action_wait_active_local(&self, id: u32, now: u64) -> Result<bool> {
         let Some(entity) = self.entities.nodes.get(&id) else {
             return Ok(false);
         };
-        if self.legacy_transitions.contains_key(&id) { return Ok(true); }
-        if let Some(camera) = self.cameras.get(&id) {
-            return Ok(camera.active(host.now_ms()));
+        if self.legacy_transitions.contains_key(&id) {
+            return Ok(true);
         }
-        if self
-            .cubes
-            .get(&id)
-            .is_some_and(|c| c.active(host.now_ms(), &[]))
+        if let Some(camera) = self.cameras.get(&id) {
+            return Ok(camera.active(now));
+        }
+        if self.cubes.get(&id).is_some_and(|c| c.active(now, &[])) {
+            return Ok(true);
+        }
+        if let Some(blur) = self.blurs.get(&id)
+            && blur.active(now)?
         {
             return Ok(true);
         }
-        if let Some(blur) = self.blurs.get(&id) {
-            if blur.active(host.now_ms())? {
-                return Ok(true);
-            }
-        }
-        if self
-            .ripples
-            .get(&id)
-            .is_some_and(|r| r.active(host.now_ms()))
-        {
+        if self.ripples.get(&id).is_some_and(|r| r.active(now)) {
             return Ok(true);
         }
         if self.shakes.contains_key(&id) || self.shades.get(&id).is_some_and(shade::Shade::pending)
@@ -73,20 +67,16 @@ impl N2SystemVm {
                 .is_some_and(|s| !s.thread.halted && s.enabled));
         }
         if matches!(entity.kind, Kind::Sound { .. }) {
-            if self.playback_wait_active(host, id)? {
-                return Ok(true);
-            }
             return Ok(self
                 .sound_resources
                 .get(&id)
                 .and_then(|s| s.rate_tween.as_ref())
-                .is_some_and(|t| !t.complete(host.now_ms())));
+                .is_some_and(|t| !t.complete(now)));
         }
         if !matches!(entity.kind, Kind::Visual) {
             return Ok(false);
         }
-        let now = host.now_ms();
-        if self
+        Ok(self
             .paths
             .get(&id)
             .is_some_and(|t| !t.progress.complete(now))
@@ -103,19 +93,57 @@ impl N2SystemVm {
                 .get(&id)
                 .is_some_and(|t| !t.clock.complete())
             || self.text_jobs.contains_key(&id)
-            || self.text_dirty.contains(&id)
+            || self.text_dirty.contains(&id))
+    }
+    pub(super) fn action_wait_active_media(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<bool> {
+        let Some(entity) = self.entities.nodes.get(&id) else {
+            return Ok(false);
+        };
+        if matches!(entity.kind, Kind::Sound { .. }) || self.movies.contains_key(&id) {
+            return self.playback_wait_active(host, id);
+        }
+        Ok(false)
+    }
+    pub(super) fn visual_has_active_motion(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<bool> {
+        if let Some(summary) = self.layer_summary(host, id)?
+            && let Some(active) = summary.has_active_motion
         {
-            return Ok(true);
+            return Ok(active);
         }
         let motion: Json =
             serde_json::from_slice(&host.query_engine(self.client, EngineQuery::LayerMotion(id))?)?;
-        if motion["tracks"]
+        Ok(motion["tracks"]
             .as_array()
             .context("N2System action motion receipt")?
             .iter()
-            .any(|track| track["complete"] != true)
-        {
+            .any(|track| track["complete"] != true))
+    }
+    pub(super) fn action_wait_active_visual_host(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<bool> {
+        let Some(entity) = self.entities.nodes.get(&id) else {
+            return Ok(false);
+        };
+        if !matches!(entity.kind, Kind::Visual) {
+            return Ok(false);
+        }
+        if self.visual_has_active_motion(host, id)? {
             return Ok(true);
+        }
+        // Only dialogue pages and backlogs ever own `Paint::GlyphRun`; avoid
+        // serializing full `LayerSpec` payloads for ordinary sprites/meshes.
+        if !self.pages.contains_key(&id) && !self.backlogs.contains_key(&id) {
+            return Ok(false);
         }
         let layer: crysirror_scene::layer::LayerSpec =
             serde_json::from_value(self.layer(host, id)?)?;

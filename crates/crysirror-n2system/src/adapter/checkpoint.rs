@@ -127,7 +127,7 @@ impl WaitCp {
                 ids: ids.clone(),
                 allow_movie_skip: *allow_movie_skip,
             },
-            Wait::Actions { ids, until } => Self::Actions {
+            Wait::Actions { ids, until, .. } => Self::Actions {
                 ids: ids.clone(),
                 until: ms(until),
             },
@@ -187,6 +187,7 @@ impl WaitCp {
             Self::Actions { ids, until } => Wait::Actions {
                 ids: ids.clone(),
                 until: ms(until),
+                hint: std::cell::Cell::new(0),
             },
             Self::Join(n) => Wait::Join(*n),
             Self::Text { ids, until } => Wait::Text {
@@ -732,7 +733,7 @@ impl N2SystemVm {
             }
         }
         for (id, ripple) in &self.ripples {
-            if entity_ids.contains(id) {
+            if entity_ids.contains(id) && !ripple.gpu {
                 published_paths.insert(ripple.original_alias.clone());
                 if let Some(path) = &ripple.output {
                     published_paths.insert(path.clone());
@@ -763,10 +764,13 @@ impl N2SystemVm {
             }
         }
         for (id, ripple) in &self.ripples {
-            if entity_ids.contains(id) {
+            if entity_ids.contains(id)
+                && !ripple.gpu
+                && let Some(source) = &ripple.source
+            {
                 images_map
                     .entry(ripple.original_alias.clone())
-                    .or_insert_with(|| ripple.source.clone());
+                    .or_insert_with(|| source.clone());
             }
         }
         for (&id, plane) in &self.stencil_planes {

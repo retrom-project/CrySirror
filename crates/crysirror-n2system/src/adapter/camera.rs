@@ -218,6 +218,7 @@ impl N2SystemVm {
                 state.wait = Wait::Actions {
                     ids,
                     until: Some(now.saturating_add(timeout)),
+                    hint: std::cell::Cell::new(0),
                 };
             }
         }

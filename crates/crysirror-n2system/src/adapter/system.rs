@@ -6,6 +6,24 @@
 use super::*;
 use crysirror_core::service::{CivilTimeState, SessionSeedSource, SessionSeedState};
 use crysirror_scene::ui::dialog::{DialogButton, DialogSpec};
+use std::sync::LazyLock;
+
+static KEYDOWN_VARS: LazyLock<Vec<(String, u64)>> = LazyLock::new(|| {
+    buttons::NAMES
+        .iter()
+        .map(|&(name, mask)| (format!("SYSTEM_keydown_{name}"), mask))
+        .collect()
+});
+
+const SOUND_MIX_GROUPS: [(&str, &str, &str); 3] = [
+    ("n2system-BGM", "SYSTEM_sound_bgm", "SYSTEM_sound_volume_bgm"),
+    ("n2system-SE", "SYSTEM_sound_se", "SYSTEM_sound_volume_se"),
+    (
+        "n2system-Voice",
+        "SYSTEM_sound_voice",
+        "SYSTEM_sound_volume_voice",
+    ),
+];
 
 impl N2SystemVm {
     pub(super) fn update_native_system(
@@ -40,16 +58,20 @@ impl N2SystemVm {
             ("SYSTEM_keydown_enter", buttons::ENTER),
             ("SYSTEM_keydown_esc", buttons::ESCAPE),
         ] {
-            self.machine.variables.insert(
-                name.into(),
-                Value::Boolean(input.buttons_pressed & mask != 0),
-            );
+            let pressed = Value::Boolean(input.buttons_pressed & mask != 0);
+            if let Some(slot) = self.machine.variables.get_mut(name) {
+                *slot = pressed;
+            } else {
+                self.machine.variables.insert(name.into(), pressed);
+            }
         }
-        for &(name, mask) in buttons::NAMES {
-            self.machine.variables.insert(
-                format!("SYSTEM_keydown_{name}"),
-                Value::Boolean(input.buttons_pressed & mask != 0),
-            );
+        for (name, mask) in KEYDOWN_VARS.iter() {
+            let pressed = Value::Boolean(input.buttons_pressed & *mask != 0);
+            if let Some(slot) = self.machine.variables.get_mut(name.as_str()) {
+                *slot = pressed;
+            } else {
+                self.machine.variables.insert(name.clone(), pressed);
+            }
         }
         // Hideable backgrounds and dialogue pages share the native text-erase
         // switch. Retain which visible nodes this switch hid so unrelated
@@ -95,18 +117,18 @@ impl N2SystemVm {
                 self.fullscreen = Some(full);
             }
         }
-        for (kind, suffix) in [("BGM", "bgm"), ("SE", "se"), ("Voice", "voice")] {
+        for (group, enable_flag, volume_flag) in SOUND_MIX_GROUPS {
             let enabled = self
                 .machine
                 .flags
-                .get(&format!("SYSTEM_sound_{suffix}"))
+                .get(enable_flag)
                 .map(Value::truth)
                 .transpose()?
                 .unwrap_or(true);
             let gain = self
                 .machine
                 .flags
-                .get(&format!("SYSTEM_sound_volume_{suffix}"))
+                .get(volume_flag)
                 .map(Value::number)
                 .transpose()?
                 .unwrap_or(1000.)
@@ -116,15 +138,14 @@ impl N2SystemVm {
                 muted: !enabled,
                 ..Default::default()
             };
-            let group = format!("n2system-{kind}");
             if host
-                .audio_mix_group(self.client, &group)?
+                .audio_mix_group(self.client, group)?
                 .is_none_or(|g| g.settings != settings)
             {
                 host.submit_audio(
                     self.client,
                     AudioRequest::SetMixGroup {
-                        name: group,
+                        name: group.into(),
                         settings,
                         fade_ms: 0.,
                     },

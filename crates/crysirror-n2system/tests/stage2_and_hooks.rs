@@ -2394,4 +2394,361 @@ scene scene_keep
             "U-02: single left-click must cancel $SYSTEM_skip, #SYSTEM_skip_express, and $SYSTEM_text_auto (got {saved:?})"
         );
     }
+
+    #[test]
+    fn wave7b_u05c_gpu_particles_gpu_ripple_visibility_skip_and_incremental_text_fade() {
+        let dir = TempDir::new("wave7b");
+        let assets = dir.path().join("assets");
+        let writable = dir.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("cg")).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+
+        // 16x16 sprite for Drop particles + 64x64 background for GPU Ripple / Wave.
+        let sprite_png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+            width: 16,
+            height: 16,
+            rgba: vec![255u8; 16 * 16 * 4],
+        })
+        .unwrap();
+        let bg_png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+            width: 64,
+            height: 64,
+            rgba: vec![180u8; 64 * 64 * 4],
+        })
+        .unwrap();
+        fs::write(assets.join("cg/spark.png"), &sprite_png).unwrap();
+        fs::write(assets.join("cg/bg.png"), &bg_png).unwrap();
+
+        let main_script = r#"
+chapter main
+{
+    $SYSTEM_text_interval = 32;
+    #SYSTEM_text_speed = 96;
+    $SYSTEM_effect_drop_image = "cg/spark.png";
+    $SYSTEM_effect_drop_dencity = 64;
+    $SYSTEM_effect_rain_dencity = 32;
+
+    CreateTexture("bg_ripple", 100, 0, 0, "cg/bg.png");
+    DrawEffect("bg_ripple", 64, "Ripple", 0, 300, null);
+
+    CreateTexture("bg_wave", 110, 0, 0, "cg/bg.png");
+    DrawEffect("bg_wave", 64, "HighWave", 0, 200, null);
+
+    CreateEffect("fx_drop", 200, 0, 0, 320, 240, "Drop");
+    Request("fx_drop", AddRender);
+
+    CreateEffect("fx_rain", 210, 0, 0, 320, 240, "Rain");
+
+    // Dialogue page with incremental SetGlyphAlphas fade-in.
+    SetFont("default", 24, #FFFFFF, #000000, 500, Around);
+    CreateWindow("win", 300, 0, 0, 600, 120, false);
+    LoadText("main", "win", "line1", 600, 120, 0, 0);
+    Request("@line1", Enter);
+    Wait(48);
+
+    // Save slot 1 while GPU ripple + GPU particles are live, then wait for
+    // ripple/particles to advance, then fade bg_ripple & fx_drop to 0 opacity.
+    Save(1);
+    Wait(160);
+    Fade("bg_ripple", 0, 0, null, true);
+    Fade("fx_drop", 0, 0, null, true);
+    Wait(200);
+
+    // Clear GPU ripple cleanly via target amount 0.
+    Fade("bg_ripple", 0, 1000, null, true);
+    DrawEffect("bg_ripple", 16, "Ripple", 300, 0, null);
+    Wait(80);
+    WaitText("@line1", null);
+
+<PRE win>
+[line1]
+Incremental alpha reveal check!<K>
+
+</PRE>
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+
+        let make_rt = || {
+            let mut registry = AdapterRegistry::default();
+            register(&mut registry).unwrap();
+            let project = make_project(json!({
+                "entry": "main.nss",
+                "script_root": "nss",
+                "encoding": "utf-8",
+                "canvas": [800, 600],
+                "font": "default",
+                "platform": 100
+            }));
+            let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+            install_test_font(&mut rt, "default", "Incremental alpha reveal check!");
+            rt.set_canvas_image_presenter(true);
+            rt
+        };
+
+        let tick_once = |rt: &mut Runtime| {
+            rt.tick(16, InputFrame::default()).unwrap();
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![160u8; (w * h * 4) as usize]),
+                ))))
+            })
+            .unwrap();
+        };
+
+        let mut rt = make_rt();
+        for _ in 0..300 {
+            tick_once(&mut rt);
+            if diagnostics_json(&rt)["prepared"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Advance ~8 frames (~128ms) so GPU ripple, GPU wave, GPU drop/rain, and partial text fade are active.
+        let mut saw_partial_glyph_alpha = false;
+        for _ in 0..10 {
+            tick_once(&mut rt);
+            for id in 1..200u32 {
+                if let Some(l) = rt.host.engine.layers.get(ClientId(1), id)
+                    && let crysirror_scene::layer::Paint::GlyphRun { glyphs, .. } = &l.paint
+                    && glyphs.len() >= 5
+                {
+                    let alphas: Vec<u8> = glyphs
+                        .iter()
+                        .map(|g| g.color.map_or(255, |c| c[3]))
+                        .collect();
+                    if alphas.iter().any(|&a| a > 0 && a < 255) {
+                        saw_partial_glyph_alpha = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_partial_glyph_alpha,
+            "incremental SetGlyphAlphas must produce smooth partial glyph alphas during reveal"
+        );
+
+        // Inspect live GPU effects before fade-out.
+        let mut ripple_id = None;
+        let mut wave_id = None;
+        let mut drop_id = None;
+        let mut rain_id = None;
+        for id in 1..200u32 {
+            let Some(l) = rt.host.engine.layers.get(ClientId(1), id) else {
+                continue;
+            };
+            match (&l.paint, l.filter.as_ref().and_then(|f| f.distortion)) {
+                (
+                    crysirror_scene::layer::Paint::Image { asset, .. },
+                    Some(crysirror_scene::layer::Distortion::RadialRipple { amplitude, .. }),
+                ) => {
+                    assert!(
+                        !asset.starts_with("__image_resource/"),
+                        "GPU RadialRipple must sample source image directly without CPU upload: {asset}"
+                    );
+                    assert!(amplitude > 0.0);
+                    ripple_id = Some(id);
+                }
+                (
+                    crysirror_scene::layer::Paint::Image { asset, .. },
+                    Some(crysirror_scene::layer::Distortion::Wave { amplitude, .. }),
+                ) => {
+                    assert!(!asset.starts_with("__image_resource/"));
+                    assert!(amplitude < 0.0, "GPU Wave amplitude sign must match row_shift");
+                    wave_id = Some(id);
+                }
+                (crysirror_scene::layer::Paint::ProjectedMesh { frame, .. }, _) => {
+                    assert_eq!(frame.parts.len(), 1, "GPU particles must batch into 1 Part");
+                    assert_eq!(
+                        l.clip,
+                        Some([0., 0., 320., 240.]),
+                        "GPU particle layer must clip to effect extent"
+                    );
+                    if frame.parts[0].texture.is_some() {
+                        assert_eq!(
+                            l.blend,
+                            crysirror_scene::layer::Blend::Add,
+                            "Drop with AddRender must use standard Blend::Add (not StoredByte) for 1-draw-call GPU batching"
+                        );
+                        drop_id = Some(id);
+                    } else {
+                        assert_eq!(l.blend, crysirror_scene::layer::Blend::Normal);
+                        rain_id = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ripple_id = ripple_id.expect("expected GPU Distortion::RadialRipple on bg_ripple");
+        let _wave_id = wave_id.expect("expected GPU Distortion::Wave on bg_wave");
+        let drop_id = drop_id.expect("expected GPU ProjectedMesh on fx_drop");
+        let _rain_id = rain_id.expect("expected GPU ProjectedMesh on fx_rain");
+
+        // Advance until Save(1) completes and bg_ripple & fx_drop are faded to opacity 0.
+        for _ in 0..80 {
+            tick_once(&mut rt);
+            std::thread::sleep(Duration::from_millis(1));
+            if rt.host.engine.layers.get(ClientId(1), ripple_id).unwrap().opacity == 0
+                && rt.host.engine.layers.get(ClientId(1), drop_id).unwrap().opacity == 0
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            rt.host.engine.layers.get(ClientId(1), ripple_id).unwrap().opacity,
+            0,
+            "bg_ripple should now be faded to opacity 0"
+        );
+        assert_eq!(
+            rt.host.engine.layers.get(ClientId(1), drop_id).unwrap().opacity,
+            0,
+            "fx_drop should now be faded to opacity 0"
+        );
+        let frozen_ripple_dist = rt
+            .host
+            .engine
+            .layers
+            .get(ClientId(1), ripple_id)
+            .unwrap()
+            .filter
+            .as_ref()
+            .unwrap()
+            .distortion;
+        let frozen_drop_verts: Vec<[f32; 4]> = match &rt
+            .host
+            .engine
+            .layers
+            .get(ClientId(1), drop_id)
+            .unwrap()
+            .paint
+        {
+            crysirror_scene::layer::Paint::ProjectedMesh { frame, .. } => frame.parts[0]
+                .vertices
+                .iter()
+                .map(|v| v.position)
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Step 8 more frames (128ms > 32ms ripple & 42ms drop intervals): hidden/op=0 effects MUST NOT update!
+        for _ in 0..8 {
+            rt.tick(16, InputFrame::default()).unwrap();
+        }
+        assert_eq!(
+            rt.host
+                .engine
+                .layers
+                .get(ClientId(1), ripple_id)
+                .unwrap()
+                .filter
+                .as_ref()
+                .unwrap()
+                .distortion,
+            frozen_ripple_dist,
+            "U-05c: op=0 GPU ripple must not advance phase or emit set_filter"
+        );
+        let after_drop_verts: Vec<[f32; 4]> = match &rt
+            .host
+            .engine
+            .layers
+            .get(ClientId(1), drop_id)
+            .unwrap()
+            .paint
+        {
+            crysirror_scene::layer::Paint::ProjectedMesh { frame, .. } => frame.parts[0]
+                .vertices
+                .iter()
+                .map(|v| v.position)
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            after_drop_verts, frozen_drop_verts,
+            "U-05c: op=0 GPU particles must skip updates"
+        );
+
+        // Advance past the fade-to-0 ripple removal and verify distortion clears cleanly to None.
+        for _ in 0..60 {
+            rt.tick(16, InputFrame::default()).unwrap();
+            if rt
+                .host
+                .engine
+                .layers
+                .get(ClientId(1), ripple_id)
+                .unwrap()
+                .filter
+                .as_ref()
+                .and_then(|f| f.distortion)
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            rt.host
+                .engine
+                .layers
+                .get(ClientId(1), ripple_id)
+                .unwrap()
+                .filter
+                .as_ref()
+                .and_then(|f| f.distortion),
+            None,
+            "DrawEffect Ripple to amount 0 must clear GPU filter.distortion cleanly"
+        );
+
+        // Let the 31-character staggered reveal (~1088ms) finish cleanly, then verify
+        // full glyph alphas reached 255 on both fill and outline.
+        for _ in 0..50 {
+            tick_once(&mut rt);
+        }
+        let mut verified_full_text = false;
+        for id in 1..200u32 {
+            if let Some(l) = rt.host.engine.layers.get(ClientId(1), id)
+                && let crysirror_scene::layer::Paint::GlyphRun { glyphs, .. } = &l.paint
+                && glyphs.len() >= 10
+            {
+                assert!(
+                    glyphs.iter().all(|g| g.color.map_or(255, |c| c[3]) == 255),
+                    "completed SetGlyphAlphas reveal must reach 255 fill alpha"
+                );
+                assert!(
+                    glyphs.iter().all(|g| g
+                        .style
+                        .as_ref()
+                        .and_then(|s| s.outline.as_ref())
+                        .is_none_or(|o| o.color[3] == 255)),
+                    "completed SetGlyphAlphas reveal must reach 255 outline alpha"
+                );
+                verified_full_text = true;
+            }
+        }
+        assert!(verified_full_text);
+
+        // Verify Save(1) checkpoint has GPU ripple flag set and NO embedded CPU ripple PNG!
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let slot1 = crysirror_resource::read_all(
+            storage
+                .open_read(&VfsPath::new(Mount::Save, "n2system-v1/slots/0001.json").unwrap())
+                .unwrap()
+                .as_ref(),
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        let slot1_json: Json = serde_json::from_slice(&slot1).unwrap();
+        assert!(
+            slot1_json["ripples"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|r| r["gpu"] == true),
+            "checkpoint must record GPU ripple mode"
+        );
+        assert!(
+            slot1_json["embedded_images"].as_object().unwrap().is_empty(),
+            "GPU ripple + GPU particles must embed zero CPU bitmaps in checkpoint"
+        );
+    }
 }

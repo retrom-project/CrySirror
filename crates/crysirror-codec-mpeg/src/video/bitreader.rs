@@ -46,17 +46,38 @@ impl<'a> GetBits<'a> {
         let byte_pos = self.bit_pos >> 3;
         let bit_off = self.bit_pos & 7;
 
-        // Load up to 8 bytes.
+        // Fast path: 4 bytes hold `bit_off + n <= 32` bits cleanly on 32-bit targets (wasm32).
+        if n <= 25 && byte_pos + 4 <= self.buf.len() {
+            let w = u32::from_be_bytes([
+                self.buf[byte_pos],
+                self.buf[byte_pos + 1],
+                self.buf[byte_pos + 2],
+                self.buf[byte_pos + 3],
+            ]);
+            return (w << bit_off) >> (32 - n);
+        }
+        // Fast path: 8 bytes hold up to 32 bits cleanly.
+        if byte_pos + 8 <= self.buf.len() {
+            let w = u64::from_be_bytes([
+                self.buf[byte_pos],
+                self.buf[byte_pos + 1],
+                self.buf[byte_pos + 2],
+                self.buf[byte_pos + 3],
+                self.buf[byte_pos + 4],
+                self.buf[byte_pos + 5],
+                self.buf[byte_pos + 6],
+                self.buf[byte_pos + 7],
+            ]);
+            return ((w << bit_off) >> (64 - n)) as u32;
+        }
+
+        // Tail fallback near end-of-buffer.
         let mut acc: u64 = 0;
         for i in 0..8 {
             let b = self.buf.get(byte_pos + i).copied().unwrap_or(0);
             acc = (acc << 8) | (b as u64);
         }
-        // Align so that the current bit is at the top.
-        let shift = bit_off; // = bit_off
-        let acc = acc << shift;
-
-        (acc >> (64 - n)) as u32
+        ((acc << bit_off) >> (64 - n)) as u32
     }
 
     #[inline]

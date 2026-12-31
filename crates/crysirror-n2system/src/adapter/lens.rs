@@ -105,7 +105,6 @@ impl N2SystemVm {
     pub(super) fn update_lenses(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let ids = self.lenses.keys().copied().collect::<Vec<_>>();
         for id in ids {
-            let layer = self.layer(host, id)?;
             let lens = self.lenses.get_mut(&id).unwrap();
             if let Some(job) = &mut lens.process {
                 match job.poll()? {
@@ -117,11 +116,14 @@ impl N2SystemVm {
                     }
                 }
             }
+            if !self.layer_effectively_visible(host, id)? {
+                continue;
+            }
+            let Some(summary) = self.layer_summary(host, id)? else {
+                continue;
+            };
             let canvas = self.config.canvas;
-            let order = [
-                layer["order"][0].as_i64().context("lens order")? as i32,
-                layer["order"][1].as_i64().context("lens order")? as i32,
-            ];
+            let order = summary.order;
             if self.lenses[&id].capture.is_none() {
                 match self.begin_prefix_capture(host, order, [0; 4]) {
                     Ok(job) => self.lenses.get_mut(&id).unwrap().capture = Some(job),
@@ -136,10 +138,7 @@ impl N2SystemVm {
                 ImageProcessState::Ready(frame) => {
                     lens.capture = None;
                     let n = lens.table.size;
-                    let origin = [
-                        layer["rect"][0].as_f64().context("lens x")?.trunc() as i32,
-                        layer["rect"][1].as_f64().context("lens y")?.trunc() as i32,
-                    ];
+                    let origin = [summary.rect[0].trunc() as i32, summary.rect[1].trunc() as i32];
                     // Native 443DE0 takes its checked-edge variant unless the
                     // lens covers the whole 1024x576 frame.
                     let full_cover = origin[0] <= 0

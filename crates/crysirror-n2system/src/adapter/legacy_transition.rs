@@ -230,6 +230,7 @@ impl N2SystemVm {
             state.wait = Wait::Actions {
                 ids: vec![id],
                 until: None,
+                hint: std::cell::Cell::new(0),
             };
         }
         self.machine.complete(&mut state.thread, Value::Null)?;

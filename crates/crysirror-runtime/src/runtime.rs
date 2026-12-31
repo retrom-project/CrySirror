@@ -1451,6 +1451,17 @@ impl HostServices for SharedHost {
             Q::LayerSequencePreview{id,rate,fast}=>serde_json::to_value(self.engine.layers.sequence_preview(client,id,rate,fast).map_err(|e|Error::Io(e.to_string()))?),
             Q::LayerSequence(id)=>serde_json::to_value(self.engine.layers.sequence_status(client,id).map_err(|e|Error::Io(e.to_string()))?),
             Q::Layer(id) => serde_json::to_value(self.engine.layers.get(client, id)),
+            Q::LayerSummary(id) => Ok(match self.engine.layers.get(client, id) {
+                Some(layer) => serde_json::json!({
+                    "parent": layer.parent,
+                    "visible": layer.visible,
+                    "opacity": layer.opacity,
+                    "rect": layer.rect,
+                    "order": layer.order,
+                    "has_active_motion": self.engine.layers.has_active_motion_track(client, id),
+                }),
+                None => serde_json::Value::Null,
+            }),
             Q::Canvas(id) => serde_json::to_value(self.engine.canvases.surface(client, id)),
             Q::CanvasPixel { id, point } => serde_json::to_value(
                 self.engine

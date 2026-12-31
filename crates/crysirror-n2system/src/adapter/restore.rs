@@ -121,7 +121,7 @@ pub(super) fn load_slot(
     let mut ripple_fields = BTreeMap::new();
     for (&id, ripple_cp) in &checkpoint.ripples {
         cancel.check()?;
-        if matches!(ripple_cp.proc, ripple::Proc::Ripple | ripple::Proc::Spiral) {
+        if !ripple_cp.gpu && matches!(ripple_cp.proc, ripple::Proc::Ripple | ripple::Proc::Spiral) {
             let source = images
                 .get(&ripple_cp.original_alias)
                 .with_context(|| format!("N2System checkpoint missing ripple source for {id}"))?;
@@ -165,6 +165,18 @@ fn remap_asset_in_paint(paint: &mut Json, remap: &BTreeMap<String, String>) {
         && let Some(new_path) = remap.get(asset)
     {
         paint["asset"] = json!(new_path);
+    }
+    if let Some(parts) = paint
+        .pointer_mut("/frame/parts")
+        .and_then(Json::as_array_mut)
+    {
+        for part in parts {
+            if let Some(tex) = part.get("texture").and_then(Json::as_str)
+                && let Some(new_path) = remap.get(tex)
+            {
+                part["texture"] = json!(new_path);
+            }
+        }
     }
 }
 
@@ -300,9 +312,11 @@ impl N2SystemVm {
             path_owner.entry(path.clone()).or_insert(id);
         }
         for (&id, r) in &checkpoint.ripples {
-            path_owner.entry(r.original_alias.clone()).or_insert(id);
-            if let Some(out) = &r.output {
-                path_owner.entry(out.clone()).or_insert(id);
+            if !r.gpu {
+                path_owner.entry(r.original_alias.clone()).or_insert(id);
+                if let Some(out) = &r.output {
+                    path_owner.entry(out.clone()).or_insert(id);
+                }
             }
         }
         for (&id, s) in &checkpoint.shades {
@@ -628,7 +642,21 @@ impl N2SystemVm {
             );
         }
         for (id, ripple_cp) in checkpoint.ripples {
-            if let Some(source) = published_resources.get(&ripple_cp.original_alias).cloned() {
+            if ripple_cp.gpu {
+                self.ripples.insert(
+                    id,
+                    ripple::Ripple::from_cp(
+                        &ripple_cp,
+                        None,
+                        None,
+                        Json::Null,
+                        String::new(),
+                        None,
+                        now,
+                    )?,
+                );
+            } else if let Some(source) = published_resources.get(&ripple_cp.original_alias).cloned()
+            {
                 let mut original = ripple_cp.original.clone();
                 remap_asset_in_paint(&mut original, &path_remap);
                 let original_alias = path_remap
@@ -644,7 +672,7 @@ impl N2SystemVm {
                     id,
                     ripple::Ripple::from_cp(
                         &ripple_cp,
-                        source,
+                        Some(source),
                         field,
                         original,
                         original_alias,

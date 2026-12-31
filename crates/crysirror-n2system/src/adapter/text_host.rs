@@ -784,11 +784,11 @@ impl N2SystemVm {
             .map(|(&id, p)| (p.order, id))
             .collect();
         waiting.sort_unstable();
-        let Some((order, page_id)) = waiting.into_iter().rev().find(|(_, id)| {
-            self.layer(host, *id)
-                .ok()
-                .is_some_and(|l| l["visible"] != false && l["opacity"].as_u64().unwrap_or(255) > 0)
-        }) else {
+        let Some((order, page_id)) = waiting
+            .into_iter()
+            .rev()
+            .find(|(_, id)| self.layer_effectively_visible(host, *id).unwrap_or(false))
+        else {
             return self.remove_wait_icon(host);
         };
         let Some(cursor_end) = self.text_cursor_ends.get(&page_id).copied() else {

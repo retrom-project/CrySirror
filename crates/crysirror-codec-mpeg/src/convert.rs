@@ -5,6 +5,42 @@ use crate::video::{Frame, PixelFormat};
 /// `out_rgba` must have length `frame.width * frame.height * 4`.
 /// The function does not allocate.
 pub fn frame_to_rgba_bt601_limited(frame: &Frame, out_rgba: &mut [u8]) {
+    debug_assert_eq!(out_rgba.len(), frame.width * frame.height * 4);
+    let (cx, cy) = frame.chroma_shifts();
+    if cx == 1 && frame.width % 2 == 0 {
+        let w_uv = frame.width >> 1;
+        for y in 0..frame.height {
+            let y_row = &frame.data_y[y * frame.linesize_y..][..frame.width];
+            let uv_y = y >> cy;
+            let u_row = &frame.data_u[uv_y * frame.linesize_u..][..w_uv];
+            let v_row = &frame.data_v[uv_y * frame.linesize_v..][..w_uv];
+            let out_row = &mut out_rgba[y * frame.width * 4..(y + 1) * frame.width * 4];
+            for (pair_idx, (px_pair, y_pair)) in out_row
+                .chunks_exact_mut(8)
+                .zip(y_row.chunks_exact(2))
+                .enumerate()
+            {
+                let d = u_row[pair_idx] as i32 - 128;
+                let e = v_row[pair_idx] as i32 - 128;
+                let r_uv = 409 * e + 128;
+                let g_uv = -100 * d - 208 * e + 128;
+                let b_uv = 516 * d + 128;
+
+                let c0 = 298 * (y_pair[0] as i32 - 16).max(0);
+                px_pair[0] = clamp_u8((c0 + r_uv) >> 8);
+                px_pair[1] = clamp_u8((c0 + g_uv) >> 8);
+                px_pair[2] = clamp_u8((c0 + b_uv) >> 8);
+                px_pair[3] = 255;
+
+                let c1 = 298 * (y_pair[1] as i32 - 16).max(0);
+                px_pair[4] = clamp_u8((c1 + r_uv) >> 8);
+                px_pair[5] = clamp_u8((c1 + g_uv) >> 8);
+                px_pair[6] = clamp_u8((c1 + b_uv) >> 8);
+                px_pair[7] = 255;
+            }
+        }
+        return;
+    }
     convert(frame, out_rgba, yuv_to_rgb_bt601_limited)
 }
 

@@ -120,6 +120,16 @@ struct Image {
     paint: Json,
     size: [u32; 2],
 }
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(super) struct LayerSummary {
+    pub parent: Option<u32>,
+    pub visible: bool,
+    pub opacity: u8,
+    pub rect: [f32; 4],
+    pub order: [i32; 2],
+    #[serde(default)]
+    pub has_active_motion: Option<bool>,
+}
 enum Wait {
     None,
     Frame(u64),
@@ -137,6 +147,7 @@ enum Wait {
     Actions {
         ids: Vec<u32>,
         until: Option<u64>,
+        hint: std::cell::Cell<usize>,
     },
     Join(u32),
     Text {
@@ -586,7 +597,7 @@ impl N2SystemVm {
         "normal"
     }
     pub(super) fn layer_blend_for(&self, id: u32, mode: &str) -> Json {
-        if self.has_rgba_mask_ancestor(id) {
+        if self.has_rgba_mask_ancestor(id) || self.particles.contains_key(&id) {
             json!(Self::standard_blend(mode))
         } else {
             Self::n2_blend(mode)
@@ -602,7 +613,7 @@ impl N2SystemVm {
             .layer(host, id)
             .ok()
             .is_some_and(|layer| !layer["output"].is_null());
-        if routed || self.has_rgba_mask_ancestor(id) {
+        if routed || self.has_rgba_mask_ancestor(id) || self.particles.contains_key(&id) {
             Ok(json!(Self::standard_blend(mode)))
         } else {
             Ok(Self::n2_blend(mode))
@@ -1127,6 +1138,39 @@ impl N2SystemVm {
             "N2System owned shared layer {id} is missing"
         );
         Ok(layer)
+    }
+    pub(super) fn layer_summary(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<Option<LayerSummary>> {
+        let bytes = match host.query_engine(self.client, EngineQuery::LayerSummary(id)) {
+            Ok(bytes) => bytes,
+            Err(Error::Unsupported(_)) => host.query_engine(self.client, EngineQuery::Layer(id))?,
+            Err(e) => return Err(e.into()),
+        };
+        let summary: Option<LayerSummary> = serde_json::from_slice(&bytes)?;
+        Ok(summary)
+    }
+    pub(super) fn layer_effectively_visible(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<bool> {
+        let mut cur = Some(id);
+        for _ in 0..128 {
+            let Some(cid) = cur else {
+                return Ok(true);
+            };
+            let Some(summary) = self.layer_summary(host, cid)? else {
+                return Ok(false);
+            };
+            if !summary.visible || summary.opacity == 0 {
+                return Ok(false);
+            }
+            cur = summary.parent;
+        }
+        Ok(true)
     }
     fn entity_group(&self, id: u32) -> Result<Json> {
         let mut group = self.entities.nodes[&id].group();
@@ -2315,6 +2359,7 @@ impl N2SystemVm {
                     state.wait = Wait::Actions {
                         ids,
                         until: (timeout > 0).then(|| now.saturating_add(timeout)),
+                        hint: std::cell::Cell::new(0),
                     };
                     self.machine.complete(&mut state.thread, Value::Null)?;
                     return Ok(true);
@@ -2806,21 +2851,55 @@ impl N2SystemVm {
                     .is_none_or(|a| a.clock.complete)
             }),
             Wait::Audio { ids, .. } => {
-                let mut done = true;
                 for id in ids {
-                    done &= !self.playback_wait_active(host, *id)?;
+                    if self.playback_wait_active(host, *id)? {
+                        return Ok(false);
+                    }
                 }
-                done
+                true
             }
-            Wait::Actions { ids, until } => {
+            Wait::Actions { ids, until, hint } => {
                 if until.is_some_and(|at| now >= at) {
                     true
+                } else if ids.is_empty() {
+                    true
                 } else {
-                    let mut done = true;
-                    for &id in ids {
-                        done &= !self.action_wait_active(host, id)?;
+                    let start = hint.get().min(ids.len() - 1);
+                    let id0 = ids[start];
+                    if self.action_wait_active_local(id0, now)?
+                        || self.action_wait_active_media(host, id0)?
+                        || self.action_wait_active_visual_host(host, id0)?
+                    {
+                        return Ok(false);
                     }
-                    done
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_local(id, now)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_media(host, id)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_visual_host(host, id)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    true
                 }
             }
             Wait::Motion {
@@ -2831,7 +2910,33 @@ impl N2SystemVm {
                 if until.is_some_and(|at| now >= at) {
                     true
                 } else {
-                    let mut done = true;
+                    let check_pos = properties.is_empty()
+                        || properties.contains(&"x")
+                        || properties.contains(&"y");
+                    for id in ids {
+                        if !self.entities.nodes.contains_key(id) {
+                            continue;
+                        }
+                        if self.blurs.get(id).is_some_and(|b| b.active(now).unwrap_or(false))
+                            || self.cubes.get(id).is_some_and(|c| c.active(now, properties))
+                            || self
+                                .cameras
+                                .get(id)
+                                .is_some_and(|c| c.active_channels(now, properties))
+                            || (check_pos
+                                && self
+                                    .paths
+                                    .get(id)
+                                    .is_some_and(|track| !track.progress.complete(now)))
+                            || (properties.is_empty()
+                                && self
+                                    .mask_transitions
+                                    .get(id)
+                                    .is_some_and(|t| !t.progress.complete(now)))
+                        {
+                            return Ok(false);
+                        }
+                    }
                     for id in ids {
                         if !self.entities.nodes.contains_key(id) {
                             continue;
@@ -2842,37 +2947,15 @@ impl N2SystemVm {
                         let tracks = status["tracks"]
                             .as_array()
                             .context("N2System invalid shared motion status")?;
-                        done &= !tracks.iter().any(|t| {
+                        if tracks.iter().any(|t| {
                             t["complete"] != true
                                 && (properties.is_empty()
                                     || properties.iter().any(|p| t["property"] == *p))
-                        });
-                        if let Some(blur) = self.blurs.get(id) {
-                            done &= !blur.active(now)?;
-                        }
-                        if let Some(cube) = self.cubes.get(id) {
-                            done &= !cube.active(now, properties);
-                        }
-                        if let Some(camera) = self.cameras.get(id) {
-                            done &= !camera.active_channels(now, properties);
-                        }
-                        if properties.is_empty()
-                            || properties.contains(&"x")
-                            || properties.contains(&"y")
-                        {
-                            done &= self
-                                .paths
-                                .get(id)
-                                .is_none_or(|track| track.progress.complete(now));
-                        }
-                        if properties.is_empty() {
-                            done &= self
-                                .mask_transitions
-                                .get(id)
-                                .is_none_or(|t| t.progress.complete(now));
+                        }) {
+                            return Ok(false);
                         }
                     }
-                    done
+                    true
                 }
             }
         })
@@ -2958,28 +3041,26 @@ impl N2SystemVm {
                 host.audio_info(self.client, id)?
                     .is_none_or(|a| !a.source_playing || (a.gain == 0. && a.gain_fade_frames == 0))
             } else if matches!(entity.kind, Kind::Visual) {
-                let motion: Json = serde_json::from_slice(
-                    &host.query_engine(self.client, EngineQuery::LayerMotion(id))?,
-                )?;
-                !motion["tracks"]
-                    .as_array()
-                    .context("N2System motion receipt")?
-                    .iter()
-                    .any(|t| t["complete"] != true)
-                    && self
-                        .paths
-                        .get(&id)
-                        .is_none_or(|p| p.progress.complete(host.now_ms()))
+                let now = host.now_ms();
+                let local_idle = self
+                    .paths
+                    .get(&id)
+                    .is_none_or(|p| p.progress.complete(now))
                     && self
                         .mask_transitions
                         .get(&id)
-                        .is_none_or(|p| p.progress.complete(host.now_ms()))
+                        .is_none_or(|p| p.progress.complete(now))
                     && self
                         .frame_animations
                         .get(&id)
                         .is_none_or(|a| a.clock.complete)
                     && self.shades.get(&id).is_none_or(|shade| !shade.pending())
-                    && !self.shakes.contains_key(&id)
+                    && !self.shakes.contains_key(&id);
+                if local_idle {
+                    !self.visual_has_active_motion(host, id)?
+                } else {
+                    false
+                }
             } else {
                 true
             };
@@ -3154,18 +3235,27 @@ impl N2SystemVm {
             if remaining == 0 {
                 break;
             }
+            let ready = {
+                let Some(state) = self.threads.get(&id) else {
+                    continue;
+                };
+                if !state.enabled
+                    || state.thread.halted
+                    || self.native_dialog.is_some_and(|(_, owner)| owner != id)
+                    || (self.interrupt.is_some() && !state.interrupt)
+                {
+                    false
+                } else {
+                    self.awake(host, state, &raw_input)?
+                }
+            };
+            if !ready {
+                continue;
+            }
             let Some(mut state) = self.threads.remove(&id) else {
                 continue;
             };
             let result = (|| -> Result<()> {
-                if !state.enabled || state.thread.halted || !self.awake(host, &state, &raw_input)? {
-                    return Ok(());
-                }
-                if self.native_dialog.is_some_and(|(_, owner)| owner != id)
-                    || (self.interrupt.is_some() && !state.interrupt)
-                {
-                    return Ok(());
-                }
                 state.wait = Wait::None;
                 if let Some((page, revision)) = state.pending_text {
                     if self.pages.contains_key(&page)

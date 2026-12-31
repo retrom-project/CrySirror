@@ -150,25 +150,58 @@ fn video_frame_packed_alpha(
         let av_row = &f.data_v[auv_y * f.linesize_v..][..w_uv];
 
         let out_row = &mut rgba[y * out_w * 4..(y + 1) * out_w * 4];
-        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
-            let uv_x = x >> cx;
-            // Top half: BT.601 limited-range RGB (exact match to
-            // `na_mpeg2_decoder::frame_to_rgba_bt601_limited`).
-            let c = (y_row[x] as i32 - 16).max(0);
-            let d = u_row[uv_x] as i32 - 128;
-            let e = v_row[uv_x] as i32 - 128;
-            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-            // Bottom half: BT.601 limited-range green channel supplies alpha.
-            let ac = (ay_row[x] as i32 - 16).max(0);
-            let ad = au_row[uv_x] as i32 - 128;
-            let ae = av_row[uv_x] as i32 - 128;
-            let a = ((298 * ac - 100 * ad - 208 * ae + 128) >> 8).clamp(0, 255) as u8;
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-            px[3] = a;
+        if cx == 1 && out_w % 2 == 0 {
+            for (pair_idx, ((px_pair, y_pair), ay_pair)) in out_row
+                .chunks_exact_mut(8)
+                .zip(y_row.chunks_exact(2))
+                .zip(ay_row.chunks_exact(2))
+                .enumerate()
+            {
+                let d = u_row[pair_idx] as i32 - 128;
+                let e = v_row[pair_idx] as i32 - 128;
+                let r_uv = 409 * e + 128;
+                let g_uv = -100 * d - 208 * e + 128;
+                let b_uv = 516 * d + 128;
+
+                let ad = au_row[pair_idx] as i32 - 128;
+                let ae = av_row[pair_idx] as i32 - 128;
+                let ag_uv = -100 * ad - 208 * ae + 128;
+
+                let c0 = 298 * (y_pair[0] as i32 - 16).max(0);
+                let ac0 = 298 * (ay_pair[0] as i32 - 16).max(0);
+                px_pair[0] = ((c0 + r_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[1] = ((c0 + g_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[2] = ((c0 + b_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[3] = ((ac0 + ag_uv) >> 8).clamp(0, 255) as u8;
+
+                let c1 = 298 * (y_pair[1] as i32 - 16).max(0);
+                let ac1 = 298 * (ay_pair[1] as i32 - 16).max(0);
+                px_pair[4] = ((c1 + r_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[5] = ((c1 + g_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[6] = ((c1 + b_uv) >> 8).clamp(0, 255) as u8;
+                px_pair[7] = ((ac1 + ag_uv) >> 8).clamp(0, 255) as u8;
+            }
+        } else {
+            for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+                let uv_x = x >> cx;
+                // Top half: BT.601 limited-range RGB (exact match to
+                // `na_mpeg2_decoder::frame_to_rgba_bt601_limited`).
+                let c = (y_row[x] as i32 - 16).max(0);
+                let d = u_row[uv_x] as i32 - 128;
+                let e = v_row[uv_x] as i32 - 128;
+                let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+                let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+                let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                // Bottom half: BT.601 limited-range green channel supplies alpha.
+                let ac = (ay_row[x] as i32 - 16).max(0);
+                let ad = au_row[uv_x] as i32 - 128;
+                let ae = av_row[uv_x] as i32 - 128;
+                let a = ((298 * ac - 100 * ad - 208 * ae + 128) >> 8).clamp(0, 255) as u8;
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                px[3] = a;
+            }
         }
     }
     Ok(VideoFrame {

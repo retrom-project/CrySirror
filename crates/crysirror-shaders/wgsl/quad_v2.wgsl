@@ -64,7 +64,8 @@ struct LayerFilter {
     // add rgb, flags (1 tone curve, 2 mask, 4 gray alpha, 8 alpha test)
     c: vec4<f32>,
     // curve row, curve saturation, distortion kind (0 none, 1 mosaic, 2 raster h,
-    // 3 raster v, 4 radial blur, 5 threshold fade, 6 inverted threshold, 7 wave h, 8 wave v), p0
+    // 3 raster v, 4 radial blur, 5 threshold fade, 6 inverted threshold, 7 wave h,
+    // 8 wave v, 9 nine-tap, 10 quantized, 11 radial ripple), p0
     d: vec4<f32>,
     // p1, p2, p3, p4
     e: vec4<f32>,
@@ -156,6 +157,7 @@ fn distorted(uv: vec2<f32>, f: LayerFilter) -> vec4<f32> {
     let p1 = f.e.x;
     let p2 = f.e.y;
     let p3 = f.e.z;
+    let p4 = f.e.w;
     var sample_uv = uv;
     var force_opaque = false;
     var tap_count: i32 = 1;
@@ -167,6 +169,14 @@ fn distorted(uv: vec2<f32>, f: LayerFilter) -> vec4<f32> {
         is_nine_tap = true;
     } else if kind > 9.5 && kind < 10.5 {
         sample_uv = floor(uv*vec2<f32>(p0,p1)+vec2<f32>(p2,p3))/vec2<f32>(p0,p1);
+    } else if kind > 10.5 && kind < 11.5 {
+        let dims = vec2<f32>(textureDimensions(image, 0));
+        let pos = uv * dims;
+        let to_center = vec2<f32>(p0, p1) * dims - pos;
+        let dist = length(to_center);
+        let dir = select(to_center / dist, vec2<f32>(1.0, 0.0), dist < 1e-5);
+        let offset = sin((dist - p2) * p3) * p4;
+        sample_uv = (pos + dir * offset) / dims;
     } else if kind > 0.5 && kind < 1.5 {
         let cu = max(p0, 1e-5);
         let cv = max(p0 * max(p1, 1e-5), 1e-5);
@@ -190,7 +200,7 @@ fn distorted(uv: vec2<f32>, f: LayerFilter) -> vec4<f32> {
             is_radial = true;
             force_opaque = true;
         }
-    } else if kind > 6.5 {
+    } else if kind > 6.5 && kind < 8.5 {
         let vertical = kind > 7.5;
         let o = p0 * sin(6.28318531 * (select(uv.y, uv.x, vertical) * p1 + p2));
         sample_uv = select(vec2<f32>(uv.x + o, uv.y), vec2<f32>(uv.x, uv.y + o), vertical);

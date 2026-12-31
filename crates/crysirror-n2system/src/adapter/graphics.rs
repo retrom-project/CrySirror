@@ -84,11 +84,10 @@ impl N2SystemVm {
             let origin = if let Some(&origin) = self.stencils.get(&mask_id) {
                 origin
             } else {
-                let layer = self.layer(host, mask_id)?;
-                [
-                    layer["rect"][0].as_f64().context("mask x")? as f32,
-                    layer["rect"][1].as_f64().context("mask y")? as f32,
-                ]
+                let summary = self
+                    .layer_summary(host, mask_id)?
+                    .context("N2System mask layer missing")?;
+                [summary.rect[0], summary.rect[1]]
             };
             mask_stencils.insert(
                 mask_id,
@@ -150,6 +149,14 @@ impl N2SystemVm {
             if needs_standard_blend && layer["blend"].get("stored_byte").is_some() {
                 let mode = Self::blend_mode_name(&layer["blend"]);
                 changes.push(json!({"op":"set_blend","id":entity.id,"blend":mode}));
+            }
+            if needs_standard_blend
+                && self.particles.contains_key(&entity.id)
+                && layer["paint"]["kind"] == "projected_mesh"
+            {
+                // Component RGBA mattes require rasterized image paint; let
+                // `update_particles` fall back to the CPU tile composer.
+                changes.push(json!({"op":"set_paint","id":entity.id,"paint":{"kind":"group"}}));
             }
             if let Some(s) = stencil {
                 self.applied_stencils.insert(entity.id, s);
@@ -416,12 +423,13 @@ impl N2SystemVm {
             }
             // Read only the lower painter prefix, so a moving Plain never
             // feeds its own previous output (or later overlays) back into itself.
-            let layer = self.layer(host, id)?;
-            if layer["visible"] == false || layer["opacity"].as_f64().unwrap_or(1.) <= 0. {
+            if !self.layer_effectively_visible(host, id)? {
                 continue;
             }
-            let order = [layer["order"][0].as_i64().context("Plain order")? as i32,
-                layer["order"][1].as_i64().context("Plain order")? as i32];
+            let Some(summary) = self.layer_summary(host, id)? else {
+                continue;
+            };
+            let order = summary.order;
             match self.begin_prefix_capture(host, order, [0; 4]) {
                 Ok(job) => self.effects.get_mut(&id).unwrap().pending = Some(job),
                 Err(Error::Limit("Canvas capture jobs")) => {}

@@ -358,6 +358,12 @@ impl MotionTracks {
         }
         self.by_owner.retain(|_, o| !o.is_empty());
     }
+    pub(crate) fn has_active_track(&self, owner: u32, id: u32) -> bool {
+        self.by_owner
+            .get(&owner)
+            .and_then(|o| o.get(&id))
+            .is_some_and(|t| t.values().any(|tr| !tr.complete()))
+    }
     pub(crate) fn status(&self, owner: u32, id: u32) -> MotionStatus {
         let tracks = self
             .by_owner

@@ -1401,6 +1401,9 @@ pub enum EngineQuery {
     InputRouteReceiver(u32),
     InputRouteStats,
     Layer(u32),
+    /// Lightweight layer metadata (parent, visible, opacity, rect, order)
+    /// without serializing paint payloads (glyph runs / projected meshes) or filters.
+    LayerSummary(u32),
     LayerCrossfade(u32),
     /// Snapshot of the active screen transition owned by this client.
     /// Returns JSON null when absent or owned by another client.
