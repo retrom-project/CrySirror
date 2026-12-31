@@ -293,6 +293,10 @@ pub struct N2SystemVm {
     fullscreen: Option<bool>,
     video_capture: Option<crysirror_core::image_processing::ImageJob>,
     video_hold: Option<String>,
+    video_locked: bool,
+    ctrl_was_down: bool,
+    ctrl_latched_skip: bool,
+    skip_cancel_frame: Option<u64>,
     read_marks: BTreeMap<String, BTreeMap<String, bool>>,
     font_jobs: Vec<crysirror_core::service::FontJob>,
     font_handles: Vec<crysirror_core::service::FontHandle>,
@@ -326,6 +330,7 @@ pub struct N2SystemVm {
     frame_animations: BTreeMap<u32, frame_animation::Animation>,
     scrollbars: BTreeMap<u32, scrollbar::Scrollbar>,
     alpha_masks: BTreeMap<u32, String>,
+    applied_stencils: BTreeMap<u32, crysirror_scene::layer::LayerStencil>,
     backlogs: BTreeMap<u32, backlog::Backlog>,
     history_revision: u64,
     history_newline: bool,
@@ -425,6 +430,10 @@ impl N2SystemVm {
             fullscreen: None,
             video_capture: None,
             video_hold: None,
+            video_locked: false,
+            ctrl_was_down: false,
+            ctrl_latched_skip: false,
+            skip_cancel_frame: None,
             read_marks: BTreeMap::new(),
             font_jobs: Vec::new(),
             font_handles: Vec::new(),
@@ -458,6 +467,7 @@ impl N2SystemVm {
             frame_animations: BTreeMap::new(),
             scrollbars: BTreeMap::new(),
             alpha_masks: BTreeMap::new(),
+            applied_stencils: BTreeMap::new(),
             backlogs: BTreeMap::new(),
             history_revision: 0,
             history_newline: false,
@@ -1249,6 +1259,7 @@ impl N2SystemVm {
             self.mask_transitions.remove(&entity.id);
             self.frame_animations.remove(&entity.id);
             self.alpha_masks.remove(&entity.id);
+            self.applied_stencils.remove(&entity.id);
             self.surfaces.remove(&entity.id);
             self.stencils.remove(&entity.id);
             self.stencil_planes.remove(&entity.id);
@@ -2866,6 +2877,41 @@ impl N2SystemVm {
             }
         })
     }
+    fn destroy_unlocked_scope(&mut self, host: &mut dyn HostServices, root: u32) -> Result<()> {
+        if !self.entities.nodes.contains_key(&root) {
+            return Ok(());
+        }
+        let subtree = self.entities.subtree(root);
+        let mut has_locked = BTreeSet::new();
+        for &id in subtree.iter().rev() {
+            let Some(node) = self.entities.nodes.get(&id) else {
+                continue;
+            };
+            if node.locked
+                || subtree.iter().any(|&c| {
+                    self.entities
+                        .nodes
+                        .get(&c)
+                        .is_some_and(|child| child.parent == Some(id))
+                        && has_locked.contains(&c)
+                })
+            {
+                has_locked.insert(id);
+            }
+        }
+        if !has_locked.contains(&root) {
+            return self.destroy(host, root);
+        }
+        for id in subtree {
+            if id == root || has_locked.contains(&id) {
+                continue;
+            }
+            if self.entities.nodes.contains_key(&id) {
+                self.destroy(host, id)?;
+            }
+        }
+        Ok(())
+    }
     fn retire_completed(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let retired = self
             .threads
@@ -2881,11 +2927,11 @@ impl N2SystemVm {
                 if destroy {
                     for scene_root in owned_scenes {
                         if self.entities.nodes.contains_key(&scene_root) {
-                            self.destroy(host, scene_root)?;
+                            self.destroy_unlocked_scope(host, scene_root)?;
                         }
                     }
                     if self.entities.nodes.contains_key(&id) {
-                        self.destroy(host, id)?;
+                        self.destroy_unlocked_scope(host, id)?;
                     }
                     continue;
                 }
@@ -3001,6 +3047,74 @@ impl N2SystemVm {
             self.interrupt_movie_wait(host, &mut raw_input)?;
             self.interrupt_frame_waits(&mut raw_input);
         }
+        let ctrl_down = !was_modal && (raw_input.buttons_down & buttons::CTRL != 0);
+        let ctrl_pressed = !was_modal && (raw_input.buttons_pressed & buttons::CTRL != 0);
+        if self.ctrl_was_down && !ctrl_down && self.ctrl_latched_skip {
+            self.machine
+                .variables
+                .insert("SYSTEM_skip".into(), Value::Boolean(false));
+            self.machine
+                .flags
+                .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+            self.ctrl_latched_skip = false;
+        }
+        let skip_was_active = self.text_switch("SYSTEM_skip", false)?;
+        if ctrl_pressed && skip_was_active {
+            if ctrl_down {
+                self.ctrl_latched_skip = true;
+            } else {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+            }
+        }
+        let auto_was_active = self.text_switch("SYSTEM_text_auto", false)?;
+        const CANCEL_MASK: u64 = buttons::MOUSE_LEFT
+            | buttons::MOUSE_RIGHT
+            | buttons::ENTER
+            | buttons::SPACE
+            | buttons::ESCAPE;
+        let cancel_pressed = !was_modal
+            && self.interrupt.is_none()
+            && self.native_dialog.is_none()
+            && (raw_input.buttons_pressed & CANCEL_MASK != 0);
+        if cancel_pressed {
+            let mut cancelled = false;
+            if self.text_switch("SYSTEM_skip", false)? {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+                cancelled = true;
+            }
+            let auto_ignore = self.text_switch("SYSTEM_auto_ignore_key_cancel", false)?
+                || self
+                    .machine
+                    .flags
+                    .get("SYSTEM_auto_ignore_key_cancel")
+                    .map(Value::truth)
+                    .transpose()?
+                    .unwrap_or(false);
+            if auto_was_active && !auto_ignore {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_text_auto".into(), Value::Boolean(false));
+                cancelled = true;
+            }
+            if cancelled {
+                self.skip_cancel_frame = Some(self.frame);
+                raw_input.buttons_pressed &= !CANCEL_MASK;
+                input.buttons_pressed &= !CANCEL_MASK;
+            }
+        }
+        let skip_before_threads = self.text_switch("SYSTEM_skip", false)?;
         self.update_native_system(host, &raw_input)?;
         self.sample_paths(host)?;
         self.sample_cameras(host)?;
@@ -3188,7 +3302,12 @@ impl N2SystemVm {
                                 state.thread.push_call(module, routine, false)?;
                             }
                         }
-                        Step::Scene(module, routine) => {
+                        step @ (Step::Scene(_, _) | Step::Cut(_, _)) => {
+                            let is_cut = matches!(step, Step::Cut(_, _));
+                            let (Step::Scene(module, routine) | Step::Cut(module, routine)) = step
+                            else {
+                                unreachable!()
+                            };
                             ensure!(self.threads.len() < 255, "N2System scene thread capacity");
                             let child = self.entities.root(routine.clone())?;
                             self.submit(host, vec![self.entity_group(child)?], vec![])?;
@@ -3202,6 +3321,7 @@ impl N2SystemVm {
                                 self.interrupt_roots.insert(child);
                             }
                             child_state.retire_when_done = true;
+                            child_state.destroy_on_done = is_cut;
                             if state.destroy_on_done {
                                 state.owned_scenes.push(child);
                             }
@@ -3283,6 +3403,23 @@ impl N2SystemVm {
             }
             return Ok(VmYield::WaitUntil(host.now_ms().saturating_add(1)));
         }
+        let skip_now_active = self.text_switch("SYSTEM_skip", false)?;
+        if !skip_before_threads && skip_now_active {
+            if ctrl_down {
+                self.ctrl_latched_skip = true;
+            } else if ctrl_pressed {
+                // Control was pressed and released in the same tick; do not
+                // leave `$SYSTEM_skip` latched after release.
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+            }
+        }
+        self.ctrl_was_down = ctrl_down;
         self.update_alpha_masks(host)?;
         self.retire_completed(host)?;
         self.machine
@@ -3327,6 +3464,21 @@ impl VmAdapter for N2SystemVm {
     }
     fn preparation_pending(&self) -> bool {
         !self.started
+    }
+    fn presentation_pending(&self) -> bool {
+        if !self.video_locked
+            || self.native_dialog.is_some()
+            || self.modal_movie.is_some()
+        {
+            return false;
+        }
+        let only_interrupt = self.interrupt.is_some();
+        self.threads.values().any(|s| {
+            s.enabled
+                && !s.thread.halted
+                && (!only_interrupt || s.interrupt)
+                && matches!(s.wait, Wait::None | Wait::Until(_))
+        })
     }
     fn step(
         &mut self,

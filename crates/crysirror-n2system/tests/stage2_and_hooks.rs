@@ -1110,7 +1110,7 @@ chapter main
     $quoted_white = "#FFFFFF";
     SetFont("default", 24, #FFFFFF, #000000, 500, AROUND);
 
-    // V-05: CreateText without ruby must have top margin 0 (not 15px)
+    // V-05 / U-01: CreateText uses proportional top ruby headroom (`font_size / 2`).
     CreateText("txt_v05", 20, 10, 10, 200, 40, "Hello");
 
     // V-04: Normal texture uses Blend::StoredByte; SetSurface & rgba CreateMask downgrade safely
@@ -1246,7 +1246,7 @@ chapter main
                         saw_white_dialogue = true;
                     }
                     if glyphs.iter().any(|g| g.character == 'H')
-                        && glyphs.first().is_some_and(|g| g.baseline[1] < 10.0)
+                        && glyphs.first().is_some_and(|g| g.baseline[1] >= 12.0 && g.baseline[1] <= 16.0)
                     {
                         saw_v05_tight_top = true;
                     }
@@ -1279,7 +1279,7 @@ chapter main
         }
         assert!(saw_white_dialogue, "V-01: dialogue glyph must keep snapshotted #FFFFFF white (not black)");
         assert!(saw_fullwidth_space && !saw_4e02, "D-18: 丂 must normalize to U+3000 in dialogue");
-        assert!(saw_v05_tight_top, "V-05: CreateText top glyph must not be pushed down by 15px margin");
+        assert!(saw_v05_tight_top, "V-05/U-01: size-12 CreateText must use proportional size/2 top margin (6px), not hardcoded 15px");
         assert!(saw_stored_byte_bg, "V-04: normal CreateTexture must emit Blend::StoredByte Normal");
         assert!(saw_downgraded_surf, "V-04: SetSurface routed layer must downgrade off StoredByte");
         assert!(saw_downgraded_masked, "V-04: rgba CreateMask child must downgrade off StoredByte");
@@ -2037,6 +2037,361 @@ chapter main
                 .unwrap()
                 .is_some(),
             "D-25 restored gameplay must advance past <K>"
+        );
+    }
+
+    #[test]
+    fn wave7_u01_to_u05_regressions() {
+        let dir = TempDir::new("wave7");
+        let assets = dir.0.join("assets");
+        let writable = dir.0.join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("cg")).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+
+        let solid_png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+            width: 32,
+            height: 32,
+            rgba: vec![200u8; 32 * 32 * 4],
+        })
+        .unwrap();
+        fs::write(assets.join("cg/mask.png"), &solid_png).unwrap();
+        fs::write(assets.join("cg/bg.png"), &solid_png).unwrap();
+
+        let main_script = r#"
+chapter main
+{
+    // U-01: CreateText(auto, auto) applies proportional size/2 ruby headroom
+    // and +32px horizontal auto-width margin reported by ImageHorizon.
+    SetFont("default", 24, #FFFFFF, #000000, 500, AROUND);
+    CreateText("auto_txt", 20, 82, 471, auto, auto, "ABCD");
+    CreateText("fixed_txt", 20, 82, 471, 200, 40, "ABCD");
+    $auto_w = ImageHorizon("auto_txt");
+    $fixed_w = ImageHorizon("fixed_txt");
+
+    // U-03: LockVideo(true)...LockVideo(false) completes without screen capture.
+    LockVideo(true);
+    CreateColor("lv_box", 10, 0, 0, 100, 100, "RED");
+    Move("lv_box", 0, 10, 20, null, true);
+    LockVideo(false);
+
+    // U-04: call_cut destroys unlocked child entities on exit while preserving
+    // locked entities and parent-owned (@) entities; call_scene keeps entities.
+    CreateWindow("win", 5, 0, 0, 800, 600, false);
+    SetAlias("win", "win");
+    call_cut cut_a;
+    call_scene scene_keep;
+
+    // U-05: CreateMask stencil propagation works with cached applied_stencils.
+    CreateMask("msk", 30, 10, 20, "cg/mask.png", false);
+    CreateTexture("msk/child1", 31, 0, 0, "cg/bg.png");
+    Wait(16);
+    Move("msk", 0, 40, 50, null, true);
+    CreateTexture("msk/child2", 32, 0, 0, "cg/bg.png");
+
+    // U-02: Dialogue with CTRL hold-skip lock check, script-latched CTRL skip,
+    // and click/Esc cancel of $SYSTEM_skip + #SYSTEM_skip_express + $SYSTEM_text_auto.
+    $SYSTEM_skip_lock = true;
+    CreateWindow("dlg", 40, 0, 400, 800, 200, false);
+    LoadText("main", "dlg", "t1", 800, 200, 0, 0);
+    Request("@t1", Enter);
+    WaitText("@t1", null);
+
+    // Phase 2 of U-02: script latches $SYSTEM_skip on $SYSTEM_keydown_ctrl (like
+    // Totono function.nss:4721); releasing CTRL must clear $SYSTEM_skip automatically.
+    $SYSTEM_skip_lock = false;
+    $ctrl_loop = true;
+    while ($ctrl_loop) {
+        if ($SYSTEM_keydown_ctrl) {
+            $SYSTEM_skip = true;
+            $ctrl_loop = false;
+        }
+        Wait(16);
+    }
+    Wait(64);
+    $skip_after_ctrl_up = $SYSTEM_skip;
+
+    // Phase 3 of U-02: explicit High Skip ($SYSTEM_skip + #SYSTEM_skip_express)
+    // must be cancelled cleanly by a single click or Escape without triggering menu.
+    $SYSTEM_skip = true;
+    #SYSTEM_skip_express = true;
+    $SYSTEM_text_auto = true;
+    Wait(200);
+    $skip_after_click = $SYSTEM_skip;
+    $express_after_click = #SYSTEM_skip_express;
+    $auto_after_click = $SYSTEM_text_auto;
+
+    WriteFile("u01_u04_result.txt", $auto_w + "|" + $fixed_w + "|" + $skip_after_ctrl_up + "|" + $skip_after_click + "|" + $express_after_click + "|" + $auto_after_click);
+
+<PRE dlg>
+[t1]
+Line1<K>
+
+Line2<K>
+
+</PRE>
+}
+
+cut cut_a
+{
+    CreateColor("cut_black", 20, 0, 0, 800, 600, "BLACK");
+    CreateColor("cut_locked", 21, 0, 0, 50, 50, "BLUE");
+    Request("cut_locked", Lock);
+    CreateColor("@win/persist_bg", 10, 0, 0, 800, 600, "GREEN");
+}
+
+scene scene_keep
+{
+    CreateColor("scene_bg", 15, 0, 0, 100, 100, "YELLOW");
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "ABCDLine1234");
+        rt.set_canvas_image_presenter(true);
+
+        let capture_count = Arc::new(AtomicU64::new(0));
+        let cap_ref = capture_count.clone();
+        let tick_count_caps = move |rt: &mut Runtime, input: InputFrame| -> Result<()> {
+            rt.tick_control(16, input)?;
+            rt.prepare_canvas_images(|req, _| {
+                cap_ref.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![128u8; (req.size[0] * req.size[1] * 4) as usize]),
+                ))))
+            })?;
+            Ok(())
+        };
+
+        for _ in 0..200 {
+            tick_count_caps(&mut rt, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt)["prepared"] == true
+                && diagnostics_json(&rt)["active_threads"]
+                    .to_string()
+                    .contains("t1")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Let dialogue settle on Line1 <K>
+        for _ in 0..25 {
+            tick_count_caps(&mut rt, InputFrame::default()).unwrap();
+        }
+        assert!(
+            diagnostics_json(&rt)["error"].is_null(),
+            "wave7 error: {}",
+            diagnostics_json(&rt)
+        );
+
+        // U-03: LockVideo(true)...LockVideo(false) must trigger 0 canvas captures!
+        assert_eq!(
+            capture_count.load(Ordering::Relaxed), 0,
+            "U-03: LockVideo(true) must use presentation_pending(), not begin_screen_capture"
+        );
+        assert!(
+            !rt.presentation_pending(),
+            "U-03: presentation_pending must be false after LockVideo(false)"
+        );
+
+        // Inspect layers for U-01, U-04, U-05
+        let mut auto_txt_layer = None;
+        let mut fixed_txt_layer = None;
+        let mut saw_cut_black = false;
+        let mut saw_cut_locked = false;
+        let mut saw_persist_bg = false;
+        let mut saw_scene_bg = false;
+        let mut mask_children_updated = 0u32;
+
+        for id in 1..600u32 {
+            let Some(l) = rt.host.engine.layers.get(ClientId(1), id) else {
+                continue;
+            };
+            match &l.paint {
+                crysirror_scene::layer::Paint::GlyphRun { glyphs, .. }
+                    if l.order[0] == 20 && !glyphs.is_empty() =>
+                {
+                    if auto_txt_layer.is_none() {
+                        auto_txt_layer = Some((l.rect, glyphs[0].baseline));
+                    } else {
+                        fixed_txt_layer = Some((l.rect, glyphs[0].baseline));
+                    }
+                }
+                crysirror_scene::layer::Paint::Solid { color } if *color == [0, 0, 0, 255] && l.order[0] == 20 => {
+                    saw_cut_black = true;
+                }
+                crysirror_scene::layer::Paint::Solid { color } if *color == [0, 0, 255, 255] && l.order[0] == 21 => {
+                    saw_cut_locked = true;
+                }
+                crysirror_scene::layer::Paint::Solid { color } if *color == [0, 128, 0, 255] && l.order[0] == 10 => {
+                    saw_persist_bg = true;
+                }
+                crysirror_scene::layer::Paint::Solid { color } if *color == [255, 255, 0, 255] && l.order[0] == 15 => {
+                    saw_scene_bg = true;
+                }
+                crysirror_scene::layer::Paint::Image { asset, .. }
+                    if asset.contains("bg.png") && (l.order[0] == 31 || l.order[0] == 32) =>
+                {
+                    if let Some(st) = l.filter.as_ref().and_then(|f| f.stencil.as_ref())
+                        && st.origin == [0.0, 0.0]
+                        && st.outside_zero
+                    {
+                        mask_children_updated += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (auto_rect, auto_bl) = auto_txt_layer.expect("U-01 auto_txt missing");
+        let (fixed_rect, _) = fixed_txt_layer.expect("U-01 fixed_txt missing");
+        assert!(
+            auto_bl[1] >= 12.0 && auto_bl[1] <= 16.0,
+            "U-01: size-24 CreateText must reserve size/2=12px top headroom, got baseline={auto_bl:?}"
+        );
+        assert_eq!(
+            auto_rect[2],
+            fixed_rect[2] + 32.0,
+            "U-01: auto-width CreateText must add 32px ImageHorizon padding: auto={auto_rect:?}, fixed={fixed_rect:?}"
+        );
+        assert!(
+            !saw_cut_black,
+            "U-04: unlocked entity created inside call_cut must be destroyed on cut exit"
+        );
+        assert!(
+            saw_cut_locked,
+            "U-04: Request(..., Lock) entity inside call_cut must survive cut exit"
+        );
+        assert!(
+            saw_persist_bg,
+            "U-04: parent-owned (@win/...) entity created inside call_cut must survive cut exit"
+        );
+        assert!(
+            saw_scene_bg,
+            "U-04: call_scene entities must remain alive on scene exit"
+        );
+        assert_eq!(
+            mask_children_updated, 2,
+            "U-05: both mask children must reflect moved mask origin [40, 50] via applied_stencils cache"
+        );
+
+        // U-02 Phase 1: While $SYSTEM_skip_lock = true, holding CTRL must NOT skip dialogue!
+        for f in 0..20 {
+            tick_count_caps(
+                &mut rt,
+                InputFrame {
+                    buttons_down: buttons::CTRL,
+                    buttons_pressed: if f == 0 { buttons::CTRL } else { 0 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=text"),
+            "U-02: $SYSTEM_skip_lock=true must prevent CTRL hold-skip from advancing past dialogue: {}",
+            diagnostics_json(&rt)
+        );
+        // Release CTRL and advance both lines of t1 cleanly via ENTER until WaitText completes.
+        for _ in 0..5 {
+            tick_count_caps(&mut rt, InputFrame::default()).unwrap();
+        }
+        for f in 0..100 {
+            if !diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=text")
+            {
+                break;
+            }
+            let mut inp = InputFrame::default();
+            if f % 8 == 0 {
+                inp.buttons_down = buttons::ENTER;
+                inp.buttons_pressed = buttons::ENTER;
+            }
+            tick_count_caps(&mut rt, inp).unwrap();
+        }
+        assert!(
+            !diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=text"),
+            "U-02: ENTER must advance past dialogue when unlocked: {}",
+            diagnostics_json(&rt)
+        );
+        // U-02 Phase 2: Press+hold CTRL for 2 frames so the script sees $SYSTEM_keydown_ctrl
+        // and latches $SYSTEM_skip=true, then release CTRL -> engine must clear $SYSTEM_skip!
+        tick_count_caps(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::CTRL,
+                buttons_pressed: buttons::CTRL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tick_count_caps(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::CTRL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..8 {
+            tick_count_caps(&mut rt, InputFrame::default()).unwrap();
+        }
+        // U-02 Phase 3: Now in High Skip + Auto Wait(64); single MOUSE_LEFT click must clear all 3!
+        tick_count_caps(
+            &mut rt,
+            InputFrame {
+                pointer_x: 100,
+                pointer_y: 100,
+                buttons_down: buttons::MOUSE_LEFT,
+                buttons_pressed: buttons::MOUSE_LEFT,
+            },
+        )
+        .unwrap();
+        for _ in 0..40 {
+            tick_count_caps(&mut rt, InputFrame::default()).unwrap();
+            if rt.all_halted() {
+                break;
+            }
+        }
+        assert!(rt.all_halted(), "wave7 script must complete cleanly");
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let reader = storage
+            .open_read(&VfsPath::new(Mount::Save, "u01_u04_result.txt").unwrap())
+            .unwrap();
+        let saved = String::from_utf8(crysirror_resource::read_all(reader.as_ref(), 4096).unwrap())
+            .unwrap();
+        let parts: Vec<&str> = saved.trim().split('|').collect();
+        assert_eq!(parts.len(), 6, "unexpected wave7 result: {saved:?}");
+        let auto_w: f32 = parts[0].parse().unwrap();
+        let fixed_w: f32 = parts[1].parse().unwrap();
+        assert_eq!(
+            auto_w,
+            fixed_w + 32.0,
+            "U-01: ImageHorizon(auto_txt) must equal ImageHorizon(fixed_txt) + 32, got {saved:?}"
+        );
+        assert_eq!(
+            parts[2], "false",
+            "U-02: releasing CTRL after script latched $SYSTEM_skip must reset $SYSTEM_skip to false (got {saved:?})"
+        );
+        assert_eq!(
+            (parts[3], parts[4], parts[5]),
+            ("false", "false", "false"),
+            "U-02: single left-click must cancel $SYSTEM_skip, #SYSTEM_skip_express, and $SYSTEM_text_auto (got {saved:?})"
         );
     }
 }

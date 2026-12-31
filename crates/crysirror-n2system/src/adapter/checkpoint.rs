@@ -216,6 +216,10 @@ pub(super) struct ThreadCp {
     pub interrupt: bool,
     #[serde(default)]
     pub retire_when_done: bool,
+    #[serde(default)]
+    pub destroy_on_done: bool,
+    #[serde(default)]
+    pub owned_scenes: Vec<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct EntityCp {
@@ -651,6 +655,8 @@ impl N2SystemVm {
                 dialog: execution.dialog,
                 interrupt: execution.interrupt,
                 retire_when_done: execution.retire_when_done,
+                destroy_on_done: execution.destroy_on_done,
+                owned_scenes: execution.owned_scenes.clone(),
             });
             Ok(())
         };
@@ -1130,6 +1136,8 @@ mod tests {
                 dialog: None,
                 interrupt: false,
                 retire_when_done: false,
+                destroy_on_done: false,
+                owned_scenes: Vec::new(),
             }],
             entities: vec![EntityCp {
                 entity: crate::entity::Entity {

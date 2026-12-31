@@ -28,6 +28,7 @@ pub enum Instruction {
     Call(String, usize),
     Chapter,
     Scene,
+    Cut,
     SelectBegin,
     IsPressed,
     SelectYield,
@@ -259,6 +260,10 @@ impl Compiler {
             Statement::Scene(target) => {
                 self.expr(target, false)?;
                 self.emit(Instruction::Scene)?;
+            }
+            Statement::Cut(target) => {
+                self.expr(target, false)?;
+                self.emit(Instruction::Cut)?;
             }
             Statement::Case(label, body) => {
                 self.expr(label, false)?;

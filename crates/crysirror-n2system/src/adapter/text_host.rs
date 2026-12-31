@@ -172,6 +172,7 @@ impl N2SystemVm {
                     ensure!((1..=16384).contains(&n), "N2System text dimension");
                     Ok(n as u32)
                 };
+                let auto_width = matches!(args.value(4), Value::Constant(_));
                 let bounds = [dimension(4, 0)?, dimension(5, 1)?];
                 let raw_text = args.string(6)?;
                 let translated = self
@@ -185,15 +186,14 @@ impl N2SystemVm {
                     .filter(|p| matches!(p, Part::Text(..) | Part::Ruby(..)))
                     .collect();
                 let id = self.visual(host, current, args, json!({"kind":"group"}), bounds, None)?;
-                let has_ruby = visible_parts.iter().any(|p| matches!(p, Part::Ruby(..)));
-                let margin_y = if has_ruby {
-                    i32::from(self.style.size / 3).clamp(4, 10)
-                } else {
-                    0
-                };
+                // Native N2System `CreateText` reserves top ruby headroom
+                // (`font_size / 2`) above the first line even when no `<RUBY>`
+                // tag is present.
+                let margin_y = i32::from(self.style.size / 2);
                 let shown = visible_parts.len();
                 let page = Page {
                     vertical_glyphs: self.style.vertical_glyphs,
+                    auto_width,
                     style: Some(self.style.clone()),
                     parts: visible_parts,
                     bounds,
@@ -357,6 +357,7 @@ impl N2SystemVm {
                         id,
                         Page {
                             vertical_glyphs: self.style.vertical_glyphs,
+                            auto_width: false,
                             style: Some(self.style.clone()),
                             parts: Vec::new(),
                             bounds,
@@ -575,10 +576,15 @@ impl N2SystemVm {
         } else {
             0
         };
-        let extent = [
-            layout.size[0].min(page.bounds[0]),
-            layout.size[1].min(page.bounds[1]),
-        ];
+        // Native N2System `CreateText(..., auto, ...)` surfaces include a
+        // horizontal padding margin (~32px) reflected in `ImageHorizon(...)`,
+        // which shipped scripts subtract when computing label / ribbon widths.
+        let width = if page.auto_width && !layout.glyphs.is_empty() {
+            layout.size[0].saturating_add(32).min(page.bounds[0])
+        } else {
+            layout.size[0].min(page.bounds[0])
+        };
+        let extent = [width, layout.size[1].min(page.bounds[1])];
         let instant = page.disable_animation || page.thread.is_none();
         let paint = json!({"kind":"glyph_run","font":self.config.font,"size":self.style.size,"glyphs":layout.glyphs});
         let paint: crysirror_scene::layer::Paint = serde_json::from_value(paint)?;
@@ -666,6 +672,9 @@ impl N2SystemVm {
         host: &mut dyn HostServices,
         input: &InputFrame,
     ) -> Result<()> {
+        if self.skip_cancel_frame == Some(self.frame) {
+            return Ok(());
+        }
         let advance =
             input.buttons_pressed & (buttons::ENTER | buttons::SPACE | buttons::MOUSE_LEFT) != 0;
         if self.text_switch("SYSTEM_text_erase", false)? {
@@ -676,8 +685,9 @@ impl N2SystemVm {
             }
             return Ok(());
         }
-        let skip =
-            input.buttons_down & buttons::CTRL != 0 || self.text_switch("SYSTEM_skip", false)?;
+        let skip_locked = self.text_switch("SYSTEM_skip_lock", false)?;
+        let skip = (!skip_locked && input.buttons_down & buttons::CTRL != 0)
+            || self.text_switch("SYSTEM_skip", false)?;
         let auto = self.text_switch("SYSTEM_text_auto", false)?;
         let wait_key = self.text_switch("SYSTEM_text_waitkey", true)?;
         let auto_wait = self.text_number("SYSTEM_auto_wait_per_character", true, 100.)?;

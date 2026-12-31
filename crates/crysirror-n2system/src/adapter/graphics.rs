@@ -73,6 +73,35 @@ impl N2SystemVm {
     /// screen-space red matte. Rendering parents are flattened, so propagate
     /// this relationship explicitly without making the mask a drawable image.
     pub(super) fn update_alpha_masks(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.alpha_masks.is_empty() && self.applied_stencils.is_empty() {
+            return Ok(());
+        }
+        // Resolve each active alpha mask's LayerStencil once per tick (O(#masks))
+        // instead of querying the host layer for every visual entity each frame.
+        let mut mask_stencils: BTreeMap<u32, crysirror_scene::layer::LayerStencil> =
+            BTreeMap::new();
+        for (&mask_id, asset) in &self.alpha_masks {
+            let origin = if let Some(&origin) = self.stencils.get(&mask_id) {
+                origin
+            } else {
+                let layer = self.layer(host, mask_id)?;
+                [
+                    layer["rect"][0].as_f64().context("mask x")? as f32,
+                    layer["rect"][1].as_f64().context("mask y")? as f32,
+                ]
+            };
+            mask_stencils.insert(
+                mask_id,
+                crysirror_scene::layer::LayerStencil {
+                    asset: asset.clone(),
+                    canvas: self.config.canvas,
+                    nearest: self.stencils.contains_key(&mask_id),
+                    rgba: self.rgba_masks.contains(&mask_id),
+                    outside_zero: self.stencils.contains_key(&mask_id),
+                    origin,
+                },
+            );
+        }
         let mut changes = Vec::new();
         for entity in self.entities.nodes.values() {
             if !matches!(entity.kind, Kind::Visual) {
@@ -80,31 +109,31 @@ impl N2SystemVm {
             }
             let mut parent = entity.parent;
             let mut stencil = None;
-            let mut depth = 0;
-            while let Some(id) = parent {
-                ensure!(depth < 128, "N2System mask ancestry depth");
-                depth += 1;
-                let ancestor = self
-                    .entities
-                    .nodes
-                    .get(&id)
-                    .context("N2System dangling mask parent")?;
-                if let Some(asset) = self.alpha_masks.get(&id) {
-                    let layer = self.layer(host, id)?;
-                    stencil = Some(crysirror_scene::layer::LayerStencil {
-                        asset: asset.clone(),
-                        canvas: self.config.canvas,
-                        nearest: self.stencils.contains_key(&id),
-                        rgba: self.rgba_masks.contains(&id),
-                        outside_zero: self.stencils.contains_key(&id),
-                        origin: self.stencils.get(&id).copied().unwrap_or([
-                            layer["rect"][0].as_f64().context("mask x")? as f32,
-                            layer["rect"][1].as_f64().context("mask y")? as f32,
-                        ]),
-                    });
-                    break;
+            if !mask_stencils.is_empty() {
+                let mut depth = 0;
+                while let Some(id) = parent {
+                    ensure!(depth < 128, "N2System mask ancestry depth");
+                    depth += 1;
+                    let ancestor = self
+                        .entities
+                        .nodes
+                        .get(&id)
+                        .context("N2System dangling mask parent")?;
+                    if let Some(found) = mask_stencils.get(&id) {
+                        stencil = Some(found.clone());
+                        break;
+                    }
+                    parent = ancestor.parent;
                 }
-                parent = ancestor.parent;
+            }
+            let prev = self.applied_stencils.get(&entity.id);
+            let stencil_changed = match (&stencil, prev) {
+                (None, None) => false,
+                (Some(next), Some(curr)) => next != curr,
+                _ => true,
+            };
+            if !stencil_changed {
+                continue;
             }
             let layer = self.layer(host, entity.id)?;
             let mut filter: LayerFilter = layer
@@ -115,12 +144,17 @@ impl N2SystemVm {
                 .unwrap_or_default();
             let needs_standard_blend = stencil.as_ref().is_some_and(|s| s.rgba);
             if filter.stencil != stencil {
-                filter.stencil = stencil;
+                filter.stencil = stencil.clone();
                 changes.push(json!({"op":"set_filter","id":entity.id,"filter":filter}));
             }
             if needs_standard_blend && layer["blend"].get("stored_byte").is_some() {
                 let mode = Self::blend_mode_name(&layer["blend"]);
                 changes.push(json!({"op":"set_blend","id":entity.id,"blend":mode}));
+            }
+            if let Some(s) = stencil {
+                self.applied_stencils.insert(entity.id, s);
+            } else {
+                self.applied_stencils.remove(&entity.id);
             }
         }
         self.submit(host, changes, vec![])
@@ -383,6 +417,9 @@ impl N2SystemVm {
             // Read only the lower painter prefix, so a moving Plain never
             // feeds its own previous output (or later overlays) back into itself.
             let layer = self.layer(host, id)?;
+            if layer["visible"] == false || layer["opacity"].as_f64().unwrap_or(1.) <= 0. {
+                continue;
+            }
             let order = [layer["order"][0].as_i64().context("Plain order")? as i32,
                 layer["order"][1].as_i64().context("Plain order")? as i32];
             match self.begin_prefix_capture(host, order, [0; 4]) {

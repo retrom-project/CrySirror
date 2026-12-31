@@ -171,6 +171,7 @@ impl N2SystemVm {
                 }
                 let page = Page {
                     vertical_glyphs: backlog.style.vertical_glyphs,
+                    auto_width: false,
                     style: Some(backlog.style.clone()),
                     parts: vec![Part::Text(plain, backlog.style.clone())],
                     bounds: [backlog.width, 32767],

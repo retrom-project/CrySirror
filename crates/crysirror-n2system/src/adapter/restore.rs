@@ -421,6 +421,12 @@ impl N2SystemVm {
             execution.dialog = t.dialog;
             execution.interrupt = t.interrupt;
             execution.retire_when_done = t.retire_when_done;
+            execution.destroy_on_done = t.destroy_on_done;
+            execution.owned_scenes = t
+                .owned_scenes
+                .into_iter()
+                .filter(|id| self.entities.nodes.contains_key(id))
+                .collect();
             self.threads.insert(t.id, execution);
         }
         self.style = checkpoint.style;

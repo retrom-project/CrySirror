@@ -4,7 +4,6 @@
 //! Windows Message button values follow the shipped NSS comparisons, rather
 //! than Win32's unrelated IDYES/IDNO values.
 use super::*;
-use crysirror_core::image_processing::ImageProcessState;
 use crysirror_core::service::{CivilTimeState, SessionSeedSource, SessionSeedState};
 use crysirror_scene::ui::dialog::{DialogButton, DialogSpec};
 
@@ -470,30 +469,9 @@ impl N2SystemVm {
             Builtin::LockVideo => {
                 const HOLD: u32 = 0x7fff_0001;
                 if args.truth(0)? {
-                    if self.video_hold.is_none() {
-                        if self.video_capture.is_none() {
-                            match self.begin_screen_capture(host) {
-                                Ok(job) => self.video_capture = Some(job),
-                                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                        match self.video_capture.as_mut().unwrap().poll()? {
-                            ImageProcessState::Pending => return Ok(false),
-                            ImageProcessState::Failed(error) => {
-                                bail!("N2System display hold: {error}")
-                            }
-                            ImageProcessState::Ready(image) => {
-                                let uploaded =
-                                    host.publish_image_resource(self.client, HOLD, image)?;
-                                let path = uploaded.path.relative().to_owned();
-                                self.submit(host,vec![json!({"op":"put","layer":{"id":HOLD,"order":[i32::MAX,i32::MAX],"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"paint":{"kind":"image","asset":path}}})],vec![])?;
-                                self.video_hold = Some(path);
-                                self.video_capture = None;
-                            }
-                        }
-                    }
+                    self.video_locked = true;
                 } else {
+                    self.video_locked = false;
                     self.video_capture = None;
                     if let Some(path) = self.video_hold.take() {
                         self.submit(host, vec![json!({"op":"remove","id":HOLD})], vec![])?;

@@ -44,6 +44,7 @@ pub enum Statement {
     Return,
     Chapter(Expr),
     Scene(Expr),
+    Cut(Expr),
     Select(Vec<(Option<Expr>, Vec<Self>)>),
     Case(Expr, Vec<Self>),
     Dialogue {
@@ -918,6 +919,7 @@ impl Parser<'_> {
                     return Ok(Statement::Chapter(target));
                 }
                 "call_scene" | "call_cut" => {
+                    let is_cut = keyword == "call_cut";
                     let kw_line = self.current().line;
                     self.bump();
                     let target = if matches!(self.kind(), Kind::Word(_, Some(_), _)) {
@@ -928,7 +930,11 @@ impl Parser<'_> {
                         ))
                     };
                     self.terminate()?;
-                    return Ok(Statement::Scene(target));
+                    return Ok(if is_cut {
+                        Statement::Cut(target)
+                    } else {
+                        Statement::Scene(target)
+                    });
                 }
                 "select" => {
                     self.bump();

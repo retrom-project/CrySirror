@@ -161,6 +161,11 @@ impl N2SystemVm {
             self.destroy(host, id)?;
         }
         self.video_capture = None;
+        self.video_locked = false;
+        self.ctrl_was_down = false;
+        self.ctrl_latched_skip = false;
+        self.skip_cancel_frame = None;
+        self.applied_stencils.clear();
         if let Some(path) = self.video_hold.take() {
             self.submit(
                 host,

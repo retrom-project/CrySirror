@@ -83,6 +83,7 @@ pub enum Step {
     Frame,
     Chapter(String, String),
     Scene(String, String),
+    Cut(String, String),
     ClearText,
     AppendText(String, u32),
     LineEnd,
@@ -657,7 +658,8 @@ impl Machine {
                     };
                     return Ok(Step::Chapter(module, routine));
                 }
-                Instruction::Scene => {
+                Instruction::Scene | Instruction::Cut => {
+                    let is_cut = matches!(op, Instruction::Cut);
                     let value = thread.pop()?.value;
                     let target = value.string()?;
                     let (module, name) = if let Some((module, name)) = target.split_once("->") {
@@ -684,7 +686,11 @@ impl Machine {
                         self.modules[&owner].routines[&name].kind == RoutineKind::Scene,
                         "N2System scene target has another routine kind"
                     );
-                    return Ok(Step::Scene(owner, name));
+                    return Ok(if is_cut {
+                        Step::Cut(owner, name)
+                    } else {
+                        Step::Scene(owner, name)
+                    });
                 }
                 Instruction::SelectBegin => thread.selected = false,
                 Instruction::IsPressed => {

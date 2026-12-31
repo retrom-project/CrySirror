@@ -40,6 +40,8 @@ pub struct Page {
     #[serde(default)]
     pub vertical_glyphs: bool,
     #[serde(default)]
+    pub auto_width: bool,
+    #[serde(default)]
     pub style: Option<Style>,
     pub parts: Vec<Part>,
     pub bounds: [u32; 2],

@@ -243,7 +243,11 @@ impl N2SystemVm {
             {
                 let choice = self.choices.get_mut(&id).unwrap();
                 choice.activation = interaction.activation_serial;
-                choice.pending_activation = Some(self.frame);
+                if self.skip_cancel_frame != Some(self.frame) {
+                    choice.pending_activation = Some(self.frame);
+                } else {
+                    choice.pending_activation = None;
+                }
             }
         }
         Ok(())
@@ -294,6 +298,9 @@ impl N2SystemVm {
             interaction.activated && interaction.activation_serial != self.choices[&id].activation;
         if live_activated {
             self.choices.get_mut(&id).unwrap().activation = interaction.activation_serial;
+        }
+        if self.skip_cancel_frame == Some(self.frame) {
+            return Ok(false);
         }
         let activated = latched || live_activated;
         let next = if interaction.pressed || activated {
