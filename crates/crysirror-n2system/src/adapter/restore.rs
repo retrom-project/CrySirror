@@ -71,14 +71,30 @@ pub(super) fn load_slot(
     }
 
     let mut images: BTreeMap<String, Arc<dyn ImageResource>> = BTreeMap::new();
+    let mut decoded_rgba_bytes: u64 = 0;
     for (key, embedded) in &checkpoint.embedded_images {
         cancel.check()?;
+        let expected_rgba = u64::from(embedded.size[0])
+            .checked_mul(u64::from(embedded.size[1]))
+            .and_then(|p| p.checked_mul(4))
+            .context("N2System checkpoint embedded image RGBA size overflow")?;
+        decoded_rgba_bytes = decoded_rgba_bytes
+            .checked_add(expected_rgba)
+            .filter(|&total| total <= super::checkpoint::MAX_EMBEDDED_RGBA_BYTES)
+            .with_context(|| {
+                format!("N2System checkpoint cumulative embedded RGBA budget exceeded at {key:?}")
+            })?;
+        ensure!(
+            embedded.png_base64.len() <= 32 * 1024 * 1024,
+            "N2System checkpoint embedded image base64 size limit for {key:?}"
+        );
         let png_bytes = decode_base64(&embedded.png_base64)
             .with_context(|| format!("N2System checkpoint base64 decode for {key:?}"))?;
         let surface = crysirror_image::decode_standard(&png_bytes)
             .with_context(|| format!("N2System checkpoint PNG decode for {key:?}"))?;
         ensure!(
-            [surface.width, surface.height] == embedded.size,
+            [surface.width, surface.height] == embedded.size
+                && surface.rgba.len() as u64 == expected_rgba,
             "N2System checkpoint embedded image dimension mismatch for {key:?}"
         );
         let resource: Arc<dyn ImageResource> = Arc::new(RgbaImage::new(

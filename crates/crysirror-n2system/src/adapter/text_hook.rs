@@ -217,11 +217,14 @@ fn strip_ruby_tags(input: &str) -> (String, bool) {
     (out, changed)
 }
 
-/// Strip all inline N2System tags (leaving `<VALUE>`/`<PRE>` untouched) to get
-/// plain text for dictionary fallback when a line has inline styling tags.
-fn strip_inline_style_tags(input: &str) -> (String, bool) {
+/// Strip pure inline styling tags (`<FONT>`, `<SPAN>`, `<I>`, `<U>`, `<RUBY>`,
+/// `<BR>`) to get plain text for dictionary fallback. Returns `None` if ANY
+/// control or data tag (`<VOICE>`, `<K>`, `<P>`, `<?>`, `<WAIT>`, `<Waittime=...>`,
+/// `<VALUE>`, `<PRE>`) is present so plain-text fallback can never drop voice,
+/// click-wait, page-break, or variable-interpolation controls.
+fn strip_inline_style_tags(input: &str) -> Option<(String, bool)> {
     if !input.contains('<') {
-        return (input.to_owned(), false);
+        return Some((input.to_owned(), false));
     }
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
@@ -230,20 +233,24 @@ fn strip_inline_style_tags(input: &str) -> (String, bool) {
         let rest = &input[pos..];
         if let Some((tag, _, name, _)) = take_leading_tag(rest)
             && is_known_n2_tag(&name)
-            && !matches!(name.as_str(), "value" | "pre")
         {
-            if name == "br" {
-                out.push('\n');
+            if matches!(name.as_str(), "font" | "span" | "i" | "u" | "ruby" | "br") {
+                if name == "br" {
+                    out.push('\n');
+                }
+                pos += tag.len();
+                stripped = true;
+                continue;
             }
-            pos += tag.len();
-            stripped = true;
-            continue;
+            // Control or data tag (`voice`, `k`, `p`, `?`, `wait`, `waittime=*`,
+            // `value`, `pre`): abort plain-text fallback to prevent stripping it.
+            return None;
         }
         let ch = rest.chars().next().unwrap();
         out.push(ch);
         pos += ch.len_utf8();
     }
-    (out, stripped)
+    Some((out, stripped))
 }
 
 fn translate_plain_or_quoted(hook: &RetromTextHook, core: &str) -> Option<String> {
@@ -381,20 +388,16 @@ fn translate_core_markup(hook: &RetromTextHook, core: &str, depth: u8) -> Option
     if let Some(segmented) = translate_segmented_controls(hook, core) {
         return Some(segmented);
     }
-    // Fallback: strip pure styling tags (`<FONT>`, `<SPAN>`, `<I>`, `<U>`, `<RUBY>`)
-    // when the translation dictionary stores tag-stripped plain text.
+    // Fallback: strip pure styling tags (`<FONT>`, `<SPAN>`, `<I>`, `<U>`, `<RUBY>`,
+    // `<BR>`) when the translation dictionary stores tag-stripped plain text.
+    // `strip_inline_style_tags` returns `None` if any control/data tag is present.
     if core.contains('<')
-        && !core.to_ascii_lowercase().contains("<value")
-        && !core.to_ascii_lowercase().contains("<pre")
+        && let Some((plain, true)) = strip_inline_style_tags(core)
+        && !plain.trim().is_empty()
+        && !is_already_translated_n2(hook, &plain)
+        && let Some(mapped) = translate_plain_or_quoted(hook, &plain)
     {
-        let (plain, stripped) = strip_inline_style_tags(core);
-        if stripped
-            && !plain.trim().is_empty()
-            && !is_already_translated_n2(hook, &plain)
-            && let Some(mapped) = translate_plain_or_quoted(hook, &plain)
-        {
-            return Some(mapped);
-        }
+        return Some(mapped);
     }
     None
 }
@@ -531,4 +534,52 @@ pub(super) fn translate_speaker(hook: &RetromTextHook, raw: &str) -> Option<Stri
         return None;
     }
     hook.resolve_speaker(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crysirror_translation::retrom_text_hook::{TEXT_HOOK_MAGIC, TEXT_HOOK_VERSION};
+
+    fn make_hook(by_text: &[(&str, &str)]) -> RetromTextHook {
+        let mut out = Vec::new();
+        out.extend_from_slice(TEXT_HOOK_MAGIC);
+        out.extend_from_slice(&TEXT_HOOK_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for section in [&[][..], &[][..], by_text] {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            for &(k, v) in section {
+                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+        RetromTextHook::parse(&out).expect("parse test RTXTTHK1")
+    }
+
+    #[test]
+    fn fallback_never_strips_inline_control_tags() {
+        let hook = make_hook(&[("前半後半", "拼接后的中文翻译")]);
+        for with_control in [
+            "前半<WAIT time=200>後半",
+            "前半<Waittime=100>後半",
+            "前半<VOICE name=a src=v01>後半",
+            "前半<K>後半",
+            "前半<P>後半",
+            "前半<?>後半",
+        ] {
+            assert_eq!(
+                translate_n2_markup(&hook, with_control, None, None, None, None),
+                None,
+                "control tag must never be stripped in plain-text fallback: {with_control}"
+            );
+        }
+        // Pure styling tags (<FONT>/<RUBY>/<SPAN>) still fall back cleanly while preserving <FONT>.
+        let styled = "<FONT size=24><RUBY text=x>前半</RUBY><SPAN>後半</SPAN></FONT>";
+        assert_eq!(
+            translate_n2_markup(&hook, styled, None, None, None, None).as_deref(),
+            Some("<FONT size=24>拼接后的中文翻译</FONT>")
+        );
+    }
 }

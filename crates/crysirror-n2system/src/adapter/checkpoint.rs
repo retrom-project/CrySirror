@@ -14,6 +14,9 @@ pub(super) const SCHEMA: u32 = 1;
 const MAX_THREADS: usize = 4096;
 const MAX_ENTITIES: usize = 65536;
 const MAX_EMBEDDED_IMAGES: usize = 512;
+pub(super) const MAX_EMBEDDED_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PATH_SEGMENTS: usize = 4096;
+const MAX_BLUR_COUNT: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TweenCp {
@@ -390,11 +393,20 @@ impl SlotCheckpoint {
         for spec in self.surfaces.values() {
             spec.validate()?;
         }
+        let mut embedded_rgba_total: u64 = 0;
         for img in self.embedded_images.values() {
             ensure!(
                 img.size.iter().all(|&n| (1..=16384).contains(&n)),
                 "N2System slot checkpoint embedded image extent"
             );
+            let pixels = u64::from(img.size[0])
+                .checked_mul(u64::from(img.size[1]))
+                .and_then(|p| p.checked_mul(4))
+                .context("N2System slot checkpoint embedded image RGBA size overflow")?;
+            embedded_rgba_total = embedded_rgba_total
+                .checked_add(pixels)
+                .filter(|&total| total <= MAX_EMBEDDED_RGBA_BYTES)
+                .context("N2System slot checkpoint cumulative embedded RGBA budget exceeded")?;
         }
         self.arrays.validate()?;
         let ids = self
@@ -420,6 +432,126 @@ impl SlotCheckpoint {
             self.threads.iter().any(|t| t.id == self.main),
             "N2System slot checkpoint lacks the main thread"
         );
+
+        // Validate all entity-keyed Stage 1/2 maps and sets against `ids` so
+        // untrusted checkpoints cannot inject dangling or unbounded entries.
+        let all_keys_valid = self.pages.keys().all(|id| ids.contains(id))
+            && self.choices.keys().all(|id| ids.contains(id))
+            && self.sounds.keys().all(|id| ids.contains(id))
+            && self.no_log.iter().all(|id| ids.contains(id))
+            && self.disused.iter().all(|id| ids.contains(id))
+            && self.voices.values().all(|id| ids.contains(id))
+            && self.scrollbars.keys().all(|id| ids.contains(id))
+            && self.cameras.keys().all(|id| ids.contains(id))
+            && self.blurs.keys().all(|id| ids.contains(id))
+            && self.cubes.keys().all(|id| ids.contains(id))
+            && self.backlogs.keys().all(|id| ids.contains(id))
+            && self.shakes.keys().all(|id| ids.contains(id))
+            && self.paths.keys().all(|id| ids.contains(id))
+            && self.mask_transitions.keys().all(|id| ids.contains(id))
+            && self.alpha_masks.keys().all(|id| ids.contains(id))
+            && self.stencils.keys().all(|id| ids.contains(id))
+            && self.rgba_masks.iter().all(|id| ids.contains(id))
+            && self.surfaces.keys().all(|id| ids.contains(id))
+            && self.effects.keys().all(|id| ids.contains(id))
+            && self.ripples.keys().all(|id| ids.contains(id))
+            && self.lenses.keys().all(|id| ids.contains(id))
+            && self.particles.keys().all(|id| ids.contains(id))
+            && self.movies.keys().all(|id| ids.contains(id))
+            && self.frame_animations.keys().all(|id| ids.contains(id))
+            && self.shades.keys().all(|id| ids.contains(id))
+            && self.captured_images.keys().all(|id| ids.contains(id))
+            && self.animation_image_leases.keys().all(|id| ids.contains(id))
+            && self.framed_images.iter().all(|id| ids.contains(id))
+            && self.bitmap_formats.keys().all(|id| ids.contains(id))
+            && self.hidden_for_text.iter().all(|id| ids.contains(id))
+            && self.stencil_plane_ids.iter().all(|id| ids.contains(id))
+            && self.stencil_bitmap_ids.iter().all(|id| ids.contains(id))
+            && self.tone_backup_ids.iter().all(|id| ids.contains(id))
+            && self.interrupt.is_none_or(|id| ids.contains(&id));
+        ensure!(
+            all_keys_valid,
+            "N2System slot checkpoint dangling entity reference in stage 2 state"
+        );
+        ensure!(
+            self.shortcuts.len() <= 256
+                && self
+                    .animation_image_leases
+                    .values()
+                    .all(|leases| leases.len() <= 4096),
+            "N2System slot checkpoint metadata count limit"
+        );
+
+        // Validate path tracks: empty segments would panic via `len() - 1`.
+        let valid_segments = |segments: &[crysirror_scene::animation::CubicBezierPath]| -> bool {
+            !segments.is_empty()
+                && segments.len() <= MAX_PATH_SEGMENTS
+                && segments
+                    .iter()
+                    .all(|seg| seg.control.iter().flatten().all(|v| v.is_finite()))
+        };
+        for track in self.paths.values() {
+            ensure!(
+                valid_segments(&track.segments)
+                    && track.progress.start.is_finite()
+                    && track.progress.end.is_finite(),
+                "N2System slot checkpoint invalid path track"
+            );
+        }
+
+        // Validate blur echo counts and finite channel/path state to prevent
+        // unbounded `1..=count` loops or non-finite pose transforms.
+        for blur in self.blurs.values() {
+            ensure!(
+                blur.count <= MAX_BLUR_COUNT
+                    && blur.opacity <= 1000
+                    && blur.channels.len() <= 64
+                    && blur.seed.position.iter().all(|v| v.is_finite())
+                    && blur
+                        .channels
+                        .iter()
+                        .all(|ch| ch.start.is_finite() && ch.end.is_finite()),
+                "N2System slot checkpoint invalid blur state"
+            );
+            if let Some(path) = &blur.path {
+                ensure!(
+                    valid_segments(&path.segments)
+                        && path.start.is_finite()
+                        && path.end.is_finite(),
+                    "N2System slot checkpoint invalid blur path"
+                );
+            }
+        }
+
+        // Validate backlog viewport geometry so `rows * pitch` cannot overflow.
+        for backlog in self.backlogs.values() {
+            ensure!(
+                (1..=16384).contains(&backlog.width)
+                    && (1..=16384).contains(&backlog.rows)
+                    && (1..=16384).contains(&backlog.pitch)
+                    && (1..=512).contains(&backlog.style.size)
+                    && backlog
+                        .rows
+                        .checked_mul(backlog.pitch)
+                        .is_some_and(|height| (1..=16384).contains(&height)),
+                "N2System slot checkpoint invalid backlog dimensions"
+            );
+        }
+
+        for origin in self.stencils.values() {
+            ensure!(
+                origin.iter().all(|v| v.is_finite()),
+                "N2System slot checkpoint non-finite stencil origin"
+            );
+        }
+        for mask in self.mask_transitions.values() {
+            ensure!(
+                mask.feather.is_finite()
+                    && mask.progress.start.is_finite()
+                    && mask.progress.end.is_finite(),
+                "N2System slot checkpoint non-finite mask transition"
+            );
+        }
         Ok(())
     }
 }
@@ -775,17 +907,47 @@ impl N2SystemVm {
                 .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, p)| (id, p.clone()))
                 .collect(),
-            framed_images: self.framed_images.clone(),
-            bitmap_formats: self.bitmap_formats.clone(),
+            framed_images: self
+                .framed_images
+                .iter()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            bitmap_formats: self
+                .bitmap_formats
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, f)| (id, f.clone()))
+                .collect(),
             shortcuts: self.shortcuts.clone(),
-            hidden_for_text: self.hidden_for_text.clone(),
+            hidden_for_text: self
+                .hidden_for_text
+                .iter()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
             history_newline: self.history_newline,
-            interrupt: self.interrupt,
+            interrupt: self.interrupt.filter(|id| entity_ids.contains(id)),
             fullscreen: self.fullscreen,
             video_hold: self.video_hold.clone(),
-            stencil_plane_ids: self.stencil_planes.keys().copied().collect(),
-            stencil_bitmap_ids: self.stencil_bitmaps.keys().copied().collect(),
-            tone_backup_ids: self.tone_backups.keys().copied().collect(),
+            stencil_plane_ids: self
+                .stencil_planes
+                .keys()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            stencil_bitmap_ids: self
+                .stencil_bitmaps
+                .keys()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            tone_backup_ids: self
+                .tone_backups
+                .keys()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
             embedded_images: BTreeMap::new(),
         };
         checkpoint.validate()?;
@@ -798,5 +960,193 @@ impl N2SystemVm {
         // `Machine::complete` mutates only the supplied thread.
         let mut scratch = Machine::default();
         scratch.complete(thread, Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_checkpoint() -> SlotCheckpoint {
+        SlotCheckpoint {
+            format: FORMAT.into(),
+            schema: SCHEMA,
+            slot: 1,
+            entry: "main.nss".into(),
+            canvas: [800, 600],
+            modules: vec!["main".into()],
+            variables: BTreeMap::new(),
+            flags: BTreeMap::new(),
+            arrays: crate::array::Arrays::default(),
+            main: 1,
+            threads: vec![ThreadCp {
+                id: 1,
+                thread: Thread {
+                    name: "main".into(),
+                    frames: Vec::new(),
+                    stack: Vec::new(),
+                    scopes: Vec::new(),
+                    pending: None,
+                    selected: false,
+                    halted: false,
+                },
+                entry: vm::Frame {
+                    module: "main".into(),
+                    routine: "main".into(),
+                    pc: 0,
+                    base: 0,
+                    result: false,
+                },
+                wait: WaitCp::None,
+                enabled: true,
+                page: None,
+                dialog: None,
+                interrupt: false,
+                retire_when_done: false,
+            }],
+            entities: vec![EntityCp {
+                entity: crate::entity::Entity {
+                    id: 1,
+                    name: "main".into(),
+                    parent: None,
+                    kind: Kind::Thread,
+                    size: [0.0, 0.0],
+                    locked: false,
+                    hideable: false,
+                    container: None,
+                    pivot_auto: false,
+                },
+                layer: Json::Null,
+            }],
+            aliases: BTreeMap::new(),
+            next_entity: 2,
+            pages: BTreeMap::new(),
+            history: Vec::new(),
+            read_marks: BTreeMap::new(),
+            no_log: BTreeSet::new(),
+            disused: BTreeSet::new(),
+            voices: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            sounds: BTreeMap::new(),
+            style: crate::text::Style {
+                vertical_glyphs: false,
+                font: "default".into(),
+                size: 24,
+                color: [255; 4],
+                outline: None,
+                bold: false,
+                italic_font: None,
+            },
+            scrollbars: BTreeMap::new(),
+            cameras: BTreeMap::new(),
+            blurs: BTreeMap::new(),
+            cubes: BTreeMap::new(),
+            backlogs: BTreeMap::new(),
+            shakes: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            mask_transitions: BTreeMap::new(),
+            alpha_masks: BTreeMap::new(),
+            stencils: BTreeMap::new(),
+            rgba_masks: BTreeSet::new(),
+            surfaces: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            ripples: BTreeMap::new(),
+            lenses: BTreeMap::new(),
+            particles: BTreeMap::new(),
+            movies: BTreeMap::new(),
+            frame_animations: BTreeMap::new(),
+            shades: BTreeMap::new(),
+            captured_images: BTreeMap::new(),
+            animation_image_leases: BTreeMap::new(),
+            framed_images: BTreeSet::new(),
+            bitmap_formats: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
+            hidden_for_text: BTreeSet::new(),
+            history_newline: false,
+            interrupt: None,
+            fullscreen: None,
+            video_hold: None,
+            stencil_plane_ids: BTreeSet::new(),
+            stencil_bitmap_ids: BTreeSet::new(),
+            tone_backup_ids: BTreeSet::new(),
+            embedded_images: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_crafted_stage2_checkpoint_anomalies() {
+        let base = minimal_checkpoint();
+        base.validate().expect("minimal checkpoint valid");
+
+        // 1. Empty path segments (would panic via segments.len() - 1)
+        let mut cp = base.clone();
+        cp.paths.insert(
+            1,
+            PathTrackCp {
+                segments: Vec::new(),
+                progress: TweenCp {
+                    start: 0.0,
+                    end: 1.0,
+                    elapsed_ms: 0,
+                    duration_ms: 100,
+                    easing: crysirror_scene::layer::Easing::Linear,
+                },
+            },
+        );
+        assert!(cp.validate().is_err(), "empty path segments must fail");
+
+        // 2. Unbounded blur count (would hang in 1..=count loop)
+        let mut cp = base.clone();
+        cp.blurs.insert(
+            1,
+            blur::BlurCp {
+                seed: crysirror_scene::layer::pose_copies::PoseCopy {
+                    position: [0.0, 0.0],
+                    transform: Default::default(),
+                },
+                channels: Vec::new(),
+                path: None,
+                count: 1_000_000,
+                interval: 16,
+                opacity: 500,
+                before: false,
+            },
+        );
+        assert!(cp.validate().is_err(), "unbounded blur count must fail");
+
+        // 3. Overflowing backlog rows * pitch
+        let mut cp = base.clone();
+        cp.backlogs.insert(
+            1,
+            backlog::BacklogCp {
+                style: base.style.clone(),
+                width: 400,
+                rows: 100_000,
+                pitch: 100_000,
+            },
+        );
+        assert!(cp.validate().is_err(), "overflowing backlog geometry must fail");
+
+        // 4. Dangling Stage 2 entity ID not present in entities
+        let mut cp = base.clone();
+        cp.alpha_masks.insert(999, "cg/mask.png".into());
+        assert!(cp.validate().is_err(), "dangling stage 2 entity ID must fail");
+
+        // 5. Cumulative embedded RGBA budget overflow (> 128 MiB across multiple images)
+        let mut cp = base.clone();
+        for i in 0..3 {
+            // Each 4096x4096 RGBA image = 64 MiB; 3 images = 192 MiB > 128 MiB cap.
+            cp.embedded_images.insert(
+                format!("img_{i}"),
+                EmbeddedImageCp {
+                    size: [4096, 4096],
+                    png_base64: String::new(),
+                },
+            );
+        }
+        assert!(
+            cp.validate().is_err(),
+            "cumulative embedded RGBA > 128 MiB must fail"
+        );
     }
 }
