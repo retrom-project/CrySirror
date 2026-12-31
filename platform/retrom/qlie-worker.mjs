@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Retrom QLIE Web Worker entrypoint.
 
-import init, { QlieWebEngine } from "../../build/retrom/pkg/crysirror_qlie_web.js";
+import init, { QlieWebEngine } from "../../build/retrom/pkg-qlie/crysirror_qlie_web.js";
 import { qlieSavePolicy } from "./qlie-save-policy.mjs";
 import { installRetromCrySirrorWorker } from "./worker-core.mjs";
 

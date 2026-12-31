@@ -1,4 +1,4 @@
-"""Build the fixed QLIE Web ABI candidate and deterministic corresponding source archive."""
+"""Build the unified CrySirror Web ABI candidate (QLIE + N2System) and deterministic source archive."""
 from __future__ import annotations
 
 import gzip
@@ -13,7 +13,7 @@ import sys
 import tarfile
 import urllib.request
 
-from retrom_licenses import dependency_graph, write_notices
+from retrom_licenses import DEFAULT_PACKAGES, dependency_graph, write_notices
 
 ROOT = Path(__file__).resolve().parents[1]
 # Pinned static Regular-weight Noto Sans CJK SC (usWeightClass=400, non-variable).
@@ -21,8 +21,43 @@ FONT_COMMIT = "f8d157532fbfaeda587e826d4cd5b21a49186f7c"
 FONT_SHA = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b"
 FONT_LICENSE_SHA = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
 EXPECTED_WASM_BINDGEN = "wasm-bindgen 0.2.129"
-MAX_WASM_BYTES = 15 * 1024 * 1024
+MAX_QLIE_WASM_BYTES = 15 * 1024 * 1024
+MAX_N2SYSTEM_WASM_BYTES = 18 * 1024 * 1024
 MAX_SOURCE_ARCHIVE_BYTES = 128 * 1024 * 1024
+
+WASM_TARGETS = (
+    ("crysirror-qlie-web", "crysirror_qlie_web", "pkg-qlie", "qlie_bg.wasm", MAX_QLIE_WASM_BYTES),
+    (
+        "crysirror-n2system-web",
+        "crysirror_n2system_web",
+        "pkg-n2system",
+        "n2system_bg.wasm",
+        MAX_N2SYSTEM_WASM_BYTES,
+    ),
+)
+
+JS_BUNDLES = (
+    (
+        "qlie-bridge.mjs",
+        "qlie.mjs",
+        "/*! CrySirror QLIE Web Core: MPL-2.0; see LICENSE, THIRD-PARTY-NOTICES.md and crysirror-source.tar.gz. */",
+    ),
+    (
+        "qlie-worker.mjs",
+        "qlie-worker.mjs",
+        "/*! CrySirror QLIE Web Core: MPL-2.0; see LICENSE, THIRD-PARTY-NOTICES.md and crysirror-source.tar.gz. */",
+    ),
+    (
+        "n2system-bridge.mjs",
+        "n2system.mjs",
+        "/*! CrySirror N2System Web Core: MPL-2.0; see LICENSE, THIRD-PARTY-NOTICES.md and crysirror-source.tar.gz. */",
+    ),
+    (
+        "n2system-worker.mjs",
+        "n2system-worker.mjs",
+        "/*! CrySirror N2System Web Core: MPL-2.0; see LICENSE, THIRD-PARTY-NOTICES.md and crysirror-source.tar.gz. */",
+    ),
+)
 
 
 def find_workspace_root() -> Path | None:
@@ -46,7 +81,7 @@ def build_env() -> dict[str, str]:
     remap = f"--remap-path-prefix={ROOT}=. --remap-path-prefix={cargo_home}=/cargo"
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    # Match native 8 MiB stack depth on wasm32 so deep QLIE VM + Theora decoder frames never overflow the default 1 MiB stack.
+    # Match native 8 MiB stack depth on wasm32 so deep VM + video decoder frames never overflow the default 1 MiB stack.
     env["CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS"] = (
         f"{remap} -C link-arg=-zstack-size=8388608"
     )
@@ -78,7 +113,7 @@ def find_wasm_opt() -> str:
     found = shutil.which("wasm-opt")
     if found:
         return found
-    raise FileNotFoundError("QLIE_WASM_OPT_NOT_FOUND")
+    raise FileNotFoundError("CRYSIRROR_WASM_OPT_NOT_FOUND")
 
 
 def find_esbuild() -> str:
@@ -91,6 +126,7 @@ def find_esbuild() -> str:
     if ws is not None:
         for rel in [
             "project/retrom-runtime/node_modules/.bin/esbuild",
+            "project/retrom-core/CrySirror/platform/retrom/node_modules/.bin/esbuild",
             "project/retrom-core/livenyan/platform/retrom/node_modules/.bin/esbuild",
             "project/retrom-core/ethornell-rs/platform/retrom/node_modules/.bin/esbuild",
         ]:
@@ -100,7 +136,7 @@ def find_esbuild() -> str:
     found = shutil.which("esbuild")
     if found:
         return found
-    raise FileNotFoundError("QLIE_ESBUILD_NOT_FOUND")
+    raise FileNotFoundError("CRYSIRROR_ESBUILD_NOT_FOUND")
 
 
 def run(*args, env=None, **kwargs):
@@ -176,7 +212,7 @@ def fetch_verified(url: str, path: Path, expected: str, local_fallbacks: list[Pa
         with urllib.request.urlopen(url, timeout=60) as response:
             path.write_bytes(response.read())
     if digest(path) != expected:
-        raise ValueError("QLIE_BUILD_INPUT_HASH_MISMATCH:" + path.name)
+        raise ValueError("CRYSIRROR_BUILD_INPUT_HASH_MISMATCH:" + path.name)
 
 
 def selected_workspace_dirs(packages) -> set[str]:
@@ -208,7 +244,6 @@ def build_input(name: str, closure_dirs: set[str]) -> bool:
     if name.startswith(("platform/retrom/", "tools/", ".github/rpg-runtime/", "vendor/")):
         return True
     if any(name.startswith(prefix) for prefix in closure_dirs):
-        # Skip unrelated binary test fixtures inside closure crates if > 2 MiB
         if "/tests/fixtures/" in name:
             return False
         return True
@@ -245,7 +280,10 @@ def archive(output: Path, packages, selected_files: list[str], rows: list[dict])
         for path in sorted(folder.rglob("*")):
             if path.is_file() and not path.is_symlink():
                 rel = path.relative_to(folder).as_posix()
-                if any(part in (".git", "target", "node_modules") for part in path.relative_to(folder).parts):
+                if any(
+                    part in (".git", "target", "node_modules")
+                    for part in path.relative_to(folder).parts
+                ):
                     continue
                 name = (
                     "dependency-sources/"
@@ -269,7 +307,7 @@ def archive(output: Path, packages, selected_files: list[str], rows: list[dict])
             tar.addfile(entry, io.BytesIO(raw))
     if output.stat().st_size > MAX_SOURCE_ARCHIVE_BYTES:
         raise ValueError(
-            f"QLIE_SOURCE_ARCHIVE_TOO_LARGE: {output.stat().st_size} > {MAX_SOURCE_ARCHIVE_BYTES}"
+            f"CRYSIRROR_SOURCE_ARCHIVE_TOO_LARGE: {output.stat().st_size} > {MAX_SOURCE_ARCHIVE_BYTES}"
         )
 
 
@@ -280,13 +318,25 @@ def main():
         or output.is_symlink()
         or (output.exists() and any(output.iterdir()))
     ):
-        raise ValueError("QLIE_EMPTY_ABSOLUTE_OUTPUT_REQUIRED")
+        raise ValueError("CRYSIRROR_EMPTY_ABSOLUTE_OUTPUT_REQUIRED")
     output.mkdir(parents=True, exist_ok=True)
     env = build_env()
 
-    run("cargo", "test", "--locked", "-p", "crysirror-qlie-web", "--lib", env=env)
+    run(
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "crysirror-retrom-web",
+        "-p",
+        "crysirror-qlie-web",
+        "-p",
+        "crysirror-n2system-web",
+        "--lib",
+        env=env,
+    )
 
-    packages = dependency_graph(env=env)
+    packages = dependency_graph(packages=DEFAULT_PACKAGES, env=env)
     closure_dirs = selected_workspace_dirs(packages)
     selected_files = [
         name for name in sources() if build_input(name, closure_dirs) and (ROOT / name).is_file()
@@ -300,7 +350,7 @@ def main():
     font_fallbacks = []
     license_fallbacks = []
     if ws is not None:
-        for core_dir in ("ethornell-rs", "livenyan"):
+        for core_dir in ("CrySirror", "ethornell-rs", "livenyan"):
             font_fallbacks.append(
                 ws / f"project/retrom-core/{core_dir}/dist/retrom-inputs/font/NotoSansSC.ttf"
             )
@@ -324,7 +374,8 @@ def main():
         license_fallbacks,
     )
 
-    run(
+    jobs = os.environ.get("CRYSIRROR_BUILD_JOBS") or os.environ.get("QLIE_BUILD_JOBS", "6")
+    build_cmd = [
         "cargo",
         "build",
         "--locked",
@@ -332,55 +383,58 @@ def main():
         "wasm-release",
         "--target",
         "wasm32-unknown-unknown",
-        "-p",
-        "crysirror-qlie-web",
         "-j",
-        os.environ.get("QLIE_BUILD_JOBS", "6"),
-        env=env,
-    )
+        jobs,
+    ]
+    for crate_name, _, _, _, _ in WASM_TARGETS:
+        build_cmd.extend(["-p", crate_name])
+    run(*build_cmd, env=env)
 
     bindgen = find_wasm_bindgen()
     bindgen_version = subprocess.check_output([bindgen, "--version"], env=env).decode().strip()
     if bindgen_version != EXPECTED_WASM_BINDGEN:
-        raise ValueError(f"QLIE_WASM_BINDGEN_VERSION_MISMATCH: {bindgen_version}")
-
-    pkg_dir = ROOT / "build/retrom/pkg"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    run(
-        bindgen,
-        str(ROOT / "target/wasm32-unknown-unknown/wasm-release/crysirror_qlie_web.wasm"),
-        "--target",
-        "web",
-        "--out-dir",
-        str(pkg_dir),
-        env=env,
-    )
+        raise ValueError(f"CRYSIRROR_WASM_BINDGEN_VERSION_MISMATCH: {bindgen_version}")
 
     wasm_opt = find_wasm_opt()
-    wasm_out = output / "qlie_bg.wasm"
-    opt_level = os.environ.get("QLIE_WASM_OPT_LEVEL", "-Oz")
-    run(
-        wasm_opt,
-        opt_level,
-        "--enable-bulk-memory",
-        "--enable-nontrapping-float-to-int",
-        "--enable-sign-ext",
-        "--enable-mutable-globals",
-        str(pkg_dir / "crysirror_qlie_web_bg.wasm"),
-        "-o",
-        str(wasm_out),
-        env=env,
+    opt_level = os.environ.get("CRYSIRROR_WASM_OPT_LEVEL") or os.environ.get(
+        "QLIE_WASM_OPT_LEVEL", "-Oz"
     )
-    wasm_size = wasm_out.stat().st_size
-    if wasm_size > MAX_WASM_BYTES:
-        raise ValueError(
-            f"QLIE_WASM_TOO_LARGE: {wasm_size} bytes > {MAX_WASM_BYTES} bytes (15 MiB gate)"
+
+    for _, lib_name, pkg_subdir, out_wasm_name, max_bytes in WASM_TARGETS:
+        pkg_dir = ROOT / "build/retrom" / pkg_subdir
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        run(
+            bindgen,
+            str(ROOT / f"target/wasm32-unknown-unknown/wasm-release/{lib_name}.wasm"),
+            "--target",
+            "web",
+            "--out-dir",
+            str(pkg_dir),
+            env=env,
         )
+        wasm_out = output / out_wasm_name
+        run(
+            wasm_opt,
+            opt_level,
+            "--enable-bulk-memory",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            str(pkg_dir / f"{lib_name}_bg.wasm"),
+            "-o",
+            str(wasm_out),
+            env=env,
+        )
+        wasm_size = wasm_out.stat().st_size
+        if wasm_size > max_bytes:
+            raise ValueError(
+                f"CRYSIRROR_WASM_TOO_LARGE({out_wasm_name}): {wasm_size} bytes > {max_bytes} bytes"
+            )
 
     run("npm", "test", "--prefix", "platform/retrom", env=env)
 
     esbuild = find_esbuild()
-    for entry, name in [("bridge.mjs", "qlie.mjs"), ("worker.mjs", "qlie-worker.mjs")]:
+    for entry, name, banner in JS_BUNDLES:
         run(
             esbuild,
             "platform/retrom/" + entry,
@@ -389,7 +443,7 @@ def main():
             "--target=es2022",
             "--legal-comments=inline",
             "--minify",
-            "--banner:js=/*! CrySirror QLIE Web Core: MPL-2.0; see LICENSE, THIRD-PARTY-NOTICES.md and crysirror-source.tar.gz. */",
+            f"--banner:js={banner}",
             f"--outfile={output / name}",
             env=env,
         )
@@ -403,18 +457,18 @@ def main():
     archive(output / "crysirror-source.tar.gz", packages, selected_files, rows_before)
 
     if tree_digest(selected_files) != source_sha:
-        raise ValueError("QLIE_SOURCE_CHANGED_DURING_BUILD")
+        raise ValueError("CRYSIRROR_SOURCE_CHANGED_DURING_BUILD")
 
     descriptor = {
         "schemaVersion": 1,
         "kind": "RETROM_CORE_CANDIDATE_V1",
-        "coreId": "qlie",
+        "coreId": "crysirror",
         "repository": "https://github.com/retrom-project/CrySirror",
         "branch": git("branch", "--show-current"),
         "commit": git("rev-parse", "HEAD"),
         "dirty": bool(git("status", "--porcelain")),
         "sourceTreeSha256": source_sha,
-        "adapterAbi": "qlie-host-v1",
+        "adapterAbi": "crysirror-host-v1",
         "files": [
             {"filename": p.name, "sizeBytes": p.stat().st_size, "sha256": digest(p)}
             for p in sorted(output.iterdir())

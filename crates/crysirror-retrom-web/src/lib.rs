@@ -304,7 +304,7 @@ pub fn register_runtime_fonts(
 
 pub fn normalize_text_encoding(raw: Option<&str>) -> String {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("sjis") | Some("shift_jis") | Some("cp932") => "sjis".into(),
+        Some("sjis") | Some("shift-jis") | Some("shift_jis") | Some("cp932") => "sjis".into(),
         Some("gbk") | Some("gb18030") | Some("cp936") => "gbk".into(),
         Some("utf8") | Some("utf-8") => "utf8".into(),
         _ => "auto".into(),

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Retrom N2System save policy.
-// Strictly classifies real progress save slots as `n2system-v1/slots/0001..9999.json`
+// Strictly classifies real progress save slots as `n2system-v1/slots/0001..9998.json`
 // containing valid UTF-8 JSON `{ "format": "n2system-slot", "schema": 1, "slot": N }`
-// matching the filename slot number (`1..=9999`, NEVER `0000`).
-// Treats `n2system-v1/common.json`, `common/val.npf`, and `WriteFile(...)` paths
-// as deferred global writes (`triggerSync: false`) to prevent sync storms.
+// matching the filename slot number (`1..=9998`, NEVER `0000` or transient auto-suspend `9999`).
+// Treats `n2system-v1/common.json`, `common/val.npf`, `n2system-v1/slots/9999.json`,
+// `thum.npf`, and `WriteFile(...)` paths as deferred global writes (`triggerSync: false`)
+// to prevent sync storms.
 
 import { SaveStoreBase, decodedMaximum, maximum } from "./save-store-base.mjs";
 
 export const SAVE_FORMAT = "n2system-save-files";
 export const N2SYSTEM_SLOT_PATH_RE =
-  /^n2system-v1\/slots\/(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})\.json$/u;
+  /^n2system-v1\/slots\/(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-8][0-9]{3}|9[0-8][0-9]{2}|99[0-8][0-9]|999[0-8])\.json$/u;
 
 const MIN_SLOT_BYTES = 24;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -20,7 +21,7 @@ export function parseN2SystemSlotNumber(path) {
   const match = N2SYSTEM_SLOT_PATH_RE.exec(path);
   if (!match) return null;
   const slot = Number.parseInt(match[1], 10);
-  return Number.isSafeInteger(slot) && slot >= 1 && slot <= 9999 ? slot : null;
+  return Number.isSafeInteger(slot) && slot >= 1 && slot <= 9998 ? slot : null;
 }
 
 export function isN2SystemSlotPath(path) {

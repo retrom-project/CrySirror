@@ -117,6 +117,7 @@ members = [
     "crates/crysirror-qlie",
     "crates/crysirror-retrom-web",
     "crates/crysirror-qlie-web",
+    "crates/crysirror-n2system-web",
     "crates/crysirror-minori",
     "crates/crysirror-entisgls",
     "crates/crysirror-sugarpot",

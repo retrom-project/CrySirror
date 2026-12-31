@@ -55,6 +55,7 @@ test("n2system syncPriority orders archives/PEs first, active overlays second, s
   assert.equal(syncPriority("nss/boot.map", overlays), 2);
   assert.equal(syncPriority("system/system.ini", overlays), 2);
   assert.equal(syncPriority("dx/op.wmv", overlays), 3);
+  assert.equal(syncPriority("dx/op.ngs", overlays), 3);
   assert.equal(syncPriority("cg/bg01.tga", overlays), 3);
   assert.equal(syncPriority("cg/tex01.dds", overlays), 3);
 
@@ -89,17 +90,20 @@ test("n2system syncPriority orders archives/PEs first, active overlays second, s
   ]);
 });
 
-test("n2system slot classifier validates exact slot path and JSON format/schema/slot", () => {
+test("n2system slot classifier validates exact slot path 0001..9998 and excludes transient slot 9999", () => {
   assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/0001.json"), 1);
-  assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/9999.json"), 9999);
+  assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/9998.json"), 9998);
+  assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/9999.json"), null);
   assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/0000.json"), null);
   assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/10000.json"), null);
   assert.equal(parseN2SystemSlotNumber("n2system-v1/slots/001.json"), null);
   assert.equal(isN2SystemSlotPath("n2system-v1/common.json"), false);
   assert.equal(isN2SystemSlotPath("common/val.npf"), false);
+  assert.equal(isN2SystemSlotPath("n2system-v1/0001/thum.npf"), false);
 
   assert.equal(isN2SystemSlotPayload("n2system-v1/slots/0001.json", makeSlotBytes(1)), true);
-  assert.equal(isN2SystemSlotPayload("n2system-v1/slots/0042.json", makeSlotBytes(42)), true);
+  assert.equal(isN2SystemSlotPayload("n2system-v1/slots/9998.json", makeSlotBytes(9998)), true);
+  assert.equal(isN2SystemSlotPayload("n2system-v1/slots/9999.json", makeSlotBytes(9999)), false);
 
   // Slot number mismatch, wrong schema/format, slot 0000, non-JSON, or truncated payload rejected.
   assert.equal(isN2SystemSlotPayload("n2system-v1/slots/0001.json", makeSlotBytes(2)), false);
@@ -128,9 +132,12 @@ test("n2system slot classifier validates exact slot path and JSON format/schema/
 test("N2SystemSaveStore prevents sync storms from common.json / val.npf / WriteFile and flushes cleanly on exit", () => {
   const store = new N2SystemSaveStore("n2-game-digest");
 
-  // Save(0) and WriteFile before any progress slot must NOT create progress or trigger sync.
+  // Save(0), transient auto-suspend Save(9999), thum.npf, and WriteFile before any
+  // real progress slot (0001..9998) must NOT create progress or trigger sync.
   store.write("n2system-v1/common.json", encoder.encode('{"flags":{"read":1}}'));
   store.write("common/val.npf", new Uint8Array([0x01, 0x02, 0x03]));
+  store.write("n2system-v1/slots/9999.json", makeSlotBytes(9999));
+  store.write("n2system-v1/0001/thum.npf", new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
   store.write("Config/User.cfg", encoder.encode("vol=80"));
   assert.equal(store.status().progress, false);
   assert.equal(store.status().changed, false);
@@ -150,15 +157,18 @@ test("N2SystemSaveStore prevents sync storms from common.json / val.npf / WriteF
     [
       "common/val.npf",
       "config/user.cfg",
+      "n2system-v1/0001/thum.npf",
       "n2system-v1/common.json",
       "n2system-v1/slots/0001.json",
+      "n2system-v1/slots/9999.json",
     ],
   );
   store.acknowledge(exp1.revision);
   assert.equal(store.status().changed, false);
 
-  // Repeated Save(0) / dialogue read-mark / config writes must NOT trigger mid-session sync.
+  // Repeated Save(0) / Save(9999) / dialogue read-mark / config writes must NOT trigger mid-session sync.
   store.write("n2system-v1/common.json", encoder.encode('{"flags":{"read":2}}'));
+  store.write("n2system-v1/slots/9999.json", makeSlotBytes(9999, { chapter: "ch02" }));
   store.write("common/val.npf", new Uint8Array([0x01, 0x02, 0x04]));
   store.write("config/user.cfg", encoder.encode("vol=75"));
   assert.equal(store.status().changed, false);

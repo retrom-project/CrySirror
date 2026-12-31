@@ -33,6 +33,7 @@ export function syncPriority(path, overlayRoots = []) {
   }
   // Tier 3: Loose media & fonts.
   if (
+    base.endsWith(".ngs") ||
     base.endsWith(".ogv") ||
     base.endsWith(".mpg") ||
     base.endsWith(".mpeg") ||
