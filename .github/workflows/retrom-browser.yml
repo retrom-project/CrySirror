@@ -44,7 +44,8 @@ jobs:
           npm exec --prefix platform/retrom -- playwright-core install --with-deps chromium
       - name: Static checks and unit tests
         run: |
-          cargo check --locked --target wasm32-unknown-unknown -p crysirror-qlie-web -p crysirror-n2system-web
+          cargo check --locked --target wasm32-unknown-unknown -p crysirror-qlie-web
+          cargo check --locked --target wasm32-unknown-unknown -p crysirror-n2system-web
           cargo test --locked -p crysirror-retrom-web --lib
           cargo test --locked -p crysirror-qlie --features runtime
           cargo test --locked -p crysirror-qlie-web --lib

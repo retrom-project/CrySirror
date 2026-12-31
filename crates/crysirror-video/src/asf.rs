@@ -177,6 +177,158 @@ pub fn decode_audio<R: Read + Seek>(
     }
     Ok(stats)
 }
+
+/// Incremental single-frame ASF/WMV video decoder for cooperative single-threaded hosts.
+pub struct FrameDecoder<R: Read + Seek> {
+    decoder: wmv_decoder::AsfWmv2Decoder<R>,
+    metadata: crate::VideoMetadata,
+}
+
+impl<R: Read + Seek> FrameDecoder<R> {
+    pub fn open(mut reader: R) -> Result<Self> {
+        let info = metadata(&mut reader)?;
+        let decoder =
+            wmv_decoder::AsfWmv2Decoder::open(reader).context("open engine WMV decoder")?;
+        let selected = decoder.video_stream_info();
+        let metadata = crate::VideoMetadata {
+            size: [selected.width, selected.height],
+            duration_ms: info.play_duration_ms,
+            frame_ms: None,
+        };
+        Ok(Self { decoder, metadata })
+    }
+
+    pub fn metadata(&self) -> crate::VideoMetadata {
+        self.metadata
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        let Some(f) = self
+            .decoder
+            .next_frame()
+            .context("decode engine WMV frame")?
+        else {
+            return Ok(None);
+        };
+        let (width, height) = (f.frame.width, f.frame.height);
+        crysirror_image::rgba_len(width, height)?;
+        Ok(Some(VideoFrame {
+            pts_ms: i64::from(f.pts_ms),
+            width,
+            height,
+            rgba: wmv_decoder::yuv420p_to_rgba_scaled(&f.frame, width, height),
+        }))
+    }
+}
+
+/// Incremental ASF/WMA audio-track decoder for cooperative single-threaded hosts.
+pub struct AudioDecoder<R: Read + Seek> {
+    decoder: wmv_decoder::AsfWmaDecoder<R>,
+    rate: u32,
+    channels: u16,
+}
+
+impl<R: Read + Seek> AudioDecoder<R> {
+    pub fn open(mut reader: R) -> Result<Option<Self>> {
+        let info = metadata(&mut reader)?;
+        if info.audio_streams.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            info.audio_streams
+                .iter()
+                .any(|a| supports_audio_tag(a.format_tag)),
+            "ASF audio codec unsupported (format tag 0x{:04x})",
+            info.audio_streams[0].format_tag
+        );
+        let decoder =
+            wmv_decoder::AsfWmaDecoder::open(reader).context("open engine WMA decoder")?;
+        let rate = decoder.sample_rate();
+        let channels = decoder.channels();
+        Ok(Some(Self {
+            decoder,
+            rate,
+            channels,
+        }))
+    }
+
+    pub fn info(&self) -> (u32, u16) {
+        (self.rate, self.channels)
+    }
+
+    pub fn next_chunk(&mut self) -> Result<Option<AudioChunk>> {
+        let Some(f) = self
+            .decoder
+            .next_frame()
+            .context("decode engine WMA frame")?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            f.frame.samples.len() <= 1024 * 1024
+                && f.frame.samples.len() % usize::from(self.channels) == 0,
+            "WMA decoded block budget/alignment"
+        );
+        ensure!(
+            f.frame
+                .samples
+                .iter()
+                .all(|x| x.is_finite() && (-16.0..=16.0).contains(x)),
+            "WMA invalid PCM"
+        );
+        Ok(Some(AudioChunk {
+            pts_ms: i64::from(f.pts_ms),
+            sample_rate: self.rate,
+            channels: self.channels,
+            samples: f.frame.samples,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_asf_decoders_match_bulk_decode_video_and_audio() {
+        let video_only = include_bytes!("../tests/fixtures/red_blue.wmv");
+        let mut expected = Vec::new();
+        decode_video(std::io::Cursor::new(video_only.as_slice()), || false, |f| {
+            expected.push(f);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!expected.is_empty());
+
+        let mut vdec = FrameDecoder::open(std::io::Cursor::new(video_only.as_slice())).unwrap();
+        assert_eq!(vdec.metadata().size, [expected[0].width, expected[0].height]);
+        let mut actual = Vec::new();
+        while let Some(frame) = vdec.next_frame().unwrap() {
+            actual.push(frame);
+        }
+        assert_eq!(actual, expected);
+        assert!(
+            AudioDecoder::open(std::io::Cursor::new(video_only.as_slice()))
+                .unwrap()
+                .is_none()
+        );
+
+        let av_bytes = include_bytes!("../tests/fixtures/wmv_wma.asf");
+        let mut adec = AudioDecoder::open(std::io::Cursor::new(av_bytes.as_slice()))
+            .unwrap()
+            .expect("wmv_wma.asf must expose a WMA audio track");
+        let (rate, channels) = adec.info();
+        assert!((8000..=192_000).contains(&rate));
+        assert!((1..=8).contains(&channels));
+        let mut total_samples = 0usize;
+        while let Some(chunk) = adec.next_chunk().unwrap() {
+            assert_eq!(chunk.sample_rate, rate);
+            assert_eq!(chunk.channels, channels);
+            total_samples += chunk.samples.len();
+        }
+        assert!(total_samples > 0, "wmv_wma.asf must yield audio samples");
+    }
+}
 }
 #[cfg(feature = "wmv")]
 pub use imp::*;

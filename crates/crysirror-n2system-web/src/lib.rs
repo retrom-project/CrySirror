@@ -45,7 +45,11 @@ mod web_engine {
 
     impl WebEngineHooks for N2SystemHooks {
         const CORE_ID: &'static str = "n2system";
-        const SAVE_CAPTURE_SURFACE: Option<u32> = None;
+        // Capture full-resolution pre-interrupt gameplay snapshots (`surface: 0`
+        // from `Save(slot > 0)`'s `begin_prefix_capture`) so uploaded Retrom
+        // platform save screenshots show gameplay rather than the Save UI or
+        // transient QuickSave toast overlays.
+        const SAVE_CAPTURE_SURFACE: Option<u32> = Some(0);
 
         fn extra_diagnostics(
             &self,

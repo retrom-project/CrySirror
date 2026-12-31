@@ -978,3 +978,81 @@ test("rejects malformed N2System textHook fail-fast with N2SYSTEM_TEXT_HOOK_INVA
     await page.close();
   }
 });
+
+test("decodes MPEG-1 PS CreateMovie video + audio natively on wasm32 inside N2System worker", async () => {
+  const mpgPath = path.resolve(
+    import.meta.dirname,
+    "../../../crates/crysirror-video/tests/fixtures/media_av.mpg",
+  );
+  const mpgBytes = await readFile(mpgPath);
+  const bootNss = [
+    "chapter main {",
+    '  CreateColor("BG", 10, 0, 0, 320, 240, "#000000");',
+    '  CreateMovie("MV", 100, 0, 0, true, false, "movie/media_av.mpg");',
+    '  Fade("MV", 0, 1000, null, true);',
+    "  while (true) {",
+    "    Wait(50);",
+    "  }",
+    "}",
+    "",
+  ].join("\r\n");
+  const systemIni = "[script]\r\nstart=nss/0_boot.nss\r\n";
+  const nssNpa = buildSyntheticNpa([["0_boot.nss", bootNss]], 23, 29);
+  const sysNpa = buildSyntheticNpa([["system.ini", systemIni]], 31, 37);
+  const fixtureFiles = [
+    { path: "nss.npa", base64: Buffer.from(nssNpa).toString("base64") },
+    { path: "system.npa", base64: Buffer.from(sysNpa).toString("base64") },
+    { path: "movie/media_av.mpg", base64: Buffer.from(mpgBytes).toString("base64") },
+  ];
+
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const webgpuMonitor = await attachCdpWebGpuErrorMonitor(page);
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const res = await page.evaluate(async (files) => {
+      const { create } = await import("/release/n2system.mjs");
+      const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bytesMap = new Map(files.map((f) => [f.path, fromB64(f.base64)]));
+      const failures = [];
+      const instance = await create({
+        canvas: document.getElementById("screen"),
+        files: files.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length })),
+        readFile: async (p, o, l) => bytesMap.get(p).slice(o, o + l),
+        workerURL: "/release/n2system-worker.mjs",
+        wasmURL: "/release/n2system_bg.wasm",
+        audioWorkletURL: "/release/audio-worklet.mjs",
+        fontURL: "/release/font.ttf",
+        identity: "browser-boot-n2system-mpeg",
+        onFailure: (err) => failures.push(String(err)),
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      const diagnostics = await instance.refreshDiagnostics();
+      const frames = instance.frames();
+      const shot = await instance.screenshot();
+      await instance.close();
+      return {
+        failures,
+        diagnostics,
+        frames,
+        shotSize: shot?.size ?? 0,
+      };
+    }, fixtureFiles);
+
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(webgpuMonitor.errors, []);
+    assert.deepEqual(res.failures, []);
+    assert.equal(res.diagnostics?.vmError ?? null, null);
+    assert.ok(
+      (res.diagnostics?.vmEntities ?? 0) >= 2,
+      `expected CreateMovie entity to remain live (not failed/cleaned), got vmEntities=${res.diagnostics?.vmEntities}`,
+    );
+    assert.ok(res.frames >= 2, `expected presented frames >= 2, got ${res.frames}`);
+    assert.ok(res.shotSize > 100, `expected non-empty movie PNG screenshot, got ${res.shotSize}`);
+  } finally {
+    await webgpuMonitor.close();
+    await page.close();
+  }
+});

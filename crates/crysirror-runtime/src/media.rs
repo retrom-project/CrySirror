@@ -983,13 +983,61 @@ enum WasmVideoDecoder {
         movie: imoavi::Movie<AssetCursor>,
         next: u32,
     },
+    #[cfg(feature = "video-wmv")]
+    Asf(asf::FrameDecoder<AssetCursor>),
+    #[cfg(feature = "video-mpeg")]
+    Mpeg(mpeg::FrameDecoder<AssetCursor>),
     #[allow(dead_code)]
     Empty,
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "video-theora"))]
-struct StreamingVorbis {
-    decoder: theora::AudioDecoder<AssetCursor>,
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")
+))]
+enum WasmStreamingAudioDecoder {
+    #[cfg(feature = "video-theora")]
+    Vorbis(theora::AudioDecoder<AssetCursor>),
+    #[cfg(feature = "video-mpeg")]
+    Mpeg(mpeg::AudioDecoder<AssetCursor>),
+    #[cfg(feature = "video-wmv")]
+    Wma(asf::AudioDecoder<AssetCursor>),
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")
+))]
+impl WasmStreamingAudioDecoder {
+    fn info(&self) -> (u32, u16) {
+        match self {
+            #[cfg(feature = "video-theora")]
+            Self::Vorbis(dec) => dec.info(),
+            #[cfg(feature = "video-mpeg")]
+            Self::Mpeg(dec) => dec.info(),
+            #[cfg(feature = "video-wmv")]
+            Self::Wma(dec) => dec.info(),
+        }
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<crysirror_video::asf::AudioChunk>> {
+        match self {
+            #[cfg(feature = "video-theora")]
+            Self::Vorbis(dec) => dec.next_chunk(),
+            #[cfg(feature = "video-mpeg")]
+            Self::Mpeg(dec) => dec.next_chunk(),
+            #[cfg(feature = "video-wmv")]
+            Self::Wma(dec) => dec.next_chunk(),
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")
+))]
+struct StreamingAudio {
+    decoder: WasmStreamingAudioDecoder,
     sample_rate: u32,
     channels: usize,
     first_pts_ms: Option<i64>,
@@ -1003,17 +1051,20 @@ struct StreamingVorbis {
     stopped_at_eof: bool,
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "video-theora"))]
-impl StreamingVorbis {
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")
+))]
+impl StreamingAudio {
     fn new(
-        decoder: theora::AudioDecoder<AssetCursor>,
+        decoder: WasmStreamingAudioDecoder,
         seek_ms: u64,
         audio_budget: &Arc<ByteBudget>,
     ) -> Result<Self> {
         let (sample_rate, channels) = decoder.info();
         ensure!(
             (8000..=192_000).contains(&sample_rate) && (1..=8).contains(&channels),
-            "streaming Vorbis PCM format"
+            "streaming audio PCM format"
         );
         // 6-second stereo ring (~2.1 MiB at 44.1 kHz): 0.5s lead-in, 2.5s
         // lookahead target, >3s margin behind the play cursor.
@@ -1310,8 +1361,8 @@ impl StreamingVorbis {
 
 #[cfg(target_arch = "wasm32")]
 enum WasmAudioDecoder {
-    #[cfg(feature = "video-theora")]
-    Vorbis(StreamingVorbis),
+    #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
+    Streaming(StreamingAudio),
     Ready(Option<AudioTrack>),
 }
 
@@ -1320,8 +1371,8 @@ struct Workers {
     indexed: Option<cadence::Delivery>,
     video_decoder: Option<WasmVideoDecoder>,
     audio_decoder: Option<WasmAudioDecoder>,
-    #[cfg(feature = "video-theora")]
-    streaming_audio: Option<StreamingVorbis>,
+    #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
+    streaming_audio: Option<StreamingAudio>,
     packed_alpha: bool,
     side_alpha: bool,
     decoded_this_tick: usize,
@@ -1412,6 +1463,12 @@ impl Workers {
                 };
                 return Ok(WasmVideoDecoder::ImoAvi { movie, next });
             }
+            #[cfg(feature = "video-wmv")]
+            if asf::is_asf(&mut reader)? {
+                let dec = asf::FrameDecoder::open(reader)?;
+                publish_meta(dec.metadata())?;
+                return Ok(WasmVideoDecoder::Asf(dec));
+            }
             #[cfg(feature = "video-theora")]
             if theora::is_input(&mut reader)? {
                 let mut magic = [0; 4];
@@ -1421,6 +1478,14 @@ impl Workers {
                 let dec = theora::FrameDecoder::open(reader)?;
                 publish_meta(dec.metadata())?;
                 return Ok(WasmVideoDecoder::Theora(dec));
+            }
+            #[cfg(feature = "video-mpeg")]
+            if mpeg::is_input(&mut reader)? {
+                let dec = mpeg::FrameDecoder::open(reader)?;
+                if let Some(meta) = dec.metadata() {
+                    publish_meta(meta)?;
+                }
+                return Ok(WasmVideoDecoder::Mpeg(dec));
             }
             anyhow::bail!("unsupported video container in this wasm32 build")
         })();
@@ -1450,8 +1515,8 @@ impl Workers {
                     if let Some((offset, length)) = mgv::Layout::read(&mut reader)?.audio {
                         let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
                         if let Some(decoder) = theora::AudioDecoder::open(AssetCursor::new(range)?)? {
-                            return Ok(WasmAudioDecoder::Vorbis(StreamingVorbis::new(
-                                decoder,
+                            return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                                WasmStreamingAudioDecoder::Vorbis(decoder),
                                 seek_ms,
                                 &audio_budget,
                             )?));
@@ -1459,11 +1524,33 @@ impl Workers {
                     }
                     return Ok(WasmAudioDecoder::Ready(None));
                 }
+                #[cfg(feature = "video-wmv")]
+                if asf::is_asf(&mut reader)? {
+                    if let Some(decoder) = asf::AudioDecoder::open(reader)? {
+                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                            WasmStreamingAudioDecoder::Wma(decoder),
+                            seek_ms,
+                            &audio_budget,
+                        )?));
+                    }
+                    return Ok(WasmAudioDecoder::Ready(None));
+                }
                 #[cfg(feature = "video-theora")]
                 if theora::is_input(&mut reader)? {
                     if let Some(decoder) = theora::AudioDecoder::open(reader)? {
-                        return Ok(WasmAudioDecoder::Vorbis(StreamingVorbis::new(
-                            decoder,
+                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                            WasmStreamingAudioDecoder::Vorbis(decoder),
+                            seek_ms,
+                            &audio_budget,
+                        )?));
+                    }
+                    return Ok(WasmAudioDecoder::Ready(None));
+                }
+                #[cfg(feature = "video-mpeg")]
+                if mpeg::is_input(&mut reader)? {
+                    if let Some(decoder) = mpeg::AudioDecoder::open(reader)? {
+                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                            WasmStreamingAudioDecoder::Mpeg(decoder),
                             seek_ms,
                             &audio_budget,
                         )?));
@@ -1484,7 +1571,7 @@ impl Workers {
             indexed: None,
             video_decoder,
             audio_decoder,
-            #[cfg(feature = "video-theora")]
+            #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
             streaming_audio: None,
             packed_alpha,
             side_alpha,
@@ -1520,11 +1607,11 @@ impl Workers {
     }
 
     fn has_streaming_audio(&self) -> bool {
-        #[cfg(feature = "video-theora")]
+        #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
         {
             self.streaming_audio.is_some()
         }
-        #[cfg(not(feature = "video-theora"))]
+        #[cfg(not(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")))]
         {
             false
         }
@@ -1542,7 +1629,7 @@ impl Workers {
         first_video_pts_ms: Option<i64>,
         out: &mut Vec<MediaAudioUpdate>,
     ) -> bool {
-        #[cfg(feature = "video-theora")]
+        #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
         if let Some(stream) = &mut self.streaming_audio {
             return stream.start_ring(
                 client,
@@ -1556,7 +1643,7 @@ impl Workers {
                 &self.journal,
             );
         }
-        #[cfg(not(feature = "video-theora"))]
+        #[cfg(not(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")))]
         let _ = (client, channel, gain, pcm16_gain, voice_rate, elapsed_ms, first_video_pts_ms, out);
         false
     }
@@ -1570,7 +1657,7 @@ impl Workers {
         out: &mut Vec<MediaAudioUpdate>,
         audio_sent: &mut bool,
     ) {
-        #[cfg(feature = "video-theora")]
+        #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
         if let Some(stream) = &mut self.streaming_audio {
             stream.pump(
                 client,
@@ -1582,16 +1669,16 @@ impl Workers {
                 &self.journal,
             );
         }
-        #[cfg(not(feature = "video-theora"))]
+        #[cfg(not(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")))]
         let _ = (client, channel, elapsed_ms, first_video_pts_ms, out, audio_sent);
     }
 
     fn streaming_audio_end_ms(&self, first_video_pts_ms: i64) -> u64 {
-        #[cfg(feature = "video-theora")]
+        #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
         if let Some(stream) = &self.streaming_audio {
             return stream.end_ms(first_video_pts_ms);
         }
-        #[cfg(not(feature = "video-theora"))]
+        #[cfg(not(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv")))]
         let _ = first_video_pts_ms;
         0
     }
@@ -1606,11 +1693,11 @@ impl Workers {
                     None
                 }
             }
-            #[cfg(feature = "video-theora")]
-            WasmAudioDecoder::Vorbis(stream) => match stream.prepare_lead_in() {
+            #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
+            WasmAudioDecoder::Streaming(stream) => match stream.prepare_lead_in() {
                 Ok(false) => Some(Err(TryRecvError::Empty)),
                 Ok(true) => {
-                    let Some(WasmAudioDecoder::Vorbis(stream)) = self.audio_decoder.take() else {
+                    let Some(WasmAudioDecoder::Streaming(stream)) = self.audio_decoder.take() else {
                         return Some(Ok(None));
                     };
                     if stream.written_frames > 0 {
@@ -1648,6 +1735,10 @@ impl Workers {
                 *next = next.saturating_add(1);
                 movie.decode_frame(idx, || false)
             }
+            #[cfg(feature = "video-wmv")]
+            WasmVideoDecoder::Asf(dec) => dec.next_frame(),
+            #[cfg(feature = "video-mpeg")]
+            WasmVideoDecoder::Mpeg(dec) => dec.next_frame(),
             WasmVideoDecoder::Empty => Ok(None),
         };
         self.decode_budget_spent += decode_start.elapsed();

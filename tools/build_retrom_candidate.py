@@ -375,20 +375,24 @@ def main():
     )
 
     jobs = os.environ.get("CRYSIRROR_BUILD_JOBS") or os.environ.get("QLIE_BUILD_JOBS", "6")
-    build_cmd = [
-        "cargo",
-        "build",
-        "--locked",
-        "--profile",
-        "wasm-release",
-        "--target",
-        "wasm32-unknown-unknown",
-        "-j",
-        jobs,
-    ]
+    # Build each web target in its own Cargo invocation so workspace feature
+    # unification never leaks one engine's optional codecs/formats (e.g.
+    # n2system's video-mpeg/video-wmv/tga/dds/mp3) into another target's WASM.
     for crate_name, _, _, _, _ in WASM_TARGETS:
-        build_cmd.extend(["-p", crate_name])
-    run(*build_cmd, env=env)
+        run(
+            "cargo",
+            "build",
+            "--locked",
+            "--profile",
+            "wasm-release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-j",
+            jobs,
+            "-p",
+            crate_name,
+            env=env,
+        )
 
     bindgen = find_wasm_bindgen()
     bindgen_version = subprocess.check_output([bindgen, "--version"], env=env).decode().strip()
