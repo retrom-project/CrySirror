@@ -596,7 +596,7 @@ pub fn detect_and_mount(
 
     // Determine whether host CJK font priority should keep `"default"` (overlay font
     // or bundled Pan-CJK SC `font.ttf`) ahead of game-bundled JP-only OTF faces
-    // (such as Totono's `fot-newrodinpro-l.otf` which lacks Simplified Chinese glyphs).
+    // that lack Simplified Chinese glyphs.
     let is_chinese_content = text_encoding == "gbk"
         || text_encoding == "utf8"
         || has_simplified_chinese_font_hint(ini.font_face.as_deref())

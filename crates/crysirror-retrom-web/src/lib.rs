@@ -680,4 +680,122 @@ mod tests {
         assert!(y > 0.95 && y < 1.0);
         assert!((soft_limit_sample(-1.5) + y).abs() < 1e-6);
     }
+
+    #[test]
+    fn archive_metadata_and_list_perform_zero_payload_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingArchive {
+            entries: Vec<ArchiveEntry>,
+            payloads: Vec<Arc<[u8]>>,
+            open_calls: Arc<AtomicUsize>,
+        }
+        impl Archive for CountingArchive {
+            fn entries(&self) -> &[ArchiveEntry] {
+                &self.entries
+            }
+            fn open(&self, id: u32, _cx: &DecodeContext) -> anyhow::Result<Arc<dyn AssetReader>> {
+                self.open_calls.fetch_add(1, Ordering::SeqCst);
+                let data = self
+                    .payloads
+                    .get(id as usize)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing entry {id}"))?;
+                Ok(Arc::new(MemoryAssetReader(data)))
+            }
+        }
+
+        let make_counting_mount = |files: &[(&str, &[u8])], counter: Arc<AtomicUsize>| {
+            let mut entries = Vec::with_capacity(files.len());
+            let mut payloads = Vec::with_capacity(files.len());
+            for (idx, &(path, data)) in files.iter().enumerate() {
+                entries.push(ArchiveEntry {
+                    id: idx as u32,
+                    path: path.to_owned(),
+                    size: data.len() as u64,
+                    stored_size: data.len() as u64,
+                    metadata: serde_json::Value::Null,
+                });
+                payloads.push(Arc::from(data));
+            }
+            let cx = DecodeContext::new(ClientId(1));
+            Arc::new(
+                ArchiveMount::new(
+                    Box::new(CountingArchive {
+                        entries,
+                        payloads,
+                        open_calls: counter,
+                    }),
+                    cx,
+                )
+                .unwrap(),
+            )
+        };
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let voice_mount = make_counting_mount(
+            &[
+                ("ch01/0001.ogg", b"OGG-VOICE-DATA-1"),
+                ("ch01/0002.ogg", b"OGG-VOICE-DATA-22"),
+                ("ch02/0003.ogg", b"OGG-VOICE-DATA-333"),
+            ],
+            open_calls.clone(),
+        );
+        let root_mount = make_counting_mount(
+            &[("system/system.ini", b"[system]\r\nwidth=1280\r\n")],
+            open_calls.clone(),
+        );
+
+        let storage = WebClientStorage::new(
+            vec![
+                AssetLayer::archive_at("voice.npa".into(), "voice", voice_mount, true),
+                AssetLayer::archive("root.pak".into(), root_mount),
+            ],
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        // Simulate a full recursive `catalog()` walk (`list` + `metadata` + `exists`).
+        assert_eq!(storage.list(Mount::Asset, "").unwrap(), vec!["system", "voice"]);
+        assert_eq!(storage.list(Mount::Asset, "voice").unwrap(), vec!["ch01", "ch02"]);
+        assert_eq!(
+            storage.list(Mount::Asset, "voice/ch01").unwrap(),
+            vec!["0001.ogg", "0002.ogg"]
+        );
+        assert!(storage.metadata(Mount::Asset, "").unwrap().unwrap().is_directory);
+        assert!(storage.metadata(Mount::Asset, "voice").unwrap().unwrap().is_directory);
+        assert!(storage.metadata(Mount::Asset, "voice/ch01").unwrap().unwrap().is_directory);
+        assert!(storage.metadata(Mount::Asset, "voice/ch03").unwrap().is_none());
+
+        let m1 = storage.metadata(Mount::Asset, "voice/ch01/0001.ogg").unwrap().unwrap();
+        assert!(!m1.is_directory);
+        assert_eq!(m1.size, Some(16));
+
+        let m2 = storage.metadata(Mount::Asset, "VOICE/CH01/0002.OGG").unwrap().unwrap();
+        assert!(!m2.is_directory);
+        assert_eq!(m2.size, Some(17));
+
+        let m3 = storage.metadata(Mount::Asset, "system/system.ini").unwrap().unwrap();
+        assert!(!m3.is_directory);
+        assert_eq!(m3.size, Some(22));
+
+        assert!(storage.exists(&VfsPath::new(Mount::Asset, "voice/ch02/0003.ogg").unwrap()));
+
+        // Regression check for D-06: zero archive entries opened during metadata/list walk!
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            0,
+            "metadata()/list()/exists() must never open or decode archive payloads"
+        );
+
+        // Actual reads still open and decode the requested entry normally.
+        assert_eq!(
+            storage
+                .read(&VfsPath::new(Mount::Asset, "voice/ch01/0001.ogg").unwrap())
+                .unwrap(),
+            b"OGG-VOICE-DATA-1"
+        );
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+    }
 }

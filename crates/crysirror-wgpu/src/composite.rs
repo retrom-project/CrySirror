@@ -905,7 +905,7 @@ impl Renderer {
             }
         }
         let mut ready = true;
-        let mut pins = Vec::new();
+        let mut loaded = Vec::new();
         for name in names {
             // Immutable worker images have no encoded file at this logical
             // name. Resolve the actual scoped catalog entry; the capture's
@@ -949,16 +949,31 @@ impl Renderer {
                     ensure!(pinned == hash, "snapshot image changed on disk: {name}");
                 }
             }
-            // Preflight every dependency before rasterization. In nonblocking
-            // mode None means pending, never a successful blank snapshot.
+            // Preflight every dependency before acquiring any lease. In
+            // nonblocking mode, calling `assets.lease()` while an image is
+            // still `Loading` marks `leased = true`; dropping the temporary
+            // pin vector on `Ok(None)` would then let `collect_unused()` evict
+            // the in-flight entry on the very next tick, livelocking snapshots.
+            // Keep decoded `Arc<ImageSurface>` handles alive across this loop
+            // so a tight prepared budget cannot evict earlier ready images
+            // before leases are acquired.
+            match assets.image_for(ClientId(owner), name)? {
+                Some(image) => loaded.push((name, image)),
+                None => ready = false,
+            }
+        }
+        if !ready {
+            return Ok(None);
+        }
+        let mut pins = Vec::with_capacity(loaded.len());
+        for (name, _image) in &loaded {
             pins.push(assets.lease(
                 ClientId(owner),
                 name,
                 crysirror_runtime::assets::AssetKind::Image,
             )?);
-            ready &= assets.image_for(ClientId(owner), name)?.is_some();
         }
-        Ok(ready.then_some(pins))
+        Ok(Some(pins))
     }
 
     pub(super) fn prepare_snapshots(&mut self, assets: &mut Assets) -> Result<()> {
@@ -1424,5 +1439,189 @@ mod published_snapshot_tests {
             assert!(Renderer::snapshot_dependencies(&mut hashes,assets,2,&layers).is_err());Ok(())
         }).unwrap();
         assert!(rt.assets.surface(ClientId(1),path).is_none());
+    }
+
+    #[test]
+    fn snapshot_preflight_nonblocking_pending_image_is_not_leased_or_evicted() {
+        use crysirror_core::{
+            path::{Mount, VfsPath},
+            service::ClientStorage,
+        };
+        use std::sync::{
+            Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct GatedContainerStorage {
+            png: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+            state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl ClientStorage for GatedContainerStorage {
+            fn served_by_container(&self, path: &VfsPath) -> bool {
+                path.mount() == Mount::Asset && path.relative() == "bg.png"
+            }
+            fn serving_container(&self, path: &VfsPath) -> Option<(String, String)> {
+                self.served_by_container(path)
+                    .then(|| ("cg.npa".into(), String::new()))
+            }
+            fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                if path.mount() != Mount::Asset || path.relative() != "bg.png" {
+                    return Err(crysirror_core::Error::NotFound);
+                }
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                let (lock, cvar) = &*self.state;
+                let mut guard = lock.lock().unwrap();
+                guard.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !guard.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+                    guard = g;
+                }
+                Ok(self.png.clone())
+            }
+            fn write_atomic(&self, _path: &VfsPath, _data: &[u8]) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn remove(&self, _path: &VfsPath) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn list(&self, mount: Mount, dir: &str) -> crysirror_core::Result<Vec<String>> {
+                if mount == Mount::Asset && dir.is_empty() {
+                    Ok(vec!["bg.png".into()])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn exists(&self, path: &VfsPath) -> bool {
+                path.mount() == Mount::Asset && path.relative() == "bg.png"
+            }
+        }
+
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder;
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&img, 2, 2, image::ColorType::Rgba8)
+                .unwrap();
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let storage: Arc<dyn ClientStorage> = Arc::new(GatedContainerStorage {
+            png,
+            reads: reads.clone(),
+            state: state.clone(),
+        });
+
+        let project: crysirror_runtime::Project = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "name": "nonblocking snapshot preflight",
+            "content_revision": "1",
+            "assets": "game",
+            "canvas": [4, 4],
+            "clients": [{
+                "name": "one",
+                "adapter": "crysirror-script-v1",
+                "game": "authored"
+            }]
+        }))
+        .unwrap();
+        let mut rt = crysirror_runtime::Runtime::with_storage(
+            project,
+            storage.clone(),
+            std::collections::BTreeMap::from([(ClientId(1), storage)]),
+            Default::default(),
+        )
+        .unwrap();
+        rt.assets.set_nonblocking(true);
+
+        let layers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1,
+                "rect": [0, 0, 4, 4],
+                "paint": { "kind": "image", "asset": "bg.png" }
+            }))
+            .unwrap(),
+        ];
+        let mut hashes = Default::default();
+
+        // First nonblocking preflight starts background decode and returns None.
+        assert!(
+            Renderer::snapshot_dependencies(&mut hashes, &mut rt.assets, 1, &layers)
+                .unwrap()
+                .is_none(),
+            "pending image must return None in nonblocking mode"
+        );
+
+        // Wait until the background IO worker is actively reading `bg.png`.
+        {
+            let (lock, cvar) = &*state;
+            let mut guard = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !guard.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "background image decode did not start");
+                let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+                guard = g;
+            }
+        }
+
+        // Regression check for D-05: pending dependency must NOT be marked
+        // `leased = true`, so `collect_unused()` must evict 0 entries.
+        assert_eq!(
+            rt.assets.collect_unused(),
+            0,
+            "in-flight snapshot dependency must not be leased or evicted while Loading"
+        );
+        // Repeated frame polls while still loading must also avoid eviction.
+        assert!(
+            Renderer::snapshot_dependencies(&mut hashes, &mut rt.assets, 1, &layers)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rt.assets.collect_unused(), 0);
+
+        // Unblock background read and wait for decode to become Ready.
+        {
+            let (lock, cvar) = &*state;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pins = loop {
+            rt.assets.poll_tasks();
+            if let Some(pins) =
+                Renderer::snapshot_dependencies(&mut hashes, &mut rt.assets, 1, &layers).unwrap()
+            {
+                break pins;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for snapshot image decode");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(pins.len(), 1, "ready dependency must acquire one AssetLease");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "image must be decoded exactly once without eviction/restart livelock"
+        );
+        assert_eq!(
+            rt.assets.collect_unused(),
+            0,
+            "held snapshot lease must keep decoded dependency pinned"
+        );
+        drop(pins);
+        assert_eq!(
+            rt.assets.collect_unused(),
+            1,
+            "dropping snapshot lease must allow collect_unused to reclaim the decoded image"
+        );
     }
 }

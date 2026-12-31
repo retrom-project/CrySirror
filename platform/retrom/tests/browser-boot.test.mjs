@@ -356,7 +356,7 @@ let baseUrl;
 let browser;
 
 before(async () => {
-  assert.ok(releaseDir, "QLIE_RELEASE_DIR must point to a built candidate/release directory");
+  assert.ok(releaseDir, "CRYSIRROR_RELEASE_DIR / QLIE_RELEASE_DIR must point to a built candidate/release directory");
   server = http.createServer(async (req, res) => {
     const urlPath = (req.url || "/").split("?")[0];
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");

@@ -241,8 +241,8 @@ pub enum AssetLayer {
         source: String,
         mount_prefix: String,
         mount: Arc<ArchiveMount>,
-        /// Maps lowercase logical path -> `(logical_original_case, archive_entry_path)`.
-        by_lower: BTreeMap<String, (String, String)>,
+        /// Maps lowercase logical path -> `(logical_original_case, archive_entry_path, uncompressed_size)`.
+        by_lower: BTreeMap<String, (String, String, u64)>,
     },
 }
 
@@ -318,7 +318,7 @@ impl AssetLayer {
             };
             by_lower
                 .entry(logical.to_ascii_lowercase())
-                .or_insert((logical, entry_norm));
+                .or_insert((logical, entry_norm, entry.size));
         }
         Self::Archive {
             source,
@@ -355,7 +355,7 @@ impl AssetLayer {
                 } else {
                     by_lower
                         .get(&rel.to_ascii_lowercase())
-                        .map(|(_, entry_path)| entry_path.as_str())
+                        .map(|(_, entry_path, _)| entry_path.as_str())
                 }
             }
         }
@@ -398,22 +398,75 @@ impl AssetLayer {
     }
 
     fn metadata(&self, rel: &str) -> Result<Option<StorageMetadata>> {
-        if let Some(actual) = self.resolve_exact(rel) {
-            let size = match self {
-                Self::Virtual { files, .. } => files.get(actual).map(|b| b.len() as u64),
-                Self::Loose { files, .. } => files.get(actual).map(|h| h.size),
-                Self::Archive { mount, .. } => mount
-                    .open_entry(actual)
-                    .ok()
-                    .and_then(|r| r.len().ok()),
-            };
-            return Ok(Some(StorageMetadata {
-                is_directory: false,
-                size,
-                created_ms: None,
-                modified_ms: None,
-                accessed_ms: None,
-            }));
+        match self {
+            Self::Virtual { files, by_lower } => {
+                let size = files
+                    .get(rel)
+                    .or_else(|| {
+                        by_lower
+                            .get(&rel.to_ascii_lowercase())
+                            .and_then(|k| files.get(k))
+                    })
+                    .map(|b| b.len() as u64);
+                if let Some(size) = size {
+                    return Ok(Some(StorageMetadata {
+                        is_directory: false,
+                        size: Some(size),
+                        created_ms: None,
+                        modified_ms: None,
+                        accessed_ms: None,
+                    }));
+                }
+            }
+            Self::Loose { files, by_lower } => {
+                let size = files
+                    .get(rel)
+                    .or_else(|| {
+                        by_lower
+                            .get(&rel.to_ascii_lowercase())
+                            .and_then(|k| files.get(k))
+                    })
+                    .map(|h| h.size);
+                if let Some(size) = size {
+                    return Ok(Some(StorageMetadata {
+                        is_directory: false,
+                        size: Some(size),
+                        created_ms: None,
+                        modified_ms: None,
+                        accessed_ms: None,
+                    }));
+                }
+            }
+            Self::Archive {
+                mount_prefix,
+                mount,
+                by_lower,
+                ..
+            } => {
+                // Serve archive metadata strictly from the mounted TOC index
+                // (`entry.size`) with zero `open_entry` / payload reads:
+                // encrypted/compressed archives (`EntryPlan::Decode`, e.g. NPA)
+                // decode the entire entry on `open_entry`, which would stream
+                // gigabytes over HTTP range reads during `catalog()` walks.
+                if let Some((_, _, size)) = by_lower.get(&rel.to_ascii_lowercase()) {
+                    return Ok(Some(StorageMetadata {
+                        is_directory: false,
+                        size: Some(*size),
+                        created_ms: None,
+                        modified_ms: None,
+                        accessed_ms: None,
+                    }));
+                }
+                if mount_prefix.is_empty() && mount.exists(rel) {
+                    return Ok(Some(StorageMetadata {
+                        is_directory: false,
+                        size: None,
+                        created_ms: None,
+                        modified_ms: None,
+                        accessed_ms: None,
+                    }));
+                }
+            }
         }
         // Check if it is a directory prefix in this layer.
         if rel.is_empty() {
@@ -427,10 +480,14 @@ impl AssetLayer {
         }
         let prefix = format!("{}/", rel.to_ascii_lowercase());
         let is_dir = match self {
-            Self::Virtual { by_lower, .. } | Self::Loose { by_lower, .. } => {
-                by_lower.keys().any(|k| k.starts_with(&prefix))
-            }
-            Self::Archive { by_lower, .. } => by_lower.keys().any(|k| k.starts_with(&prefix)),
+            Self::Virtual { by_lower, .. } | Self::Loose { by_lower, .. } => by_lower
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix)),
+            Self::Archive { by_lower, .. } => by_lower
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix)),
         };
         Ok(is_dir.then_some(StorageMetadata {
             is_directory: true,
@@ -468,12 +525,18 @@ impl AssetLayer {
         };
         match self {
             Self::Virtual { by_lower, .. } | Self::Loose { by_lower, .. } => {
-                for (lower, orig) in by_lower {
+                for (lower, orig) in by_lower
+                    .range(prefix.clone()..)
+                    .take_while(|(lower, _)| lower.starts_with(&prefix))
+                {
                     push_child(lower, orig, out);
                 }
             }
             Self::Archive { by_lower, .. } => {
-                for (lower, (logical_orig, _)) in by_lower {
+                for (lower, (logical_orig, _, _)) in by_lower
+                    .range(prefix.clone()..)
+                    .take_while(|(lower, _)| lower.starts_with(&prefix))
+                {
                     push_child(lower, logical_orig, out);
                 }
             }
