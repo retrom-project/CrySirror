@@ -629,6 +629,11 @@ impl N2SystemVm {
         slot: u32,
     ) -> Result<PendingCheckpoint> {
         let now = host.now_ms();
+        // When `Save(slot > 0)` is invoked from an active shortcut interrupt
+        // (e.g. `sys_save.nss` or QuickSave), exclude the interrupt thread and
+        // its entity subtree so `Load(slot)` restores directly back to gameplay
+        // rather than resuming inside the save screen or post-save toast.
+        let excluding_interrupt = self.interrupt.is_some() && state.interrupt;
         let mut threads = Vec::new();
         let mut capture_thread = |id: u32, execution: &Execution, completed: bool| -> Result<()> {
             let mut thread = execution.thread.clone();
@@ -649,11 +654,17 @@ impl N2SystemVm {
             });
             Ok(())
         };
-        capture_thread(current, state, true)?;
+        if !excluding_interrupt {
+            capture_thread(current, state, true)?;
+        }
         for (&id, execution) in &self.threads {
-            if id != current {
-                capture_thread(id, execution, false)?;
+            if id == current {
+                continue;
             }
+            if excluding_interrupt && (execution.interrupt || self.is_interrupt_entity(id)) {
+                continue;
+            }
+            capture_thread(id, execution, false)?;
         }
 
         let (nodes, aliases, next_entity) = self.entities.export();
@@ -662,6 +673,9 @@ impl N2SystemVm {
         for entity in nodes {
             // Skip ephemeral legacy transition overlay entities; their underlying scene remains intact.
             if self.legacy_transitions.contains_key(&entity.id) {
+                continue;
+            }
+            if excluding_interrupt && self.is_interrupt_entity(entity.id) {
                 continue;
             }
             let layer = self.layer(host, entity.id)?;
@@ -680,38 +694,56 @@ impl N2SystemVm {
             entities.push(EntityCp { entity, layer });
         }
 
-        // Collect all runtime-published image resource paths for off-thread PNG encoding.
-        for path in self.captured_images.values() {
-            published_paths.insert(path.clone());
-        }
-        for paths in self.animation_image_leases.values() {
-            for path in paths {
+        let entity_ids: BTreeSet<u32> = entities.iter().map(|e| e.entity.id).collect();
+        let filtered_aliases: BTreeMap<String, u32> = aliases
+            .into_iter()
+            .filter(|(_, id)| entity_ids.contains(id))
+            .collect();
+
+        // Collect all runtime-published image resource paths for included entities only.
+        for (id, path) in &self.captured_images {
+            if entity_ids.contains(id) {
                 published_paths.insert(path.clone());
             }
         }
-        for path in self.alpha_masks.values() {
-            published_paths.insert(path.clone());
-        }
-        for spec in self.surfaces.values() {
-            if let Some(path) = &spec.initial {
-                published_paths.insert(path.clone());
+        for (id, paths) in &self.animation_image_leases {
+            if entity_ids.contains(id) {
+                for path in paths {
+                    published_paths.insert(path.clone());
+                }
             }
         }
-        for ripple in self.ripples.values() {
-            published_paths.insert(ripple.original_alias.clone());
-            if let Some(path) = &ripple.output {
+        for (id, path) in &self.alpha_masks {
+            if entity_ids.contains(id) {
                 published_paths.insert(path.clone());
             }
         }
-        for shade in self.shades.values() {
-            if let Some(path) = &shade.original_alias {
+        for (id, spec) in &self.surfaces {
+            if entity_ids.contains(id)
+                && let Some(path) = &spec.initial
+            {
                 published_paths.insert(path.clone());
             }
-            if let Some(path) = &shade.output {
-                published_paths.insert(path.clone());
+        }
+        for (id, ripple) in &self.ripples {
+            if entity_ids.contains(id) {
+                published_paths.insert(ripple.original_alias.clone());
+                if let Some(path) = &ripple.output {
+                    published_paths.insert(path.clone());
+                }
             }
-            if let Some(path) = shade.source_paint.get("asset").and_then(Json::as_str) {
-                published_paths.insert(path.to_owned());
+        }
+        for (id, shade) in &self.shades {
+            if entity_ids.contains(id) {
+                if let Some(path) = &shade.original_alias {
+                    published_paths.insert(path.clone());
+                }
+                if let Some(path) = &shade.output {
+                    published_paths.insert(path.clone());
+                }
+                if let Some(path) = shade.source_paint.get("asset").and_then(Json::as_str) {
+                    published_paths.insert(path.to_owned());
+                }
             }
         }
         if let Some(path) = &self.video_hold {
@@ -724,30 +756,52 @@ impl N2SystemVm {
                 images_map.insert(path, resource);
             }
         }
-        for ripple in self.ripples.values() {
-            images_map
-                .entry(ripple.original_alias.clone())
-                .or_insert_with(|| ripple.source.clone());
+        for (id, ripple) in &self.ripples {
+            if entity_ids.contains(id) {
+                images_map
+                    .entry(ripple.original_alias.clone())
+                    .or_insert_with(|| ripple.source.clone());
+            }
         }
         for (&id, plane) in &self.stencil_planes {
-            images_map.insert(stencil_plane_key(id), plane.clone());
+            if entity_ids.contains(&id) {
+                images_map.insert(stencil_plane_key(id), plane.clone());
+            }
         }
         for (&id, bitmap) in &self.stencil_bitmaps {
-            images_map.insert(stencil_bitmap_key(id), bitmap.clone());
+            if entity_ids.contains(&id) {
+                images_map.insert(stencil_bitmap_key(id), bitmap.clone());
+            }
         }
         for (&id, backup) in &self.tone_backups {
-            images_map.insert(tone_backup_key(id), backup.clone());
+            if entity_ids.contains(&id) {
+                images_map.insert(tone_backup_key(id), backup.clone());
+            }
         }
         ensure!(
             images_map.len() <= MAX_EMBEDDED_IMAGES,
             "N2System slot checkpoint embedded image capacity"
         );
 
-        let entity_ids: BTreeSet<u32> = entities.iter().map(|e| e.entity.id).collect();
-        let filtered_aliases: BTreeMap<String, u32> = aliases
-            .into_iter()
-            .filter(|(_, id)| entity_ids.contains(id))
-            .collect();
+        let mut variables = self.machine.variables.clone();
+        if excluding_interrupt {
+            for transient in [
+                "SYSTEM_menu_enable",
+                "SYSTEM_menu_save_enable",
+                "SYSTEM_menu_load_enable",
+                "SYSTEM_menu_config_enable",
+                "SYSTEM_menu_close_enable",
+                "SYSTEM_backlog_enable",
+                "SYSTEM_r_button_down",
+                "SYSTEM_l_button_down",
+                "SYSTEM_keydown_enter",
+                "SYSTEM_keydown_esc",
+            ] {
+                if variables.contains_key(transient) {
+                    variables.insert(transient.into(), Value::Boolean(false));
+                }
+            }
+        }
 
         let checkpoint = SlotCheckpoint {
             format: FORMAT.into(),
@@ -756,7 +810,7 @@ impl N2SystemVm {
             entry: self.config.entry.clone(),
             canvas: self.config.canvas,
             modules: self.machine.modules.keys().cloned().collect(),
-            variables: self.machine.variables.clone(),
+            variables,
             flags: self.machine.flags.clone(),
             arrays: self.machine.arrays.clone(),
             main: self.main,
@@ -764,21 +818,42 @@ impl N2SystemVm {
             entities,
             aliases: filtered_aliases,
             next_entity,
-            pages: self.pages.clone(),
+            pages: self
+                .pages
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, p)| (id, p.clone()))
+                .collect(),
             history: self.history.clone(),
             read_marks: self.read_marks.clone(),
-            no_log: self.no_log.clone(),
-            disused: self.disused.clone(),
-            voices: self.voices.clone(),
+            no_log: self
+                .no_log
+                .iter()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            disused: self
+                .disused
+                .iter()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            voices: self
+                .voices
+                .iter()
+                .filter(|(_, id)| entity_ids.contains(id))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
             choices: self
                 .choices
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, c)| {
                     (
                         id,
                         ChoiceCp {
                             state: c.state,
-                            next: c.next,
+                            next: c.next.map(|t| t.filter(|tid| entity_ids.contains(tid))),
                             disabled: c.disabled,
                         },
                     )
@@ -787,6 +862,7 @@ impl N2SystemVm {
             sounds: self
                 .sound_resources
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, r)| {
                     (
                         id,
@@ -802,35 +878,46 @@ impl N2SystemVm {
                 })
                 .collect(),
             style: self.style.clone(),
-            scrollbars: self.scrollbars.clone(),
+            scrollbars: self
+                .scrollbars
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, s)| (id, s.clone()))
+                .collect(),
             cameras: self
                 .cameras
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, c)| (id, c.snapshot(now)))
                 .collect(),
             blurs: self
                 .blurs
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, b)| (id, b.snapshot(now)))
                 .collect(),
             cubes: self
                 .cubes
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, c)| (id, c.snapshot(now)))
                 .collect(),
             backlogs: self
                 .backlogs
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, b)| (id, b.snapshot()))
                 .collect(),
             shakes: self
                 .shakes
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, s)| (id, s.snapshot(now)))
                 .collect(),
             paths: self
                 .paths
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, p)| {
                     (
                         id,
@@ -844,6 +931,7 @@ impl N2SystemVm {
             mask_transitions: self
                 .mask_transitions
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, m)| {
                     (
                         id,
@@ -855,13 +943,34 @@ impl N2SystemVm {
                     )
                 })
                 .collect(),
-            alpha_masks: self.alpha_masks.clone(),
-            stencils: self.stencils.clone(),
-            rgba_masks: self.rgba_masks.clone(),
-            surfaces: self.surfaces.clone(),
+            alpha_masks: self
+                .alpha_masks
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, p)| (id, p.clone()))
+                .collect(),
+            stencils: self
+                .stencils
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, &v)| (id, v))
+                .collect(),
+            rgba_masks: self
+                .rgba_masks
+                .iter()
+                .copied()
+                .filter(|id| entity_ids.contains(id))
+                .collect(),
+            surfaces: self
+                .surfaces
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, s)| (id, s.clone()))
+                .collect(),
             effects: self
                 .effects
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, e)| {
                     (
                         id,
@@ -876,23 +985,37 @@ impl N2SystemVm {
             ripples: self
                 .ripples
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, r)| (id, r.snapshot(now)))
                 .collect(),
             lenses: self
                 .lenses
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, l)| (id, l.snapshot()))
                 .collect(),
             particles: self
                 .particles
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, p)| (id, p.snapshot()))
                 .collect(),
-            movies: self.movies.clone(),
-            frame_animations: self.frame_animations.clone(),
+            movies: self
+                .movies
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, m)| (id, m.clone()))
+                .collect(),
+            frame_animations: self
+                .frame_animations
+                .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
+                .map(|(&id, a)| (id, a.clone()))
+                .collect(),
             shades: self
                 .shades
                 .iter()
+                .filter(|(id, _)| entity_ids.contains(id))
                 .map(|(&id, s)| (id, s.snapshot()))
                 .collect(),
             captured_images: self
@@ -927,7 +1050,11 @@ impl N2SystemVm {
                 .filter(|id| entity_ids.contains(id))
                 .collect(),
             history_newline: self.history_newline,
-            interrupt: self.interrupt.filter(|id| entity_ids.contains(id)),
+            interrupt: if excluding_interrupt {
+                None
+            } else {
+                self.interrupt.filter(|id| entity_ids.contains(id))
+            },
             fullscreen: self.fullscreen,
             video_hold: self.video_hold.clone(),
             stencil_plane_ids: self

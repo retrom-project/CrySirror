@@ -141,6 +141,11 @@ impl N2SystemVm {
                 if self.entities.nodes.contains_key(&id) {
                     self.destroy(host, id)?;
                 }
+                for root in std::mem::take(&mut self.interrupt_roots) {
+                    if self.entities.nodes.contains_key(&root) {
+                        self.destroy(host, root)?;
+                    }
+                }
                 self.interrupt = None;
             }
         }
@@ -154,6 +159,13 @@ impl N2SystemVm {
                 self.start_shortcut(host, &path)?;
             }
         }
+        let rclick_consumed = if input.buttons_pressed & buttons::MOUSE_RIGHT != 0
+            && self.native_dialog.is_none()
+        {
+            self.legacy_menu_right_click_cancel()?
+        } else {
+            false
+        };
         let menu_locked = self
             .machine
             .variables
@@ -166,7 +178,7 @@ impl N2SystemVm {
             && self.shortcut_job.is_none()
             && self.native_dialog.is_none()
         {
-            if input.buttons_pressed & buttons::MOUSE_RIGHT != 0 {
+            if !rclick_consumed && input.buttons_pressed & buttons::MOUSE_RIGHT != 0 {
                 if self.text_switch("SYSTEM_text_erase", false)? {
                     self.machine
                         .variables
@@ -204,6 +216,95 @@ impl N2SystemVm {
             }
         }
         Ok(())
+    }
+
+    fn legacy_menu_right_click_cancel(&mut self) -> Result<bool> {
+        // Older N2System menu scripts (`sys_menu`/`sys_save`/`sys_load`/
+        // `sys_config`/`sys_backlog`) omit `$SYSTEM_r_button_down` checks and
+        // rely on the engine clearing their active `SYSTEM_*_enable` flag when
+        // right-clicked inside their `select` loop. Only apply this when the
+        // active `select` routine does NOT read `$SYSTEM_r_button_down`, so
+        // newer scripts (including nested overwrite/save dialogs) keep full
+        // script-side control over right-click.
+        const MENU_FLAGS: [&str; 6] = [
+            "SYSTEM_menu_close_enable",
+            "SYSTEM_menu_save_enable",
+            "SYSTEM_menu_load_enable",
+            "SYSTEM_menu_config_enable",
+            "SYSTEM_backlog_enable",
+            "SYSTEM_menu_enable",
+        ];
+        let candidate_ids: Vec<u32> = if let Some(id) = self.interrupt {
+            self.threads
+                .iter()
+                .filter(|(_, s)| s.interrupt && s.enabled && !s.thread.halted)
+                .map(|(&tid, _)| tid)
+                .chain(std::iter::once(id))
+                .collect()
+        } else {
+            self.threads
+                .iter()
+                .filter(|(_, s)| {
+                    s.enabled && !s.thread.halted && matches!(s.wait, Wait::Frame(_))
+                })
+                .map(|(&tid, _)| tid)
+                .collect()
+        };
+        for tid in candidate_ids {
+            let Some(state) = self.threads.get(&tid) else {
+                continue;
+            };
+            if !matches!(state.wait, Wait::Frame(_)) {
+                continue;
+            }
+            let Some(frame) = state.thread.frames.last() else {
+                continue;
+            };
+            let Some(code) = self
+                .machine
+                .modules
+                .get(&frame.module)
+                .and_then(|m| m.routines.get(&frame.routine))
+            else {
+                continue;
+            };
+            let reads_r_button = code.instructions.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::program::Instruction::Load(n, _)
+                        if !n.flag && n.text == "SYSTEM_r_button_down"
+                )
+            });
+            if reads_r_button {
+                continue;
+            }
+            for flag_name in MENU_FLAGS {
+                let reads_flag = code.instructions.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::program::Instruction::Load(n, _)
+                            if !n.flag && n.text == flag_name
+                    )
+                });
+                if !reads_flag {
+                    continue;
+                }
+                let active = self
+                    .machine
+                    .variables
+                    .get(flag_name)
+                    .map(Value::truth)
+                    .transpose()?
+                    .unwrap_or(false);
+                if active {
+                    self.machine
+                        .variables
+                        .insert(flag_name.into(), Value::Boolean(false));
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn normalize_shortcut_key(raw: &str) -> String {
@@ -268,6 +369,19 @@ impl N2SystemVm {
         execution.interrupt = true;
         self.threads.insert(id, execution);
         self.interrupt = Some(id);
+        // Consume the triggering press edge so an already-cached interrupt
+        // script does not observe the opening right-click/Esc on tick 0 and
+        // immediately self-dismiss.
+        for name in [
+            "SYSTEM_r_button_down",
+            "SYSTEM_l_button_down",
+            "SYSTEM_keydown_enter",
+            "SYSTEM_keydown_esc",
+        ] {
+            self.machine
+                .variables
+                .insert(name.into(), Value::Boolean(false));
+        }
         Ok(())
     }
 
@@ -528,7 +642,7 @@ impl N2SystemVm {
                     .collect::<Result<Vec<_>>>()?;
                 let arguments = (1..args.len())
                     .map(|i| {
-                        if matches!(args.value(i), Value::Number(_)) {
+                        if matches!(args.value(i).scalar(), Value::Number(_) | Value::Boolean(_)) {
                             Ok(crysirror_text::printf_values::Value::Number(f64::from(
                                 args.value(i).number()?,
                             )))

@@ -261,11 +261,27 @@ impl N2SystemVm {
         for (name, module) in modules {
             self.machine.insert(&name, module)?;
         }
+        // Preserve live global `#` flags and read-text marks across `Load(slot)`
+        // (they belong to persistent common data `Save(0)`, not per-slot saves)
+        // so loading an older slot never rolls back config volumes, newer save
+        // metadata, or read history.
+        let mut live_flags = std::mem::take(&mut self.machine.flags);
+        let live_arrays = self.machine.arrays.reachable(live_flags.values())?;
+        let live_read = std::mem::take(&mut self.read_marks);
+
         // Variables are assigned after module insertion, which seeds routine
         // parameter defaults.
         self.machine.variables = checkpoint.variables;
         self.machine.flags = checkpoint.flags;
         self.machine.arrays = checkpoint.arrays;
+        self.machine.merge_common(&mut live_flags, &live_arrays, false)?;
+        for (module, blocks) in live_read {
+            checkpoint
+                .read_marks
+                .entry(module)
+                .or_default()
+                .extend(blocks);
+        }
 
         // Re-publish every embedded runtime image (except special internal keys
         // stored directly as Arc<dyn ImageResource> in stencil_planes / stencil_bitmaps / tone_backups)
@@ -726,6 +742,9 @@ impl N2SystemVm {
         self.framed_images = checkpoint.framed_images;
         self.bitmap_formats = checkpoint.bitmap_formats;
         self.shortcuts = checkpoint.shortcuts;
+        if self.shortcuts.is_empty() && !self.system_ini_shortcuts.is_empty() {
+            self.shortcuts = self.system_ini_shortcuts.clone();
+        }
         self.named_shortcuts.clear();
         for (&mask, path) in &self.shortcuts {
             if let Some((name, _)) = buttons::NAMES.iter().find(|(_, m)| *m == mask) {
@@ -734,6 +753,7 @@ impl N2SystemVm {
         }
         self.hidden_for_text = checkpoint.hidden_for_text;
         self.interrupt = checkpoint.interrupt;
+        self.interrupt_roots.clear();
         self.fullscreen = checkpoint.fullscreen;
         if let Some(old_hold) = checkpoint.video_hold {
             let hold_path = path_remap.get(&old_hold).cloned().unwrap_or(old_hold);

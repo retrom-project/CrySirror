@@ -169,9 +169,16 @@ impl N2SystemVm {
             )?;
             host.release_image_resource(self.client, &path)?;
         }
-        self.shortcuts.clear();
+        self.shortcuts = self.system_ini_shortcuts.clone();
+        self.named_shortcuts.clear();
+        for (&mask, path) in &self.shortcuts {
+            if let Some((name, _)) = buttons::NAMES.iter().find(|(_, m)| *m == mask) {
+                self.named_shortcuts.insert((*name).to_owned(), path.clone());
+            }
+        }
         self.shortcut_job = None;
         self.interrupt = None;
+        self.interrupt_roots.clear();
         self.history.clear();
         self.history_newline = false;
         self.history_revision = self

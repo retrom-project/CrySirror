@@ -1391,4 +1391,379 @@ chapter main
         .unwrap();
         assert_eq!(resource::decode(&res_bytes, "auto").unwrap().trim(), "78|0|1|0|1");
     }
+
+    #[test]
+    fn wave5_d20_d21_d22_v07_regressions() {
+        let temp = TempDir::new("wave5-regressions");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("system")).unwrap();
+        for i in 0..24 {
+            write_tiny_png(&assets.join(format!("cg/t_{i:02}.png")));
+        }
+
+        // Write Shift-JIS system/system.ini with [スクリプト] and [バックログ] word_in_row=23
+        // (NO SetShortcut calls in main.nss — tests D-21b & V-07 directly!).
+        let ini_text = concat!(
+            "[スクリプト]\r\n",
+            "start=nss/main.nss\r\n",
+            "menu=nss/sys_menu.nss\r\n",
+            "save=nss/sys_save.nss\r\n",
+            "load=nss/sys_load.nss\r\n",
+            "[バックログ]\r\n",
+            "script=nss/sys_backlog.nss\r\n",
+            "word_in_row=23\r\n",
+        );
+        let (ini_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(ini_text);
+        fs::write(assets.join("system/system.ini"), &ini_bytes).unwrap();
+
+        let main_script = r#"
+chapter main
+{
+    // D-22: integer division truncation vs float division & div-by-zero safety
+    $pt = 64;
+    $tm_h = $pt / 3600;
+    if ($tm_h < 10) { $tm_h = "0" + $tm_h; }
+    $tm_str = $tm_h + ":" + String("%02d:%02d", Integer($pt - (3600 * Integer($pt / 3600))) / 60, $pt % 60);
+    $flt = 1.5 / 2.0;
+    $div0 = 10 / 0;
+    WriteFile("d22.txt", $tm_str + "|" + $flt + "|" + $div0);
+
+    // D-21a: batch-create 24 unique textures (must finish in a couple of ticks via sync probe budget)
+    $i = 0;
+    while ($i < 24) {
+        $p = String("cg/t_%02d.png", $i);
+        $n = String("tex_%02d", $i);
+        CreateTexture($n, 10, 0, 0, $p);
+        $i += 1;
+    }
+
+    SetFont("default", 24, #FFFFFF, #000000, 500, AROUND);
+    SetBacklog("Backlog entry for V-07 width check");
+    CreateWindow("box1", 30, 0, 0, 600, 120, false);
+    LoadText("main", "box1", "line1", 600, 120, 0, 0);
+    Request("@line1", Enter);
+    WaitText("@line1", null);
+    WriteFile("gameplay_done.txt", String("%d", #global_marker));
+
+<PRE box1>
+[line1]
+Gameplay paused here<K>
+</PRE>
+}
+"#;
+        let save_script = r#"
+chapter main
+{
+    $SYSTEM_menu_save_enable = true;
+    #global_marker = 10;
+    CreateChoice("slot_bg");
+    CreateColor("slot_bg/MouseUsual/hit", 10010, 0, 0, 800, 600, "BLACK");
+    Request("slot_bg/MouseUsual/hit", Erase);
+
+    Save(1);
+
+    // D-20b pattern 1 (Totono / Muramasa SaveDialog2): left-click over underlying choice sets $SYSTEM_l_button_down
+    $SYSTEM_l_button_down = false;
+    select {
+        if ($SYSTEM_l_button_down) { break; }
+    }
+
+    // D-20b pattern 2 (Demonbane ShowSaved): Request("SVED_EXIT", UnClickable) still dismisses on left-click
+    CreateChoice("SVED_EXIT");
+    CreateColor("SVED_EXIT/MouseUsual/hit", 10010, 0, 0, 800, 600, "BLACK");
+    Request("SVED_EXIT", UnClickable);
+    Request("SVED_EXIT/MouseUsual/hit", Erase);
+    select {
+        case SVED_EXIT { break; }
+    }
+    WriteFile("toasts_dismissed.txt", "ok");
+    $SYSTEM_menu_save_enable = false;
+}
+"#;
+        let load_script = r#"
+chapter main
+{
+    #global_marker = 99;
+    Load(1);
+}
+"#;
+        let backlog_script = r#"
+chapter main
+{
+    $SYSTEM_backlog_position_x = 60;
+    $SYSTEM_backlog_position_y = 60;
+    $SYSTEM_backlog_row_interval = 40;
+    $SYSTEM_backlog_row_max = 12;
+    $SYSTEM_backlog_character_width = 24;
+    CreateBacklog("bl", 10010);
+    while (!$SYSTEM_r_button_down) {
+        Wait(16);
+    }
+}
+"#;
+        let menu_script = r#"
+chapter main
+{
+    while (!$SYSTEM_r_button_down) { Wait(16); }
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+        fs::write(assets.join("nss/sys_save.nss"), format!("\u{FEFF}{save_script}")).unwrap();
+        fs::write(assets.join("nss/sys_load.nss"), format!("\u{FEFF}{load_script}")).unwrap();
+        fs::write(assets.join("nss/sys_backlog.nss"), format!("\u{FEFF}{backlog_script}")).unwrap();
+        fs::write(assets.join("nss/sys_menu.nss"), format!("\u{FEFF}{menu_script}")).unwrap();
+
+        let make_rt = || {
+            let mut registry = AdapterRegistry::default();
+            register(&mut registry).unwrap();
+            let project = make_project(json!({
+                "entry": "main.nss",
+                "script_root": "nss",
+                "encoding": "utf-8",
+                "canvas": [800, 600],
+                "font": "default",
+                "platform": 100
+            }));
+            let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+            install_test_font(&mut rt, "default", "Gameplay paused hereBacklog entry for V-07 width check");
+            rt.set_canvas_image_presenter(true);
+            rt
+        };
+        let tick_once = |rt: &mut Runtime, input: InputFrame| -> Result<()> {
+            rt.tick(16, input)?;
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![160u8; (w * h * 4) as usize]),
+                ))))
+            })?;
+            Ok(())
+        };
+
+        let mut rt = make_rt();
+        // Wait until prepared, then verify D-21a: all 24 textures + dialogue arrive within 15 frames!
+        for _ in 0..300 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt)["prepared"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut ready_frames = 0;
+        for f in 1..40 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=text")
+            {
+                ready_frames = f;
+                break;
+            }
+        }
+        assert!(
+            ready_frames > 0 && ready_frames <= 15,
+            "D-21a: 24 CreateTexture calls must complete quickly via sync probe budget (got {ready_frames}f)"
+        );
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let d22 = crysirror_resource::read_all(
+            storage
+                .open_read(&VfsPath::new(Mount::Save, "d22.txt").unwrap())
+                .unwrap()
+                .as_ref(),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            resource::decode(&d22, "auto").unwrap().trim(),
+            "00:01:04|0.75|0",
+            "D-22: integer division must truncate while float division stays fractional"
+        );
+
+        // D-21b + V-07: KeyB from system.ini opens sys_backlog.nss with width = 23*24 = 552
+        tick_once(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::KEY_B,
+                buttons_pressed: buttons::KEY_B,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..40 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("sys_backlog"),
+            "D-21b: system.ini [バックログ] script must bind KeyB"
+        );
+        let bl_width = (1..600u32).find_map(|id| {
+            let l = rt.host.engine.layers.get(ClientId(1), id)?;
+            (l.order[0] >= 500_000_000
+                && l.order[1] == 1
+                && matches!(&l.paint, crysirror_scene::layer::Paint::GlyphRun { glyphs, .. } if !glyphs.is_empty()))
+            .then_some(l.rect[2])
+        });
+        assert_eq!(
+            bl_width,
+            Some(552.0),
+            "V-07: backlog width must honor system.ini word_in_row=23 (23*24=552)"
+        );
+        tick_once(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::MOUSE_RIGHT,
+                buttons_pressed: buttons::MOUSE_RIGHT,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..30 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+        }
+
+        // D-21b + D-20a + D-20b: KeyS from system.ini opens sys_save.nss -> Save(1) -> left-click dismisses both toast patterns!
+        tick_once(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::KEY_S,
+                buttons_pressed: buttons::KEY_S,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..60 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let slot1_bytes = crysirror_resource::read_all(
+            storage
+                .open_read(&VfsPath::new(Mount::Save, "n2system-v1/slots/0001.json").unwrap())
+                .expect("slot 1 written")
+                .as_ref(),
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        let slot1_json: Json = serde_json::from_slice(&slot1_bytes).unwrap();
+        assert!(
+            slot1_json["interrupt"].is_null(),
+            "D-20a: slot 1 checkpoint must exclude active interrupt"
+        );
+        assert!(
+            slot1_json["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["interrupt"] == false),
+            "D-20a: slot 1 checkpoint must contain zero interrupt threads"
+        );
+        assert_eq!(
+            slot1_json["variables"]["SYSTEM_menu_save_enable"],
+            json!({"Boolean": false}),
+            "D-20a: transient interrupt menu enable vars must reset in saved checkpoint"
+        );
+
+        // Dismiss pattern 1 (SaveDialog2) with left-click over slot_bg choice
+        tick_once(
+            &mut rt,
+            InputFrame {
+                pointer_x: 400,
+                pointer_y: 300,
+                buttons_down: buttons::MOUSE_LEFT,
+                buttons_pressed: buttons::MOUSE_LEFT,
+            },
+        )
+        .unwrap();
+        for _ in 0..20 {
+            tick_once(&mut rt, InputFrame { pointer_x: 400, pointer_y: 300, ..Default::default() }).unwrap();
+        }
+        // Dismiss pattern 2 (SVED_EXIT UnClickable) with left-click
+        tick_once(
+            &mut rt,
+            InputFrame {
+                pointer_x: 400,
+                pointer_y: 300,
+                buttons_down: buttons::MOUSE_LEFT,
+                buttons_pressed: buttons::MOUSE_LEFT,
+            },
+        )
+        .unwrap();
+        for _ in 0..40 {
+            tick_once(&mut rt, InputFrame { pointer_x: 400, pointer_y: 300, ..Default::default() }).unwrap();
+        }
+        assert!(
+            storage
+                .metadata(Mount::Save, "toasts_dismissed.txt")
+                .unwrap()
+                .is_some(),
+            "D-20b: left-click must dismiss both SaveDialog2 and UnClickable SVED_EXIT toasts; active={}",
+            diagnostics_json(&rt)["active_threads"]
+        );
+
+        // D-20a: Fresh VM -> KeyL (sys_load.nss) sets #global_marker=99 and calls Load(1) ->
+        // must restore directly into main::main gameplay (NOT sys_save!) and preserve live #global_marker=99!
+        let mut rt2 = make_rt();
+        for _ in 0..300 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt2)["prepared"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..20 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+        }
+        tick_once(
+            &mut rt2,
+            InputFrame {
+                buttons_down: buttons::KEY_L,
+                buttons_pressed: buttons::KEY_L,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..80 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let diag2 = diagnostics_json(&rt2);
+        assert!(diag2["error"].is_null(), "fresh Load(1) error: {diag2}");
+        let act2 = diag2["active_threads"].to_string();
+        assert!(
+            !act2.contains("sys_save") && !act2.contains("sys_load") && act2.contains("main::main"),
+            "D-20a: fresh VM Load(1) must restore directly into main gameplay: {act2}"
+        );
+
+        // Advance gameplay past <K> and confirm live #global_marker=99 persisted across Load(1)
+        for f in 0..80 {
+            let mut inp = InputFrame::default();
+            if f % 10 == 0 {
+                inp.buttons_down = buttons::ENTER;
+                inp.buttons_pressed = buttons::ENTER;
+            }
+            tick_once(&mut rt2, inp).unwrap();
+            if rt2.all_halted() {
+                break;
+            }
+        }
+        assert!(rt2.all_halted(), "restored gameplay must complete cleanly");
+        let st2 = rt2.host.storage(ClientId(1)).unwrap();
+        let marker = crysirror_resource::read_all(
+            st2.open_read(&VfsPath::new(Mount::Save, "gameplay_done.txt").unwrap())
+                .unwrap()
+                .as_ref(),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            resource::decode(&marker, "auto").unwrap().trim(),
+            "99",
+            "live global # flags must persist across Load(slot)"
+        );
+    }
 }

@@ -74,7 +74,10 @@ impl Value {
     pub fn string(&self) -> Result<String> {
         Ok(match self.scalar() {
             Self::Null => "null".into(),
-            Self::Number(n) => n.to_string(),
+            Self::Number(n) => {
+                let clean = if *n == 0. { 0. } else { *n };
+                clean.to_string()
+            }
             Self::Delta(n) => format!("@{n}"),
             Self::Boolean(b) => b.to_string(),
             Self::String(s) => s.clone(),
@@ -157,8 +160,24 @@ impl Value {
         Ok(match op {
             Subtract => Self::Number(a - b),
             Multiply => Self::Number(a * b),
-            Divide => Self::Number(a / b),
-            Remainder => Self::Number(a % b),
+            Divide => {
+                if b == 0. {
+                    Self::Number(0.)
+                } else if a.fract() == 0. && b.fract() == 0. {
+                    let q = (a / b).trunc();
+                    Self::Number(if q == 0. { 0. } else { q })
+                } else {
+                    Self::Number(a / b)
+                }
+            }
+            Remainder => {
+                if b == 0. {
+                    Self::Number(0.)
+                } else {
+                    let r = a % b;
+                    Self::Number(if r == 0. { 0. } else { r })
+                }
+            }
             Less => Self::Boolean(a < b),
             LessEqual => Self::Boolean(a <= b),
             Greater => Self::Boolean(a > b),

@@ -103,7 +103,12 @@ impl N2SystemVm {
         let pitch = number("SYSTEM_backlog_row_interval", self.style.size as f32)? as u32;
         let rows = number("SYSTEM_backlog_row_max", 12.)? as u32;
         let cell = number("SYSTEM_backlog_character_width", self.style.size as f32)? as u32;
-        let width = cell.checked_mul(32).context("N2System backlog width")?;
+        let cols = self.backlog_word_in_row.unwrap_or(32);
+        let raw_width = cell.checked_mul(cols).context("N2System backlog width")?;
+        let max_width = self.config.canvas[0]
+            .saturating_sub(x.max(0.) as u32)
+            .max(cell);
+        let width = raw_width.min(max_width);
         let height = rows.checked_mul(pitch).context("N2System backlog height")?;
         ensure!(
             width > 0 && width <= 16384 && height > 0 && height <= 16384,
