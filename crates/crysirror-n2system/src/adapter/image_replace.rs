@@ -102,7 +102,11 @@ impl N2SystemVm {
             };
             if name.eq_ignore_ascii_case("SCREEN") {
                 replacement.format.alpha=Some(false);
-                replacement.job = Some(host.begin_frame_capture(self.client)?);
+                match self.begin_screen_capture(host) {
+                    Ok(job) => replacement.job = Some(job),
+                    Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
             } else if let Some(id) = self.surface_source(current,&name)? {
                 replacement.format.alpha=Some(!self.surfaces[&id].opaque);
                 if self.shades.get(&id).is_some_and(shade::Shade::pending) {return Ok(false);}

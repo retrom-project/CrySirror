@@ -619,9 +619,18 @@ pub fn modules(
             Err(err) if !is_entry => {
                 // Retail Nitroplus NPA builds commonly omit optional dev/debug
                 // `#include` scripts (e.g. `nss/function_debug.nss`,
-                // `nss/function_rm.nss`, `nssex/function_tokuten.nss`). Native
-                // N2System ignores unresolved includes unless a symbol is called.
+                // `nss/function_rm.nss`, `nssex/function_tokuten.nss`). Record
+                // an empty module so later unresolved calls don't re-trigger
+                // `Step::Load` as a required entry module.
                 log::warn!("N2System skipping missing optional #include {primary}: {err:#}");
+                result.push((
+                    name,
+                    Module {
+                        entry: None,
+                        imports: Vec::new(),
+                        routines: BTreeMap::new(),
+                    },
+                ));
                 continue;
             }
             Err(err) => return Err(err),

@@ -350,12 +350,11 @@ impl N2SystemVm {
                 if args.truth(0)? {
                     if self.video_hold.is_none() {
                         if self.video_capture.is_none() {
-                            self.video_capture = Some(host.begin_layer_prefix_image_over(
-                                self.client,
-                                self.config.canvas,
-                                [i32::MAX, i32::MAX],
-                                [0, 0, 0, 255],
-                            )?);
+                            match self.begin_screen_capture(host) {
+                                Ok(job) => self.video_capture = Some(job),
+                                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                                Err(e) => return Err(e.into()),
+                            }
                         }
                         match self.video_capture.as_mut().unwrap().poll()? {
                             ImageProcessState::Pending => return Ok(false),

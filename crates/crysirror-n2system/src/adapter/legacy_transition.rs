@@ -129,8 +129,13 @@ impl N2SystemVm {
                 None
             };
             let ids: Vec<_> = ids.into_iter().collect();
+            let before = match self.begin_screen_capture(host) {
+                Ok(job) => job,
+                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
             state.legacy_transition = Some(Preparing {
-                before: host.begin_frame_capture(self.client)?,
+                before,
                 after: self.legacy_scene(host, &ids)?,
                 ids,
                 order,

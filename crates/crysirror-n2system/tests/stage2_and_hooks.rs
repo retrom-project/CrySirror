@@ -252,9 +252,11 @@ mod runtime_tests {
                 input.buttons_pressed = buttons::ENTER;
             }
             rt.tick(16, input)?;
-            rt.prepare_scoped_frame_captures(|rt, _| {
-                let [w, h] = rt.project.canvas;
-                Ok(vec![180u8; (w * h * 4) as usize])
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![180u8; (w * h * 4) as usize]),
+                ))))
             })?;
             if rt.all_halted() {
                 return Ok(());
@@ -823,6 +825,239 @@ chapter sub_chapter
             saw_dialog,
             Some(("要进入全屏模式吗？".into(), "按Ｆ键可以切换。".into())),
             "hybrid SJIS/GBK boot Message() must decode cleanly as GBK without SJIS mojibake"
+        );
+    }
+
+    #[test]
+    fn wave3_d08_d09_d10_d11_entity_query_choice_capture_and_audio_defaults() {
+        let temp = TempDir::new("wave3-regressions");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("sound/bgm")).unwrap();
+        write_tiny_png(&assets.join("cg/hit.png"));
+        write_tiny_png(&assets.join("cg/usual.png"));
+        write_tiny_png(&assets.join("cg/over.png"));
+        write_tiny_png(&assets.join("cg/click.png"));
+
+        // Write a tiny valid 44.1kHz stereo 16-bit PCM WAV with strong audible sine wave (~0.5 peak)
+        let sample_rate: u32 = 44100;
+        let num_frames: u32 = 22050;
+        let data_bytes = num_frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_frames {
+            let t = i as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32;
+            let s = (t.sin() * 16000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(assets.join("sound/bgm/theme.wav"), &wav).unwrap();
+
+        let script = r#"
+#include "nss/optional_missing_debug.nss"
+
+chapter main
+{
+    // D-11: Fresh-boot engine defaults & _default constants (ConfigFormat pattern)
+    $init_bgm_on = #SYSTEM_sound_bgm;
+    $init_bgm_vol = #SYSTEM_sound_volume_bgm;
+    #SYSTEM_sound_volume_bgm = #SYSTEM_sound_volume_bgm_default;
+    #SYSTEM_sound_volume_se = #SYSTEM_sound_volume_se_default;
+    #SYSTEM_sound_volume_voice = #SYSTEM_sound_volume_voice_default;
+
+    CreateSound("bgm", BGM, "sound/bgm/theme");
+    Request("bgm", Play);
+
+    // Unresolved optional helper must NOT re-trigger Step::Load on optional_missing_debug.nss
+    OptionalMissingHelper();
+
+    // Zero-extent container window (Django MakeSoundWindow pattern)
+    CreateWindow("sound_root", 9991, -10, -10, 0, 0, false);
+
+    // D-10: SCREEN capture + persistent CreateSurface coexisting with CreateEffect("Plain")
+    // served strictly through prepare_canvas_images (NO prepare_scoped_frame_captures!)
+    CreateColor("bg", 10, 0, 0, 800, 600, "BLUE");
+    CreateTexture("snap", 20, 0, 0, SCREEN);
+    CreateSurface("mid_surf", 500, 800, 0, false);
+    CreateEffect("mid_ef", 499, 0, 0, 800, 600, "Plain");
+    SetSurface("mid_ef", "mid_surf");
+    Request("mid_ef", Passive);
+    Draw();
+    SetSurface("mid_ef", null);
+    Delete("mid_ef");
+
+    // D-09 Choice A: Multi-child MouseUsual (erased hit @ z=0 + visible img @ z=1000)
+    // + Demonbane Fade("*/*/*", 0, 0) + Fade("*/MouseUsual/*", 0, 1000)
+    CreateChoice("btn_start");
+    SetAlias("btn_start", "btn_start");
+    CreateTexture("btn_start/MouseUsual/hit", 0, 100, 100, "cg/hit.png");
+    Request("btn_start/MouseUsual/hit", Erase);
+    CreateTexture("btn_start/MouseUsual/img", 1000, 100, 100, "cg/usual.png");
+    CreateTexture("btn_start/MouseOver/img", 1000, 100, 100, "cg/over.png");
+    CreateTexture("btn_start/MouseClick/img", 1000, 100, 100, "cg/click.png");
+
+    // D-09 Choice B: Single erased hitbox (CHAOS;HEAD / Django / Muramasa pattern)
+    CreateChoice("btn_erased");
+    SetAlias("btn_erased", "btn_erased");
+    CreateTexture("btn_erased/MouseUsual/hit", 200, 300, 100, "cg/hit.png");
+    Request("btn_erased/MouseUsual/hit", Erase);
+    CreateTexture("btn_erased/MouseOver/img", 200, 300, 100, "cg/over.png");
+
+    Fade("btn_*/*/*", 0, 0, null, true);
+    Fade("btn_start/MouseUsual/img", 0, 1000, null, true);
+
+    // D-08: Trailing '/' in SetNextFocus + '<@alias>' with closing '>'
+    SetNextFocus("btn_start/MouseUsual/img/", "btn_erased/MouseUsual/hit/", RIGHT);
+    Fade("<@btn_start>/MouseUsual/img", 0, 1000, null, true);
+
+    $clicked = 0;
+    select {
+        case btn_start: { $clicked = 1; }
+        case btn_erased: { $clicked = 2; }
+    }
+
+    Save(1);
+    WriteFile("wave3_result.txt", $init_bgm_on + "|" + $init_bgm_vol + "|" + #SYSTEM_sound_volume_bgm + "|" + $clicked);
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "ok");
+        rt.set_canvas_image_presenter(true);
+
+        let tick_canvas_only = |rt: &mut Runtime, input: InputFrame| -> Result<f32> {
+            rt.tick(16, input)?;
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![180u8; (w * h * 4) as usize]),
+                ))))
+            })?;
+            let mut pcm = vec![[0.0f32; 2]; 768];
+            rt.host.channel_audio.mixer.render(&mut pcm)?;
+            Ok(pcm.iter().fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs())))
+        };
+
+        // 1. Run until both choice widgets appear (NO pointer move yet!)
+        let mut max_peak = 0.0f32;
+        let mut widgets = Vec::new();
+        for _ in 0..300 {
+            max_peak = max_peak.max(tick_canvas_only(&mut rt, InputFrame::default()).unwrap());
+            widgets.clear();
+            for id in 1..200u32 {
+                if let Some(w) = rt.host.engine.ui.get(ClientId(1).0, id) {
+                    widgets.push((id, w.rect, w.z, w.visible, w.enabled));
+                }
+            }
+            if widgets.len() >= 2 {
+                // Let select enter & settle without moving pointer
+                for _ in 0..10 {
+                    max_peak = max_peak.max(tick_canvas_only(&mut rt, InputFrame::default()).unwrap());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(widgets.len(), 2, "both multi-child and erased-hit choices must register widgets");
+        assert!(widgets.iter().all(|(_, _, _, vis, en)| *vis && *en), "both widgets must be visible & enabled: {widgets:?}");
+        assert!(widgets.iter().any(|(_, _, z, _, _)| *z == 1000), "multi-child MouseUsual must inherit max z=1000 from sibling img: {widgets:?}");
+
+        // 2. Verify NO spurious initial auto-focus (MouseUsual stays at opacity=255) & NO uiRev churn!
+        let rev0 = rt.host.engine.ui.revision();
+        for _ in 0..10 {
+            max_peak = max_peak.max(tick_canvas_only(&mut rt, InputFrame::default()).unwrap());
+        }
+        assert_eq!(rev0, rt.host.engine.ui.revision(), "idle refresh_choices must not churn uiRev");
+
+        // Verify btn_start/MouseUsual/img is visible and MouseOver was NOT spuriously activated
+        let mut saw_usual_opaque = false;
+        for id in 1..200u32 {
+            if let Ok(bytes) = rt.host.query_engine(ClientId(1), crysirror_core::service::EngineQuery::Layer(id))
+                && let Ok(spec) = serde_json::from_slice::<crysirror_scene::layer::LayerSpec>(&bytes)
+                && matches!(&spec.paint, crysirror_scene::layer::Paint::Image { asset, .. } if asset.contains("usual.png"))
+                && spec.visible && spec.opacity == 255
+            {
+                // Ensure its parent MouseUsual group was not faded to 0 by spurious focus
+                if let Some(pid) = spec.parent
+                    && let Ok(pbytes) = rt.host.query_engine(ClientId(1), crysirror_core::service::EngineQuery::Layer(pid))
+                    && let Ok(pspec) = serde_json::from_slice::<crysirror_scene::layer::LayerSpec>(&pbytes)
+                    && pspec.visible && pspec.opacity == 255
+                {
+                    saw_usual_opaque = true;
+                }
+            }
+        }
+        assert!(saw_usual_opaque, "btn_start MouseUsual must remain opaque at rest without pointer hover");
+
+        // 3. Hover btn_start (100, 100) and verify MouseOver/img fades to opaque (> 0)
+        for _ in 0..20 {
+            let inp = InputFrame { pointer_x: 100, pointer_y: 100, ..Default::default() };
+            max_peak = max_peak.max(tick_canvas_only(&mut rt, inp).unwrap());
+        }
+        let mut over_opacity = 0u8;
+        for id in 1..200u32 {
+            if let Ok(bytes) = rt.host.query_engine(ClientId(1), crysirror_core::service::EngineQuery::Layer(id))
+                && let Ok(spec) = serde_json::from_slice::<crysirror_scene::layer::LayerSpec>(&bytes)
+                && matches!(&spec.paint, crysirror_scene::layer::Paint::Image { asset, .. } if asset.contains("over.png"))
+            {
+                over_opacity = over_opacity.max(spec.opacity);
+            }
+        }
+        assert!(over_opacity > 200, "hovering choice must reveal Fade-zeroed MouseOver/img (got opacity={over_opacity})");
+
+        // 4. Click erased-hitbox choice btn_erased (300, 100) and let script save & finish
+        for i in 0..4 {
+            let mut inp = InputFrame { pointer_x: 300, pointer_y: 100, ..Default::default() };
+            if i == 1 {
+                inp.buttons_down = buttons::MOUSE_LEFT;
+                inp.buttons_pressed = buttons::MOUSE_LEFT;
+            }
+            max_peak = max_peak.max(tick_canvas_only(&mut rt, inp).unwrap());
+        }
+        for _ in 0..250 {
+            max_peak = max_peak.max(tick_canvas_only(&mut rt, InputFrame::default()).unwrap());
+            if rt.all_halted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let diag = diagnostics_json(&rt);
+        assert!(diag["error"].is_null(), "unexpected VM error: {diag}");
+        assert!(rt.all_halted(), "VM did not halt cleanly: {diag}");
+        assert!(max_peak > 0.1, "expected audible PCM peak > 0.1 from default BGM mix group (got {max_peak})");
+
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let res_bytes = crysirror_resource::read_all(
+            storage.open_read(&VfsPath::new(Mount::Save, "wave3_result.txt").unwrap()).unwrap().as_ref(),
+            1024,
+        ).unwrap();
+        assert_eq!(resource::decode(&res_bytes, "auto").unwrap().trim(), "true|1000|1000|2");
+        assert!(
+            storage.open_read(&VfsPath::new(Mount::Save, "n2system-v1/0001/thum.npf").unwrap()).is_ok(),
+            "Save(1) thumbnail must succeed through prepare_canvas_images without prepare_scoped_frame_captures"
         );
     }
 }

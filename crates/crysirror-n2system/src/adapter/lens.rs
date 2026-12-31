@@ -117,15 +117,19 @@ impl N2SystemVm {
                     }
                 }
             }
-            let lens = self.lenses.get_mut(&id).unwrap();
             let canvas = self.config.canvas;
             let order = [
                 layer["order"][0].as_i64().context("lens order")? as i32,
                 layer["order"][1].as_i64().context("lens order")? as i32,
             ];
-            if lens.capture.is_none() {
-                lens.capture = Some(host.begin_layer_prefix_image(self.client, canvas, order)?);
+            if self.lenses[&id].capture.is_none() {
+                match self.begin_prefix_capture(host, order, [0; 4]) {
+                    Ok(job) => self.lenses.get_mut(&id).unwrap().capture = Some(job),
+                    Err(Error::Limit("Canvas capture jobs")) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
+            let lens = self.lenses.get_mut(&id).unwrap();
             match lens.capture.as_mut().unwrap().poll()? {
                 ImageProcessState::Pending => continue,
                 ImageProcessState::Failed(e) => bail!("N2System Lens capture: {e}"),

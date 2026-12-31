@@ -604,6 +604,9 @@ impl N2SystemVm {
         for (name, module) in boot.modules {
             machine.insert(&name, module)?;
         }
+        // Seed native N2System engine-owned global defaults before merging
+        // persisted common data so saved player preferences take precedence.
+        Self::seed_native_system_defaults(&mut machine);
         if let Some(mut common) = boot.common {
             machine.merge_common(
                 &mut common.flags,
@@ -612,14 +615,9 @@ impl N2SystemVm {
             )?;
             self.read_marks = common.read;
         }
-        machine.variables.insert(
-            "SYSTEM_save_path".into(),
-            Value::String("n2system-v1/".into()),
-        );
-        machine.flags.insert(
-            "SYSTEM_save_path".into(),
-            Value::String("n2system-v1/".into()),
-        );
+        // Engine-owned read-only defaults & paths remain authoritative even
+        // when loading an older common save that predated them.
+        Self::seed_native_system_constants(&mut machine);
         let thread = machine.start(&self.config.entry, None, "main".into())?;
         let main = self.entities.root("main".into())?;
         self.submit(host, vec![self.entity_group(main)?], vec![])?;
@@ -630,6 +628,138 @@ impl N2SystemVm {
         self.boot = None;
         self.started = true;
         Ok(false)
+    }
+    fn seed_native_system_defaults(machine: &mut Machine) {
+        for (name, value) in [
+            ("SYSTEM_sound_bgm", Value::Boolean(true)),
+            ("SYSTEM_sound_se", Value::Boolean(true)),
+            ("SYSTEM_sound_voice", Value::Boolean(true)),
+            ("SYSTEM_sound_volume_bgm", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_se", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_voice", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_movie", Value::Number(1000.)),
+            ("SYSTEM_movie_audio_volume", Value::Number(1000.)),
+            ("SYSTEM_text_speed", Value::Number(200.)),
+            ("SYSTEM_auto_wait_per_character", Value::Number(100.)),
+            ("SYSTEM_play_speed", Value::Number(3.)),
+            ("SYSTEM_voice_enable_another", Value::Boolean(true)),
+        ] {
+            machine.flags.insert(name.into(), value);
+        }
+    }
+    fn seed_native_system_constants(machine: &mut Machine) {
+        machine.variables.insert(
+            "SYSTEM_save_path".into(),
+            Value::String("n2system-v1/".into()),
+        );
+        for (name, value) in [
+            ("SYSTEM_save_path", Value::String("n2system-v1/".into())),
+            ("SYSTEM_sound_volume_bgm_default", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_se_default", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_voice_default", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_movie_default", Value::Number(1000.)),
+            ("SYSTEM_max_texture_size", Value::Number(4096.)),
+        ] {
+            machine.flags.insert(name.into(), value);
+        }
+        machine
+            .flags
+            .entry("SYSTEM_version".into())
+            .or_insert_with(|| Value::String("2.00".into()));
+    }
+    /// Capture the live layer prefix through the shared canvas-image presenter
+    /// path (`prepare_canvas_images`), which both desktop and WebGPU hosts
+    /// service asynchronously without blocking GPU readbacks. When persistent
+    /// render targets exist (e.g. `CreateSurface` / `SetTone`), falls back to
+    /// an explicit detached layer snapshot of the same prefix.
+    pub(super) fn begin_prefix_capture(
+        &self,
+        host: &mut dyn HostServices,
+        order_exclusive: [i32; 2],
+        clear: [u8; 4],
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        let direct = if clear == [0; 4] {
+            host.begin_layer_prefix_image(self.client, self.config.canvas, order_exclusive)
+        } else {
+            match host.begin_layer_prefix_image_over(
+                self.client,
+                self.config.canvas,
+                order_exclusive,
+                clear,
+            ) {
+                Err(Error::Unsupported("prefix clear with occupied minimum order")) => host
+                    .begin_layer_prefix_image(self.client, self.config.canvas, order_exclusive),
+                other => other,
+            }
+        };
+        match direct {
+            Ok(job) => Ok(job),
+            Err(Error::Io(_)) => self.begin_detached_prefix_capture(host, order_exclusive, clear),
+            Err(other) => Err(other),
+        }
+    }
+    pub(super) fn begin_screen_capture(
+        &self,
+        host: &mut dyn HostServices,
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        self.begin_prefix_capture(host, [i32::MAX, i32::MAX], [0, 0, 0, 255])
+    }
+    fn begin_detached_prefix_capture(
+        &self,
+        host: &mut dyn HostServices,
+        order_exclusive: [i32; 2],
+        clear: [u8; 4],
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        let mut layers = BTreeMap::<u32, Json>::new();
+        let mut has_min_order = false;
+        for (&id, entity) in &self.entities.nodes {
+            if !matches!(entity.kind, Kind::Name | Kind::Visual) {
+                continue;
+            }
+            let Ok(mut layer) = self.layer(host, id) else {
+                continue;
+            };
+            if let Some(spec) = self.surfaces.get(&id)
+                && let Some(initial) = &spec.initial
+            {
+                layer["paint"] = json!({"kind":"image","asset":initial});
+            }
+            if layer["order"][0].as_i64() == Some(i64::from(i32::MIN))
+                && layer["order"][1].as_i64() == Some(i64::from(i32::MIN))
+            {
+                has_min_order = true;
+            }
+            layers.insert(id, layer);
+        }
+        let mut commands = Vec::with_capacity(layers.len() + 1);
+        if clear != [0; 4] && !has_min_order {
+            let clear_id = (0..=layers.len() as u32 + 1)
+                .map(|n| u32::MAX - n)
+                .find(|id| !layers.contains_key(id))
+                .ok_or(Error::Limit("detached clear layer id"))?;
+            commands.push(json!({
+                "op": "put",
+                "layer": {
+                    "id": clear_id,
+                    "rect": [0, 0, self.config.canvas[0], self.config.canvas[1]],
+                    "paint": {"kind": "solid", "color": clear},
+                    "order": [i32::MIN, i32::MIN]
+                }
+            }));
+        }
+        // Emit layers in monotonically ascending ID order (parents are always
+        // created before children), stripping any dangling parent reference.
+        let valid_ids: BTreeSet<u32> = layers.keys().copied().collect();
+        for (_, mut layer) in layers {
+            if let Some(parent) = layer["parent"].as_u64()
+                && !valid_ids.contains(&(parent as u32))
+            {
+                layer["parent"] = Json::Null;
+            }
+            commands.push(json!({"op": "put", "layer": layer}));
+        }
+        let bytes = serde_json::to_vec(&commands).map_err(|e| Error::Io(e.to_string()))?;
+        host.begin_detached_layers_image(self.client, self.config.canvas, order_exclusive, &bytes)
     }
     fn query(&self, current: u32, query: &str) -> Result<Vec<u32>> {
         self.entities.query(current, self.main, query)

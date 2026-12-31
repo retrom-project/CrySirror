@@ -155,7 +155,7 @@ impl N2SystemVm {
         let mut thumbnail: Option<Arc<dyn crysirror_core::image_processing::ImageResource>> = None;
         if call.function == Builtin::Save && args.integer(0)? != 0 {
             if state.capture.is_none() {
-                if let Ok(job) = host.begin_frame_capture(self.client) {
+                if let Ok(job) = self.begin_screen_capture(host) {
                     state.capture = Some(job);
                 }
             }

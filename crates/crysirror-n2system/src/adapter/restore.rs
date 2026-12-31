@@ -449,8 +449,10 @@ impl N2SystemVm {
                         widget: false,
                         state: c.state,
                         activation: 0,
+                        pending_activation: None,
                         next: c.next,
                         disabled: c.disabled,
+                        last_widget: None,
                     },
                 )
             })

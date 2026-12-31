@@ -213,7 +213,16 @@ impl N2SystemVm {
             None
         };
         if state.capture.is_none() {
-            state.capture = Some(host.begin_frame_capture(self.client)?);
+            let order_exclusive = if effect {
+                [args.integer(1)? as i32, i32::MIN]
+            } else {
+                [i32::MAX, i32::MAX]
+            };
+            match self.begin_prefix_capture(host, order_exclusive, [0, 0, 0, 255]) {
+                Ok(job) => state.capture = Some(job),
+                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
         }
         let image = match state.capture.as_mut().unwrap().poll()? {
             ImageProcessState::Pending => return Ok(false),
@@ -352,8 +361,11 @@ impl N2SystemVm {
             let layer = self.layer(host, id)?;
             let order = [layer["order"][0].as_i64().context("Plain order")? as i32,
                 layer["order"][1].as_i64().context("Plain order")? as i32];
-            self.effects.get_mut(&id).unwrap().pending = Some(host.begin_layer_prefix_image(
-                self.client, self.config.canvas, order)?);
+            match self.begin_prefix_capture(host, order, [0; 4]) {
+                Ok(job) => self.effects.get_mut(&id).unwrap().pending = Some(job),
+                Err(Error::Limit("Canvas capture jobs")) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }

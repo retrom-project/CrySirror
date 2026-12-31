@@ -92,7 +92,7 @@ impl N2SystemVm {
                 let w = args.integer(4)?;
                 let h = args.integer(5)?;
                 ensure!(
-                    (1..=16384).contains(&w) && (1..=16384).contains(&h),
+                    (0..=16384).contains(&w) && (0..=16384).contains(&h),
                     "N2System dialogue box extent"
                 );
                 let id = self.visual(
@@ -100,7 +100,7 @@ impl N2SystemVm {
                     current,
                     args,
                     json!({"kind":"group"}),
-                    [w as u32, h as u32],
+                    [w.max(1) as u32, h.max(1) as u32],
                     None,
                 )?;
                 self.entities.nodes.get_mut(&id).unwrap().container = Some(args.truth(6)?);

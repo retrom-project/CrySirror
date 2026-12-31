@@ -174,19 +174,21 @@ impl Entities {
             !query.is_empty() && query.len() <= 1024,
             "N2System malformed entity query"
         );
+        let trimmed = query.trim_end_matches('/');
+        ensure!(!trimmed.is_empty(), "N2System malformed entity query");
         let mut selected = vec![current];
-        for (depth, part) in query.split('/').enumerate() {
+        for (depth, part) in trimmed.split('/').enumerate() {
             ensure!(
-                depth < 32 && !part.is_empty() && !part.contains('>'),
+                depth < 32 && !part.is_empty(),
                 "N2System unsupported entity query scope: {query}"
             );
             let (all_aliases, alias, main_scope, pattern) = if let Some(p) = part.strip_prefix("<@")
             {
-                (true, true, false, p)
+                (true, true, false, p.strip_suffix('>').unwrap_or(p))
             } else if let Some(p) = part.strip_prefix('@') {
                 (false, true, false, p)
             } else if let Some(p) = part.strip_prefix('<') {
-                (false, false, true, p)
+                (false, false, true, p.strip_suffix('>').unwrap_or(p))
             } else {
                 (false, false, false, part)
             };
@@ -195,6 +197,7 @@ impl Entities {
                     // Alias keys keep a literal leading '@' (see `alias`), so
                     // `@@NAME` addresses the alias "@NAME".
                     && !pattern.contains('<')
+                    && !pattern.contains('>')
                     && (alias || !pattern.contains('@')),
                 "N2System malformed entity query part {part:?} in {query:?}"
             );
