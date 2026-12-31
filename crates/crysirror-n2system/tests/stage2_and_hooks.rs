@@ -1766,4 +1766,277 @@ chapter main
             "live global # flags must persist across Load(slot)"
         );
     }
+
+    #[test]
+    fn wave6_d23_d24_d25_v08_regressions() {
+        let dir = TempDir::new("wave6-regressions");
+        let assets = dir.path().join("assets");
+        let writable = dir.path().join("save");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("cg")).unwrap();
+        fs::create_dir_all(assets.join("voice")).unwrap();
+        fs::create_dir_all(assets.join("system")).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+
+        write_tiny_png(&assets.join("cg/btn.png"));
+        // Minimal valid PCM WAV for <VOICE> tag so voice channel is created & played
+        let mut wav = Vec::new();
+        let samples = 441u32;
+        let data_bytes = samples * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&22050u32.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(wav.len() + data_bytes as usize, 0);
+        fs::write(assets.join("voice/v001.wav"), &wav).unwrap();
+        // Dummy movie file (fails decode gracefully, but exercises media_id allocation past entity 1024!)
+        fs::write(assets.join("cg/clip.mpg"), b"not-a-real-mpeg-stream-but-exists").unwrap();
+
+        // System.ini without [バックログ] position overrides to verify V-08 defaults,
+        // and with config=nss/sys_config.nss to verify call_chapter system-overlay cleanup.
+        let ini = "[スクリプト]\r\nsave=nss/sys_save.nss\r\nload=nss/sys_load.nss\r\nconfig=nss/sys_config.nss\r\n[バックログ]\r\nscript=nss/sys_backlog.nss\r\n";
+        let (ini_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(ini);
+        fs::write(assets.join("system/system.ini"), ini_sjis.as_ref()).unwrap();
+
+        let main_script = r#"
+function helper_two($a, $mode)
+{
+    if ($mode == "saved") {
+        $last_mode = "SAVED";
+        return;
+    }
+    $last_mode = "LOAD_ASK";
+}
+
+chapter main
+{
+    // D-24: call with 2 args setting $mode="saved", then call with 1 arg omitting $mode!
+    helper_two("a", "saved");
+    $r1 = $last_mode;
+    helper_two("b");
+    $r2 = $last_mode;
+    WriteFile("d24.txt", $r1 + "|" + $r2);
+
+    // D-23: allocate > 1050 transient entities so next entity.id > 1024, then CreateMovie!
+    $i = 0;
+    while ($i < 1060) {
+        CreateColor("tmp", 10, 0, 0, 10, 10, #000000);
+        Delete("tmp");
+        $i++;
+    }
+    CreateMovie("mv", 100, 0, 0, false, false, "cg/clip.mpg");
+    Delete("mv");
+    WriteFile("d23.txt", "ok");
+
+    // System overlay invoked via call_chapter without explicit Delete() must clean up on exit!
+    call_chapter nss/sys_config.nss;
+
+    // V-08: CreateBacklog with no SYSTEM_backlog_position_* vars must use non-zero defaults
+    CreateBacklog("bl_default", 10100);
+
+    // D-25: Dialogue with <VOICE> tag creates a voice Kind::Sound entity before Save(1)
+    SetFont("default", 24, #FFFFFF, #000000, 500, RIGHTDOWN);
+    CreateWindow("box", 100, 40, 420, 700, 120, false);
+    LoadText("main", "box", "text001", 600, 120, 0, 0);
+    Request("@text001", Enter);
+    WaitText("@text001", null);
+    WriteFile("d25_done.txt", "ok");
+
+<PRE box>
+[text001]
+<VOICE name="hero" class="hero" src="voice/v001.wav">
+Voiced dialogue line before save.<K>
+</PRE>
+}
+"#;
+        let save_script = "chapter main { Save(1); }\n";
+        let load_script = "chapter main { Load(1); }\n";
+        let config_script = r#"
+chapter main
+{
+    CreateColor("overlay_leak", 101000, 0, 0, 800, 600, #000000);
+    Wait(16);
+}
+"#;
+        let backlog_script = "chapter main { Wait(16); }\n";
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+        fs::write(assets.join("nss/sys_save.nss"), format!("\u{FEFF}{save_script}")).unwrap();
+        fs::write(assets.join("nss/sys_load.nss"), format!("\u{FEFF}{load_script}")).unwrap();
+        fs::write(assets.join("nss/sys_config.nss"), format!("\u{FEFF}{config_script}")).unwrap();
+        fs::write(assets.join("nss/sys_backlog.nss"), format!("\u{FEFF}{backlog_script}")).unwrap();
+
+        let make_rt = || {
+            let mut registry = AdapterRegistry::default();
+            register(&mut registry).unwrap();
+            let project = make_project(json!({
+                "entry": "main.nss",
+                "script_root": "nss",
+                "encoding": "utf-8",
+                "canvas": [800, 600],
+                "font": "default",
+                "platform": 100
+            }));
+            let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+            install_test_font(&mut rt, "default", "Voiced dialogue line before save.");
+            rt.set_canvas_image_presenter(true);
+            rt
+        };
+        let tick_once = |rt: &mut Runtime, input: InputFrame| -> Result<()> {
+            rt.tick(16, input)?;
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![160u8; (w * h * 4) as usize]),
+                ))))
+            })?;
+            Ok(())
+        };
+
+        let mut rt = make_rt();
+        for _ in 0..300 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt)["prepared"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Advance until main reaches <K> wait after D-24, D-23, V-08, and <VOICE> playback
+        for _ in 0..160 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let d = diagnostics_json(&rt);
+        assert!(d["error"].is_null(), "Wave 6 main error: {d}");
+
+        let st = rt.host.storage(ClientId(1)).unwrap();
+        let read_txt = |name: &str| {
+            let bytes = crysirror_resource::read_all(
+                st.open_read(&VfsPath::new(Mount::Save, name).unwrap())
+                    .unwrap()
+                    .as_ref(),
+                1024,
+            )
+            .unwrap();
+            resource::decode(&bytes, "auto").unwrap()
+        };
+        assert_eq!(
+            read_txt("d24.txt").trim(),
+            "SAVED|LOAD_ASK",
+            "D-24: omitted trailing function parameters must reset to default 0"
+        );
+        assert_eq!(
+            read_txt("d23.txt").trim(),
+            "ok",
+            "D-23: CreateMovie after >1024 entities must use recycled media slot id"
+        );
+
+        // Verify call_chapter system overlay (`sys_config.nss`) cleaned up its high-z layer on exit
+        let leaked_overlay = (1..2000u32).any(|id| {
+            rt.host
+                .engine
+                .layers
+                .get(ClientId(1), id)
+                .is_some_and(|l| l.order == [101000, 1])
+        });
+        assert!(
+            !leaked_overlay,
+            "call_chapter system overlay must destroy its un-deleted entities on return"
+        );
+
+        // V-08: Verify default backlog layer origin is (80, 90) on 800x600 (NOT (0, 0))
+        let mut found_bl = None;
+        for id in 1..2000u32 {
+            if let Some(l) = rt.host.engine.layers.get(ClientId(1), id)
+                && l.order == [10100, 1]
+            {
+                found_bl = Some(l.rect);
+                break;
+            }
+        }
+        let bl_rect = found_bl.expect("V-08 default backlog layer missing");
+        assert!(
+            bl_rect[0] >= 70.0 && bl_rect[1] >= 80.0,
+            "V-08: omitted SYSTEM_backlog_position_* must not default to (0,0), got {bl_rect:?}"
+        );
+
+        // D-25: Save(1) via KeyS while <VOICE> entity exists, then Load(1) on fresh VM!
+        tick_once(
+            &mut rt,
+            InputFrame {
+                buttons_down: buttons::KEY_S,
+                buttons_pressed: buttons::KEY_S,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..80 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            st.metadata(Mount::Save, "n2system-v1/slots/0001.json")
+                .unwrap()
+                .is_some(),
+            "D-25 slot 1 must exist"
+        );
+
+        let mut rt2 = make_rt();
+        for _ in 0..300 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt2)["prepared"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..40 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+        }
+        tick_once(
+            &mut rt2,
+            InputFrame {
+                buttons_down: buttons::KEY_L,
+                buttons_pressed: buttons::KEY_L,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..100 {
+            tick_once(&mut rt2, InputFrame::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let d2 = diagnostics_json(&rt2);
+        assert!(
+            d2["error"].is_null(),
+            "D-25: Load(1) with <VOICE> Kind::Sound must not crash with missing sound resource: {d2}"
+        );
+        for f in 0..80 {
+            let mut inp = InputFrame::default();
+            if f % 10 == 0 {
+                inp.buttons_down = buttons::ENTER;
+                inp.buttons_pressed = buttons::ENTER;
+            }
+            tick_once(&mut rt2, inp).unwrap();
+            if rt2.all_halted() {
+                break;
+            }
+        }
+        assert!(rt2.all_halted(), "D-25 restored gameplay must complete cleanly");
+        assert!(
+            rt2.host
+                .storage(ClientId(1))
+                .unwrap()
+                .metadata(Mount::Save, "d25_done.txt")
+                .unwrap()
+                .is_some(),
+            "D-25 restored gameplay must advance past <K>"
+        );
+    }
 }

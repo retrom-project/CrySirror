@@ -511,8 +511,19 @@ impl N2SystemVm {
                 log::warn!("N2System voice asset unavailable: {source:?}");
                 continue;
             };
-            let channel = if let Some(id) = self.voices.get(&character) {
-                *id
+            let channel = if let Some(&id) = self.voices.get(&character) {
+                if let Some(node) = self.entities.nodes.get_mut(&id)
+                    && let Kind::Sound {
+                        source: existing_src,
+                        playing,
+                        ..
+                    } = &mut node.kind
+                {
+                    *existing_src = source.clone();
+                    *playing = true;
+                }
+                self.sound_resources.entry(id).or_default();
+                id
             } else {
                 let id = self.entities.add(
                     format!("\u{1f}voice:{character}"),
@@ -527,6 +538,7 @@ impl N2SystemVm {
                     [0.; 2],
                 )?;
                 self.submit(host, vec![self.entity_group(id)?], vec![])?;
+                self.sound_resources.entry(id).or_default();
                 self.voices.insert(character, id);
                 id
             };

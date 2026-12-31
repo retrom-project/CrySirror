@@ -179,6 +179,7 @@ impl N2SystemVm {
         self.shortcut_job = None;
         self.interrupt = None;
         self.interrupt_roots.clear();
+        self.media_slots.clear();
         self.history.clear();
         self.history_newline = false;
         self.history_revision = self

@@ -81,6 +81,7 @@ pub enum Step {
     Choice(String),
     SelectEnd,
     Frame,
+    Chapter(String, String),
     Scene(String, String),
     ClearText,
     AppendText(String, u32),
@@ -560,11 +561,11 @@ impl Machine {
                     }
                 }
                 Instruction::Call(name, count) => {
-                    ensure!(
-                        thread.stack.len() >= count,
-                        "N2System native argument stack"
-                    );
                     if let Some(function) = Builtin::parse(&name) {
+                        ensure!(
+                            thread.stack.len() >= count,
+                            "N2System native argument stack"
+                        );
                         let arguments = thread.stack.split_off(thread.stack.len() - count);
                         let call = Call {
                             function,
@@ -604,17 +605,19 @@ impl Machine {
                         thread.push(Value::Null.into())?;
                         continue;
                     };
+                    // `BindArgument` already evaluated and assigned arguments
+                    // `0..count`. Reset any omitted trailing parameters to the
+                    // default empty value (`0`) so stale globals from an earlier
+                    // call with more arguments do not leak into this invocation.
                     let parameters = self.modules[&module].routines[&name].parameters.clone();
-                    let count = count.min(parameters.len());
-                    let args = thread.stack.split_off(thread.stack.len() - count);
-                    for (parameter, arg) in parameters.iter().zip(args) {
+                    for parameter in parameters.iter().skip(count) {
                         self.assign(
                             &Name {
                                 text: parameter.clone(),
                                 flag: false,
                                 explicit: true,
                             },
-                            arg.value,
+                            Value::Number(0.),
                         )?;
                     }
                     thread.call(module, name, true)?;
@@ -652,7 +655,7 @@ impl Machine {
                             .clone()
                             .context("N2System called chapter missing")?,
                     };
-                    thread.call(module, routine, false)?;
+                    return Ok(Step::Chapter(module, routine));
                 }
                 Instruction::Scene => {
                     let value = thread.pop()?.value;
@@ -763,6 +766,9 @@ impl Thread {
         self.stack
             .pop()
             .context("N2System evaluation stack underflow")
+    }
+    pub fn push_call(&mut self, module: String, routine: String, result: bool) -> Result<()> {
+        self.call(module, routine, result)
     }
     fn call(&mut self, module: String, routine: String, result: bool) -> Result<()> {
         ensure!(self.frames.len() < 256, "N2System call stack limit");

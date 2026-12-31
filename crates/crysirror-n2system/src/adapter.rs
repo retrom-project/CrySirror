@@ -194,6 +194,8 @@ struct Execution {
     movie_init: Option<u32>,
     seeks: Vec<u64>,
     retire_when_done: bool,
+    destroy_on_done: bool,
+    owned_scenes: Vec<u32>,
 }
 impl Execution {
     fn new(thread: Thread) -> Self {
@@ -239,6 +241,8 @@ impl Execution {
             movie_init: None,
             seeks: Vec::new(),
             retire_when_done: false,
+            destroy_on_done: false,
+            owned_scenes: Vec::new(),
         }
     }
 }
@@ -296,6 +300,7 @@ pub struct N2SystemVm {
     glyph_caches: BTreeMap<u32, font_cache::Cache>,
     sound_resources: BTreeMap<u32, media::SoundResource>,
     movies: BTreeMap<u32, media::Movie>,
+    media_slots: BTreeSet<u32>,
     modal_movie: Option<modal_movie::ModalMovie>,
     modal_movie_results: BTreeSet<u32>,
     paths: BTreeMap<u32, graphics::PathTrack>,
@@ -427,6 +432,7 @@ impl N2SystemVm {
             glyph_caches: BTreeMap::new(),
             sound_resources: BTreeMap::new(),
             movies: BTreeMap::new(),
+            media_slots: BTreeSet::new(),
             modal_movie: None,
             modal_movie_results: BTreeSet::new(),
             paths: BTreeMap::new(),
@@ -473,6 +479,27 @@ impl N2SystemVm {
             text_hook,
             text_hook_hits: 0,
         })
+    }
+    pub(super) fn alloc_media_id(&mut self) -> Result<u32> {
+        for slot in 0..1024u32 {
+            if self.media_slots.insert(slot) {
+                return Ok(slot);
+            }
+        }
+        bail!("N2System active movie capacity (1024)")
+    }
+    pub(super) fn free_media_id(&mut self, slot: u32) {
+        self.media_slots.remove(&slot);
+    }
+    fn is_system_overlay_module(&self, module: &str) -> bool {
+        self.named_shortcuts
+            .values()
+            .chain(self.shortcuts.values())
+            .chain(self.system_ini_shortcuts.values())
+            .any(|path| {
+                vm::module_name(path.split("->").next().unwrap_or(""))
+                    .is_ok_and(|m| m.eq_ignore_ascii_case(module))
+            })
     }
     pub(super) fn is_interrupt_entity(&self, mut id: u32) -> bool {
         let Some(interrupt) = self.interrupt else {
@@ -819,6 +846,23 @@ impl N2SystemVm {
             .filter(|&n| (8..=128).contains(&n))
         {
             self.backlog_word_in_row = Some(cols);
+        }
+        for (ini_key, var_name) in [
+            ("position_x", "SYSTEM_backlog_position_x"),
+            ("position_y", "SYSTEM_backlog_position_y"),
+            ("row_max", "SYSTEM_backlog_row_max"),
+            ("row_interval", "SYSTEM_backlog_row_interval"),
+            ("character_width", "SYSTEM_backlog_character_width"),
+        ] {
+            if let Some(val) = entry("バックログ", ini_key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0. ..=16384.).contains(v))
+            {
+                machine
+                    .variables
+                    .entry(var_name.into())
+                    .or_insert(Value::Number(val));
+            }
         }
         for (ini_key, var_name) in [
             ("icon_line", "SYSTEM_text_icon_line"),
@@ -1228,11 +1272,12 @@ impl N2SystemVm {
                     host.release_audio_resource(self.client, handle)?;
                 }
             }
-            if self.movies.remove(&entity.id).is_some() {
+            if let Some(movie) = self.movies.remove(&entity.id) {
                 host.media_request(
                     self.client,
-                    crysirror_core::service::MediaRequest::Remove { id: entity.id },
+                    crysirror_core::service::MediaRequest::Remove { id: movie.media_id },
                 )?;
+                self.free_media_id(movie.media_id);
             }
             if matches!(entity.kind, Kind::Sound { playing: true, .. }) {
                 host.submit_audio(
@@ -2461,17 +2506,25 @@ impl N2SystemVm {
                     }
                     if let Some(movie) = self.movies.get(&id).cloned() {
                         use crysirror_core::service::MediaRequest;
+                        let media_id = movie.media_id;
                         let request = match action {
-                            "Play" => MediaRequest::Play {
-                                id,
+                            "Play" if movie.alpha => MediaRequest::PlayAlpha {
+                                id: media_id,
                                 asset: movie.source,
                                 looping: movie.looping,
                                 audio: true,
                                 gain: movie.gain,
                             },
-                            "Stop" => MediaRequest::Stop { id },
-                            "Pause" => MediaRequest::Pause { id },
-                            "Resume" => MediaRequest::Resume { id },
+                            "Play" => MediaRequest::Play {
+                                id: media_id,
+                                asset: movie.source,
+                                looping: movie.looping,
+                                audio: true,
+                                gain: movie.gain,
+                            },
+                            "Stop" => MediaRequest::Stop { id: media_id },
+                            "Pause" => MediaRequest::Pause { id: media_id },
+                            "Resume" => MediaRequest::Resume { id: media_id },
                             _ => {
                                 // Visibility, locking and blend requests still
                                 // follow the ordinary retained visual branch.
@@ -2822,7 +2875,20 @@ impl N2SystemVm {
             .collect::<Vec<_>>();
         for id in retired {
             if let Some(state) = self.threads.remove(&id) {
+                let destroy = state.destroy_on_done;
+                let owned_scenes = state.owned_scenes.clone();
                 self.release_execution(host, state)?;
+                if destroy {
+                    for scene_root in owned_scenes {
+                        if self.entities.nodes.contains_key(&scene_root) {
+                            self.destroy(host, scene_root)?;
+                        }
+                    }
+                    if self.entities.nodes.contains_key(&id) {
+                        self.destroy(host, id)?;
+                    }
+                    continue;
+                }
             }
             // Scene resources may outlive their calling script. Retire only
             // the execution; keep their native ownership group until empty.
@@ -3092,6 +3158,36 @@ impl N2SystemVm {
                             }
                             break;
                         }
+                        Step::Chapter(module, routine) => {
+                            if self.is_system_overlay_module(&module) {
+                                ensure!(
+                                    self.threads.len() < 255,
+                                    "N2System chapter thread capacity"
+                                );
+                                let child = self.entities.root(routine.clone())?;
+                                self.submit(host, vec![self.entity_group(child)?], vec![])?;
+                                let mut child_state = Execution::new(self.machine.start(
+                                    &module,
+                                    Some(&routine),
+                                    routine.clone(),
+                                )?);
+                                child_state.interrupt = state.interrupt;
+                                if state.interrupt {
+                                    self.interrupt_roots.insert(child);
+                                }
+                                child_state.retire_when_done = true;
+                                child_state.destroy_on_done = true;
+                                if state.destroy_on_done {
+                                    state.owned_scenes.push(child);
+                                }
+                                child_state.thread.scopes = state.thread.inherited_scopes()?;
+                                self.threads.insert(child, child_state);
+                                state.wait = Wait::Join(child);
+                                break;
+                            } else {
+                                state.thread.push_call(module, routine, false)?;
+                            }
+                        }
                         Step::Scene(module, routine) => {
                             ensure!(self.threads.len() < 255, "N2System scene thread capacity");
                             let child = self.entities.root(routine.clone())?;
@@ -3106,6 +3202,9 @@ impl N2SystemVm {
                                 self.interrupt_roots.insert(child);
                             }
                             child_state.retire_when_done = true;
+                            if state.destroy_on_done {
+                                state.owned_scenes.push(child);
+                            }
                             child_state.thread.scopes = state.thread.inherited_scopes()?;
                             self.threads.insert(child, child_state);
                             state.wait = Wait::Join(child);
@@ -3249,7 +3348,7 @@ impl VmAdapter for N2SystemVm {
     }
     fn diagnostics(&self) -> Vec<u8> {
         let mut ordered: Vec<(&u32, &Execution)> = self.threads.iter().collect();
-        ordered.sort_by_key(|(id, exec)| (!exec.interrupt, **id));
+        ordered.sort_by_key(|(id, exec)| (!exec.interrupt, !exec.destroy_on_done, !exec.enabled, **id));
         let active_threads: Vec<String> = ordered
             .into_iter()
             .take(16)

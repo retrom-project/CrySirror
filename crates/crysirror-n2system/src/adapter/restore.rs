@@ -709,9 +709,14 @@ impl N2SystemVm {
             );
         }
         for (id, mut movie) in checkpoint.movies {
+            let Ok(media_id) = self.alloc_media_id() else {
+                log::warn!("N2System restored movie {id} skipped: active movie capacity");
+                continue;
+            };
+            movie.media_id = media_id;
             let request = if movie.alpha {
                 MediaRequest::PlayAlpha {
-                    id,
+                    id: media_id,
                     asset: movie.source.clone(),
                     looping: movie.looping,
                     audio: true,
@@ -719,7 +724,7 @@ impl N2SystemVm {
                 }
             } else {
                 MediaRequest::Play {
-                    id,
+                    id: media_id,
                     asset: movie.source.clone(),
                     looping: movie.looping,
                     audio: true,
@@ -734,8 +739,10 @@ impl N2SystemVm {
                     vec![json!({"op":"set_paint","id":id,"paint":{"kind":"image","asset":path}})],
                     vec![],
                 )?;
+                self.movies.insert(id, movie);
+            } else {
+                self.free_media_id(media_id);
             }
-            self.movies.insert(id, movie);
         }
 
         // Restore metadata, shortcuts, display flags, and video hold layer.
@@ -780,11 +787,27 @@ impl N2SystemVm {
                 },
             );
         }
+        // Guarantee every restored `Kind::Sound` entity (including dialogue
+        // `<VOICE>` channels that were created without an explicit SoundCp)
+        // has a side-table `SoundResource` entry so `sound_ready` never fails.
+        let voice_channels: BTreeSet<u32> = self.voices.values().copied().collect();
+        for entity in self.entities.nodes.values() {
+            if matches!(entity.kind, Kind::Sound { .. }) {
+                self.sound_resources.entry(entity.id).or_default();
+            }
+        }
+        // Only auto-restart non-voice playing sounds (BGM / looping SE / active
+        // script sounds); one-shot `<VOICE>` channels should not replay stale
+        // finished voice lines when loading a slot.
         self.restore_sounds = self
             .entities
             .nodes
             .values()
-            .filter(|e| matches!(e.kind, Kind::Sound { playing: true, .. }))
+            .filter(|e| {
+                matches!(e.kind, Kind::Sound { playing: true, .. })
+                    && !voice_channels.contains(&e.id)
+                    && !e.name.starts_with("\u{1f}voice:")
+            })
             .map(|e| e.id)
             .collect();
         Ok(())
@@ -817,9 +840,16 @@ impl N2SystemVm {
             if !self.entities.nodes.contains_key(&id) {
                 continue;
             }
-            if !self.sound_ready(host, id)? {
-                self.restore_sounds.push(id);
-                continue;
+            match self.sound_ready(host, id) {
+                Ok(false) => {
+                    self.restore_sounds.push(id);
+                    continue;
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    log::warn!("N2System restored sound {id} unavailable, skipping: {err:#}");
+                    continue;
+                }
             }
             let state = scratch.get_or_insert_with(|| {
                 Execution::new(Thread {
@@ -833,7 +863,9 @@ impl N2SystemVm {
                     ..Default::default()
                 })
             });
-            self.play_sound(host, state, id)?;
+            if let Err(err) = self.play_sound(host, state, id) {
+                log::warn!("N2System restored sound {id} play failed, skipping: {err:#}");
+            }
         }
         if let Some(mut state) = scratch {
             // Transfer preparation ownership to the VM before dropping the

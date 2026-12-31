@@ -10,8 +10,8 @@ impl N2SystemVm {
         host: &mut dyn HostServices,
         id: u32,
     ) -> Result<bool> {
-        if self.movies.contains_key(&id) {
-            let info = host.media_info(self.client, id)?;
+        if let Some(movie) = self.movies.get(&id) {
+            let info = host.media_info(self.client, movie.media_id)?;
             ensure!(
                 info.phase != MediaPhase::Failed,
                 "N2System waited movie failed"
@@ -146,8 +146,10 @@ impl N2SystemVm {
             };
             let mut active = Vec::new();
             for &id in ids {
-                if self.movies.contains_key(&id) && self.playback_wait_active(host, id)? {
-                    active.push(id);
+                if let Some(movie) = self.movies.get(&id)
+                    && self.playback_wait_active(host, id)?
+                {
+                    active.push(movie.media_id);
                 }
             }
             if active.is_empty() {
@@ -157,8 +159,8 @@ impl N2SystemVm {
             // skipping. It must not also activate a dialogue/choice/menu.
             input.buttons_pressed &= !mask;
             if *allow_movie_skip {
-                for id in active {
-                    host.media_request(self.client, MediaRequest::Stop { id })?;
+                for media_id in active {
+                    host.media_request(self.client, MediaRequest::Stop { id: media_id })?;
                 }
             }
             break;

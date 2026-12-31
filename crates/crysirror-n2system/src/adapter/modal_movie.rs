@@ -18,6 +18,7 @@ pub(super) struct ModalMovie {
     hidden_widgets: Vec<u32>,
     root: Option<u32>,
     video: Option<u32>,
+    media_id: Option<u32>,
     surface: Option<String>,
     initialized: bool,
     shown: bool,
@@ -74,6 +75,7 @@ impl N2SystemVm {
             hidden_widgets: Vec::new(),
             root: None,
             video: None,
+            media_id: None,
             surface: None,
             initialized: false,
             shown: false,
@@ -121,11 +123,12 @@ impl N2SystemVm {
                 modal.paused_audio.push(channel);
             }
         }
-        for &id in self.movies.keys() {
-            let info = host.media_info(self.client, id)?;
+        for movie in self.movies.values() {
+            let media_id = movie.media_id;
+            let info = host.media_info(self.client, media_id)?;
             if !info.paused && matches!(info.phase, MediaPhase::Loading | MediaPhase::Playing) {
-                host.media_request(self.client, MediaRequest::Pause { id })?;
-                modal.paused_media.push(id);
+                host.media_request(self.client, MediaRequest::Pause { id: media_id })?;
+                modal.paused_media.push(media_id);
             }
         }
         let widgets: Vec<_> = self
@@ -168,11 +171,13 @@ impl N2SystemVm {
         self.submit(host, vec![
             json!({"op":"put","layer":{"id":root,"order":[i32::MAX,0],"rect":[0,0,size[0],size[1]],"paint":{"kind":"solid","color":[0,0,0,255]}}}),
         ], vec![])?;
+        let media_id = self.alloc_media_id()?;
+        modal.media_id = Some(media_id);
         modal.surface = Some(
             host.media_request(
                 self.client,
                 MediaRequest::Play {
-                    id: video,
+                    id: media_id,
                     asset: modal.source.clone(),
                     looping: false,
                     audio: true,
@@ -199,6 +204,7 @@ impl N2SystemVm {
                 return Ok(false);
             }
             let video = modal.video.unwrap();
+            let media_id = modal.media_id.unwrap();
             if modal.confirming {
                 let events: Vec<crysirror_scene::ui::UiEvent> = serde_json::from_slice(
                     &host.query_engine(self.client, EngineQuery::DialogEvents)?,
@@ -215,11 +221,11 @@ impl N2SystemVm {
                         return Ok(true);
                     }
                     ensure!(event.value == 2., "N2System movie confirmation value");
-                    host.media_request(self.client, MediaRequest::Resume { id: video })?;
+                    host.media_request(self.client, MediaRequest::Resume { id: media_id })?;
                 }
                 return Ok(false);
             }
-            let info = host.media_info(self.client, video)?;
+            let info = host.media_info(self.client, media_id)?;
             if info.phase == MediaPhase::Failed {
                 log::warn!(
                     "N2System MoviePlay decoder failed: {}, skipping cleanly",
@@ -234,7 +240,7 @@ impl N2SystemVm {
             }
             if modal.allow_skip && input.buttons_pressed & buttons::ENTER != 0 {
                 use crysirror_scene::ui::dialog::{DialogButton, DialogSpec};
-                host.media_request(self.client, MediaRequest::Pause { id: video })?;
+                host.media_request(self.client, MediaRequest::Pause { id: media_id })?;
                 let dialog = DialogSpec {
                     id: 65535,
                     title: String::new(),
@@ -301,12 +307,13 @@ impl N2SystemVm {
         if modal.confirming {
             remember(self.submit(host, vec![], vec![json!({"op":"close_dialog","id":65535})]));
         }
-        if let Some(id) = modal.video {
+        if let Some(id) = modal.media_id {
             remember(
                 host.media_request(self.client, MediaRequest::Remove { id })
                     .map(|_| ())
                     .map_err(Into::into),
             );
+            self.free_media_id(id);
         }
         if let Some(root) = modal.root {
             remember(self.destroy(host, root));

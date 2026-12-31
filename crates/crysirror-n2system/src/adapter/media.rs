@@ -40,6 +40,8 @@ pub(super) struct Movie {
     pub surface: String,
     #[serde(default)]
     pub alpha: bool,
+    #[serde(default)]
+    pub media_id: u32,
 }
 impl N2SystemVm {
     pub(super) fn sound_ready(&mut self, host: &mut dyn HostServices, id: u32) -> Result<bool> {
@@ -344,12 +346,19 @@ impl N2SystemVm {
                         1.
                     };
                     let id = self.create(host, current, &args.string(0)?, Kind::Visual, [1.; 2])?;
+                    let media_id = self.alloc_media_id()?;
                     let request = if alpha {
-                        MediaRequest::PlayAlpha { id, asset: source.clone(), looping, audio: true, gain }
+                        MediaRequest::PlayAlpha { id: media_id, asset: source.clone(), looping, audio: true, gain }
                     } else {
-                        MediaRequest::Play { id, asset: source.clone(), looping, audio: true, gain }
+                        MediaRequest::Play { id: media_id, asset: source.clone(), looping, audio: true, gain }
                     };
-                    let surface = host.media_request(self.client, request)?.relative().to_owned();
+                    let surface = match host.media_request(self.client, request) {
+                        Ok(s) => s.relative().to_owned(),
+                        Err(e) => {
+                            self.free_media_id(media_id);
+                            return Err(e.into());
+                        }
+                    };
                     self.movies.insert(
                         id,
                         Movie {
@@ -358,12 +367,14 @@ impl N2SystemVm {
                             gain,
                             surface,
                             alpha,
+                            media_id,
                         },
                     );
                     state.movie_init = Some(id);
                     id
                 };
-                let info = host.media_info(self.client, id)?;
+                let media_id = self.movies[&id].media_id;
+                let info = host.media_info(self.client, media_id)?;
                 if matches!(info.phase, MediaPhase::Failed)
                     || (info.size.is_none()
                         && matches!(info.phase, MediaPhase::Ended | MediaPhase::Stopped))
@@ -372,8 +383,10 @@ impl N2SystemVm {
                         "N2System CreateMovie unavailable/failed for entity {id} ({:?}), continuing gracefully",
                         info.phase
                     );
-                    self.movies.remove(&id);
-                    let _ = host.media_request(self.client, MediaRequest::Remove { id });
+                    if let Some(movie) = self.movies.remove(&id) {
+                        let _ = host.media_request(self.client, MediaRequest::Remove { id: movie.media_id });
+                        self.free_media_id(movie.media_id);
+                    }
                     self.destroy(host, id)?;
                     state.movie_init = None;
                     self.machine.complete(&mut state.thread, Value::Null)?;
@@ -484,11 +497,11 @@ impl N2SystemVm {
                                     position.saturating_mul(rate) / 1000,
                                 )?);
                             }
-                        } else if self.movies.contains_key(&id) {
+                        } else if let Some(movie) = self.movies.get(&id) {
                             host.media_request(
                                 self.client,
                                 MediaRequest::Seek {
-                                    id,
+                                    id: movie.media_id,
                                     position_ms: position,
                                 },
                             )?;
@@ -535,8 +548,8 @@ impl N2SystemVm {
                             Builtin::PassageTime => position,
                             _ => duration.saturating_sub(position),
                         };
-                    } else if self.movies.contains_key(&id) {
-                        let info = host.media_info(self.client, id)?;
+                    } else if let Some(movie) = self.movies.get(&id) {
+                        let info = host.media_info(self.client, movie.media_id)?;
                         if info.phase == MediaPhase::Loading {
                             return Ok(false);
                         }

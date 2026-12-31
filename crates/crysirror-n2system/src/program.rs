@@ -400,10 +400,11 @@ impl Compiler {
                         self.code[guard] = Instruction::Argument(name.clone(), i, self.code.len());
                     }
                 }
-                self.emit(Instruction::Call(
-                    name.clone(),
-                    if builtin { args.len() } else { 0 },
-                ))?;
+                // For builtins, `count` is the number of arguments left on the
+                // stack; for user functions, `BindArgument` already popped and
+                // bound `0..args.len()`, so `count = args.len()` tells the VM
+                // which omitted trailing parameters to reset to default `0`.
+                self.emit(Instruction::Call(name.clone(), args.len()))?;
             }
             Expr::Curve(points) => {
                 for (x, y, _) in points {

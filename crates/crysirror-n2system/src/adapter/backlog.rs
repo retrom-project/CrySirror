@@ -98,12 +98,17 @@ impl N2SystemVm {
             );
             Ok(value)
         };
-        let x = number("SYSTEM_backlog_position_x", 0.)?;
-        let y = number("SYSTEM_backlog_position_y", 0.)?;
-        let pitch = number("SYSTEM_backlog_row_interval", self.style.size as f32)? as u32;
-        let rows = number("SYSTEM_backlog_row_max", 12.)? as u32;
+        let default_x = (self.config.canvas[0] as f32 * 0.10).round();
+        let default_y = (self.config.canvas[1] as f32 * 0.15).round();
+        let default_pitch = (self.style.size as f32 * 1.5)
+            .round()
+            .max(self.style.size as f32);
+        let x = number("SYSTEM_backlog_position_x", default_x)?;
+        let y = number("SYSTEM_backlog_position_y", default_y)?;
+        let pitch = number("SYSTEM_backlog_row_interval", default_pitch)? as u32;
+        let rows = number("SYSTEM_backlog_row_max", 14.)? as u32;
         let cell = number("SYSTEM_backlog_character_width", self.style.size as f32)? as u32;
-        let cols = self.backlog_word_in_row.unwrap_or(32);
+        let cols = self.backlog_word_in_row.unwrap_or(26);
         let raw_width = cell.checked_mul(cols).context("N2System backlog width")?;
         let max_width = self.config.canvas[0]
             .saturating_sub(x.max(0.) as u32)
