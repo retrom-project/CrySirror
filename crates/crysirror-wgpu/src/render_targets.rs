@@ -124,10 +124,34 @@ impl Renderer {
     #[cfg(target_arch = "wasm32")]
     pub fn render_target_readback(
         &mut self,
-        _: &mut Assets,
-        _: &Target,
+        assets: &mut Assets,
+        target: &Target,
     ) -> Result<Option<Arc<dyn crysirror_core::service::AssetReader>>> {
-        anyhow::bail!("browser target readback requires a presenter-owned asynchronous transfer")
+        let source = Self::target_key(assets, target);
+        if self.pending_target_outputs.contains(&source) {
+            return Ok(None);
+        }
+        let Some(texture) = self.textures.get(&source) else {
+            return Ok(None);
+        };
+        let src_tex = texture.texture.clone();
+        ensure!(
+            [src_tex.width(), src_tex.height()] == target.spec.size,
+            "target readback dimensions changed"
+        );
+        let rev = self.target_write_revisions.get(&source).copied().unwrap_or(0);
+        let readback_key = format!("target:{source}:{rev}");
+        let Some(pixels) = self.browser_readbacks.poll_or_start(
+            &self.gpu,
+            &readback_key,
+            &src_tex,
+            target.spec.size,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+            pixels,
+        ))))
     }
     pub(super) fn target_key(assets: &Assets, target: &Target) -> String {
         format!(
@@ -205,9 +229,11 @@ impl Renderer {
                 targets.insert(Self::target_key(assets, target), target.clone());
             }
         }
-        // Retire superseded generations before reserving replacements. Queued
-        // wgpu command buffers retain old textures through their submissions.
-        self.retire_unused_textures(assets)?;
+        // Retire superseded generations only when allocating a missing target
+        // (avoids redundant per-frame `frame_cache_keys` scans on steady frames).
+        if targets.keys().any(|key| !self.textures.contains_key(key)) {
+            self.retire_unused_textures(assets)?;
+        }
         for (key, target) in targets {
             if self.textures.contains_key(&key) {
                 continue;

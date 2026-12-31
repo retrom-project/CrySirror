@@ -6,8 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 description = "Engine-owned 2D deformable puppets (Live2D/E-mote class): rig format, evaluator and the PuppetSource interface"
 
+[features]
+default = ["full-image"]
+full-image = ["crysirror-image/full-image"]
+
 [dependencies]
-crysirror-image.workspace = true
+crysirror-image = { path = "../crysirror-image", default-features = false }
 crysirror-puppet-physics.workspace = true
 serde.workspace = true
 serde_json.workspace = true

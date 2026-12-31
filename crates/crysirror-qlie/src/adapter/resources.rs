@@ -69,7 +69,7 @@ pub(super) fn prepare(
             programs.insert(logical.clone(), parsed);
             continue;
         }
-        match crate::program::decode_text(&bytes) {
+        match crate::program::decode_with_patch(&bytes, translation) {
             Ok(decoded) => {
                 decoded_texts.insert(path.clone(), decoded.clone());
                 text.insert(logical.clone(), decoded);

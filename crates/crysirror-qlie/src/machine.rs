@@ -293,7 +293,7 @@ impl Machine {
             "#quot" => Ok(Value::Text("\"".into())),
             "false" | "null" | "nil" => Ok(Value::Int(0)),
             "self" => Ok(Value::Text(self.reader_path().to_owned())),
-            "selffilename" | "selffilepath" => {
+            "selffilename" | "selffilepath" | "selfloadfilename" | "selfloadfilepath" => {
                 // Generated ET/NT commands execute in their lexical reader;
                 // their temporary module names are not native script files.
                 let reader = if self.transient.contains(self.reader_path()) {
@@ -306,14 +306,16 @@ impl Machine {
                 } else {
                     self.reader_path()
                 };
-                Ok(Value::Text(if name == "selffilepath" {
-                    reader
-                        .rsplit_once('/')
-                        .map(|(path, _)| format!("{path}/"))
-                        .unwrap_or_default()
-                } else {
-                    reader.to_owned()
-                }))
+                Ok(Value::Text(
+                    if matches!(name.as_str(), "selffilepath" | "selfloadfilepath") {
+                        reader
+                            .rsplit_once('/')
+                            .map(|(path, _)| format!("{path}/"))
+                            .unwrap_or_default()
+                    } else {
+                        reader.to_owned()
+                    },
+                ))
             }
             "selfthreadname" => Ok(Value::Text(self.thread_kind().native_name().into())),
             _ => bail!("undefined QLIE variable {name}"),
@@ -2832,6 +2834,33 @@ mod init_cell_tests {
         assert_eq!(m.value("done").unwrap(), Value::Int(1));
         assert!(m.stack.is_empty());
         assert!(!m.frame.inline);
+    }
+
+    #[test]
+    fn selfloadfilename_and_selfloadfilepath_return_non_transient_root_reader() {
+        let mut m = machine_with_modules(
+            &[
+                (
+                    "script/sceneskipmenu/main.s",
+                    "\
+@@Top
+\\gvar,str,load_name,load_dir
+\\cal,load_name=SelfLoadFileName
+\\cal,load_dir=SelfLoadFilePath
+",
+                ),
+            ],
+            "script/sceneskipmenu/main.s",
+        );
+        run_until_halt(&mut m, 20);
+        assert_eq!(
+            m.value("load_name").unwrap(),
+            Value::Text("script/sceneskipmenu/main.s".into())
+        );
+        assert_eq!(
+            m.value("load_dir").unwrap(),
+            Value::Text("script/sceneskipmenu/".into())
+        );
     }
 
     #[test]

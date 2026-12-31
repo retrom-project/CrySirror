@@ -13,7 +13,7 @@ impl Renderer {
         filter: Option<(String, String)>,
         output: Option<(String, [u32; 2], u64)>,
         consume: bool,
-        records: &mut Vec<FilterGpu>,
+        records: &mut FilterRecords,
         vertices: &mut Vec<clip_sampling::LayerVertex>,
         draws: &mut Vec<Draw>,
         assets: &Assets,
@@ -48,8 +48,7 @@ impl Renderer {
             if destination {
                 pass_record.c[3] = (pass_record.c[3] as u32 | (1u32 << 20)) as f32;
             }
-            let index = records.len() as f32;
-            records.push(pass_record);
+            let index = records.push(pass_record);
             let mut quad = clip_sampling::quad(p, canvas, color);
             for vertex in &mut quad {
                 vertex.filter = index;

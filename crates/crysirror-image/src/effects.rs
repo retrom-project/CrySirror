@@ -329,12 +329,12 @@ pub enum ImageEffect {
     /// Shared vector scene nodes drawn over the existing image (source-over;
     /// untouched pixels keep their bytes). No bitmap/texture brushes.
     VectorScene {
-        nodes: Vec<crate::vector_scene::VectorNode>,
+        nodes: Vec<crysirror_core::vector_scene::VectorNode>,
     },
     /// Two-input vector scene: the second input is bitmap id 0 for bitmap and
     /// texture brushes (image draws, texture fills).
     VectorScenePair {
-        nodes: Vec<crate::vector_scene::VectorNode>,
+        nodes: Vec<crysirror_core::vector_scene::VectorNode>,
     },
     /// Two-input perspective copy: map `source` (x, y, w, h) of the second
     /// input onto the destination quad (top-left, top-right, bottom-right,
@@ -929,7 +929,13 @@ impl ImageSurface {
             return self.draw_vector(path, check);
         }
         if let ImageEffect::VectorScene { nodes } = effect {
+            #[cfg(feature = "full-image")]
             return crate::vector_scene::draw_onto(self, nodes, &Default::default(), check);
+            #[cfg(not(feature = "full-image"))]
+            {
+                let _ = nodes;
+                anyhow::bail!("vector scene rendering is disabled in this build");
+            }
         }
         if let ImageEffect::FloatingLines{lines}=effect{return self.floating_lines(lines,check);}
         if let ImageEffect::NeighborRelief{spec}=effect{return spec.apply(self,check);}

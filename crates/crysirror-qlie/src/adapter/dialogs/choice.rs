@@ -56,13 +56,17 @@ impl QlieVm {
     ) -> Result<bool> {
         if self.choice.is_none() {
             let text = |i: usize| a.get(i).map(Value::text).unwrap_or_default();
-            let message = text(0).replace("[n]", "\n");
+            let raw_message = text(0).replace("[n]", "\n");
+            let message = self.translate_plain_text(&raw_message);
             let (title, buttons, push): (String, Vec<(String, i32)>, bool) = match op {
                 "d1" | "d2" | "d3" => {
                     let count = usize::from(op.as_bytes()[1] - b'0');
                     ensure!(a.len() == 2 + count, "QLIE message dialog ABI");
-                    let title = text(1).replace("[n]", "\n");
-                    let buttons = (0..count).map(|i| (text(2 + i), i as i32 + 1)).collect();
+                    let raw_title = text(1).replace("[n]", "\n");
+                    let title = self.translate_plain_text(&raw_title);
+                    let buttons = (0..count)
+                        .map(|i| (self.translate_plain_text(&text(2 + i)), i as i32 + 1))
+                        .collect();
                     (title, buttons, op != "d1")
                 }
                 _ => {
@@ -75,9 +79,13 @@ impl QlieVm {
                     set.dedup();
                     let buttons = set
                         .into_iter()
-                        .map(|i| (MSG_BUTTONS[i].1.to_owned(), MSG_BUTTONS[i].2))
+                        .map(|i| (self.translate_plain_text(MSG_BUTTONS[i].1), MSG_BUTTONS[i].2))
                         .collect();
-                    (msg_caption(&text(1)).to_owned(), buttons, op != "sd1")
+                    (
+                        self.translate_plain_text(msg_caption(&text(1))),
+                        buttons,
+                        op != "sd1",
+                    )
                 }
             };
             let root = 0x40000100;

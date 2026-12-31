@@ -11,6 +11,7 @@ struct Slot {
     size: [u32; 2],
     output: Option<wgpu::Texture>,
     history: Option<wgpu::Texture>,
+    #[cfg(feature = "full-renderer")]
     declaration: Option<Arc<crysirror_puppet::PuppetFrame>>,
     dependencies: Vec<String>,
 }
@@ -114,6 +115,7 @@ impl MeshFrameHistory for Client {
                 size,
                 output: None,
                 history: None,
+                #[cfg(feature = "full-renderer")]
                 declaration: None,
                 dependencies: Vec::new(),
             },
@@ -168,6 +170,7 @@ impl Provider {
         serde_json::json!({"copies":self.copies.load(Ordering::Relaxed),"renders":self.renders.load(Ordering::Relaxed),"readbacks":self.readbacks.load(Ordering::Relaxed)})
     }
     /// Admit a logical declaration without mutating its previous picture.
+    #[cfg(feature = "full-renderer")]
     pub fn begin(
         &self,
         client: u32,
@@ -251,6 +254,7 @@ impl Provider {
             .and_then(|s| s.history.clone())
             .context("frame-history texture has not been admitted")
     }
+    #[cfg(feature = "full-renderer")]
     pub fn complete(
         &self,
         client: u32,

@@ -2,6 +2,7 @@
 
 /// MD5 digest for legacy file/protocol compatibility. The result is raw16-byte
 /// digest data; callers choose their native textual encoding separately.
+#[cfg(feature = "full-resource")]
 pub fn md5_legacy(bytes: &[u8]) -> [u8; 16] {
     use md5::{Digest, Md5};
     let digest = Md5::digest(bytes);

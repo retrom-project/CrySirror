@@ -115,6 +115,7 @@ members = [
     "crates/crysirror-majiro",
     "crates/crysirror-silky",
     "crates/crysirror-qlie",
+    "crates/crysirror-qlie-web",
     "crates/crysirror-minori",
     "crates/crysirror-entisgls",
     "crates/crysirror-sugarpot",
@@ -313,6 +314,14 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 32
+
+# Size-optimized release profile for the standalone browser WebAssembly core.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 # The dev36 interpreter also checks host integer overflow in optimized builds.
 [profile.release.package.crysirror-clr]

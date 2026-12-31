@@ -132,14 +132,14 @@ impl GpuTimings {
     }
     /// Controlled capture/shutdown only. Live frames never call this fence.
     pub fn finish_offline(&mut self, gpu: &Gpu) -> anyhow::Result<()> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(20);
         while self.pending() > 0 {
             self.poll(gpu)?;
             if self.pending() == 0 {
                 break;
             }
             let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
+                .checked_duration_since(web_time::Instant::now())
                 .ok_or_else(|| anyhow::anyhow!("GPU profiler completion timed out"))?;
             gpu.device.poll(wgpu::PollType::Wait {
                 submission_index: None,

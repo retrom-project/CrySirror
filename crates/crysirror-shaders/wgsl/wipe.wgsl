@@ -56,7 +56,7 @@ fn inside(uv: vec2<f32>) -> bool {
 
 fn sample_or_zero(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>) -> vec4<f32> {
     if (!inside(uv)) { return vec4<f32>(0.0); }
-    return textureSample(tex, smp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    return textureSampleLevel(tex, smp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
 }
 
 fn alpha_over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
@@ -174,7 +174,7 @@ fn scale_uv(mode: i32, rate_in: f32) -> vec4<f32> {
 
 fn sample_uv_box(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, box: vec4<f32>, alpha: f32) -> vec4<f32> {
     let sample_uv = box.xy + uv * box.zw;
-    let c = textureSample(tex, smp, clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let c = textureSampleLevel(tex, smp, clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
     return vec4<f32>(c.rgb, c.a * alpha);
 }
 
@@ -182,14 +182,14 @@ fn sample_mosaic(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, size: f32) -
     let dims = vec2<f32>(textureDimensions(tex));
     let cell = max(vec2<f32>(1.0), vec2<f32>(size));
     let px = floor(uv * dims / cell) * cell + 0.5 * cell;
-    return textureSample(tex, smp, clamp(px / dims, vec2<f32>(0.0), vec2<f32>(1.0)));
+    return textureSampleLevel(tex, smp, clamp(px / dims, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
 }
 
 fn explosion(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: vec2<f32>, power: f32) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     let delta = (center - uv) * power / 16.0;
     for (var i = 0; i < 16; i = i + 1) {
-        sum += textureSample(tex, smp, clamp(uv + delta * f32(i), vec2<f32>(0.0), vec2<f32>(1.0)));
+        sum += textureSampleLevel(tex, smp, clamp(uv + delta * f32(i), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
     }
     return sum / 16.0;
 }
@@ -234,8 +234,8 @@ fn triangular_parameter(kind: i32, reverse: bool, progress: f32) -> f32 {
 fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     let kind = i32(round(wipe.kind_progress.x));
     let p = clamp(wipe.kind_progress.y, 0.0, 1.0);
-    let current = textureSample(current_tex, current_smp, uv);
-    let next = textureSample(next_tex, next_smp, uv);
+    let current = textureSampleLevel(current_tex, current_smp, uv, 0.0);
+    let next = textureSampleLevel(next_tex, next_smp, uv, 0.0);
 
     // After WIPE starts, FRONT is the newly prepared scene and NEXT is the
     // saved old scene.  C_tnm_wnd::disp_proc_wipe_for_cross_fade draws
@@ -265,7 +265,7 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     }
     if (kind == 1001) {
         if (p >= 1.0) { return current; }
-        let rule = round(textureSample(mask_tex, mask_smp, uv).r * 255.0);
+        let rule = round(textureSampleLevel(mask_tex, mask_smp, uv, 0.0).r * 255.0);
         let level = select(rule, 255.0 - rule, option(1) != 0.0);
         let phase = option(0);
         if (option(2) == 0.0) { return select(next, current, phase >= level); }
@@ -524,14 +524,14 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         if (cells > 0.0) {
             muv = fract(muv * cells);
             if (i32(option(4)) != 0 && (muv.x < 0.03 || muv.y < 0.03 || muv.x > 0.97 || muv.y > 0.97)) { mask_value = 1.0; }
-            else { mask_value = luminance(textureSample(mask_tex, mask_smp, muv)); }
+            else { mask_value = luminance(textureSampleLevel(mask_tex, mask_smp, muv, 0.0)); }
         } else if (inside(muv)) {
-            mask_value = luminance(textureSample(mask_tex, mask_smp, muv));
+            mask_value = luminance(textureSampleLevel(mask_tex, mask_smp, muv, 0.0));
         }
         return mix(current, next, select(0.0, 1.0, mask_value >= 0.5));
     }
     if (kind == 900 || (kind >= 5 && kind < 200)) {
-        let mask_value = luminance(textureSample(mask_tex, mask_smp, uv));
+        let mask_value = luminance(textureSampleLevel(mask_tex, mask_smp, uv, 0.0));
         // option(1) > 0: continuous edge of `vague` rule levels, f = V/(V+255).
         let vague = select(0.0, option(1), kind == 900);
         let fade = select(mask_fade(i32(option(0))), vague / (vague + 255.0), vague > 0.0);
@@ -554,11 +554,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (kind == 0 || kind == 1 || kind == 2) {
         // The cross fades on their own, ahead of the effect families.
         let p = clamp(wipe.kind_progress.y, 0.0, 1.0);
-        let current = textureSample(current_tex, current_smp, uv);
-        let next = textureSample(next_tex, next_smp, uv);
+        let current = textureSampleLevel(current_tex, current_smp, uv, 0.0);
+        let next = textureSampleLevel(next_tex, next_smp, uv, 0.0);
         let t = select(select(p, 1.0, kind == 1), 0.0, kind == 2);
         return mix(next, current, t);
     }
-    let under = textureSample(under_tex, under_smp, uv);
+    let under = textureSampleLevel(under_tex, under_smp, uv, 0.0);
     return alpha_over(under, affected_color(uv));
 }

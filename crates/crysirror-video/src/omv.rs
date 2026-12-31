@@ -160,17 +160,30 @@ fn convert_omv_planes_into(
     let dh = display_height.max(1) as usize;
     let (uv_w, uv_h) = yuv_plane_size(frame_width, frame_height, fmt);
 
-    rgba.resize(
-        output_width.saturating_mul(output_height).saturating_mul(4),
-        0,
-    );
-    // Source column of each output column, and how much of a row they
-    // span: rows are then read as slices (per-pixel sampling with a division
-    // and bounds checks took longer than decoding a 1080p frame).
-    let source_x: Vec<usize> = (0..output_width)
-        .map(|out_x| out_x * dw / output_width)
-        .collect();
-    let row_len = source_x.last().map_or(0, |&x| x + 1);
+    let fast_yuv_1to1 = theora_type == OMV_THEORA_TYPE_YUV
+        && output_width == dw
+        && output_height == dh
+        && matches!(
+            fmt,
+            siglus_omv_decoder::TH_PF_420
+                | siglus_omv_decoder::TH_PF_422
+                | siglus_omv_decoder::TH_PF_444
+        );
+    let mut source_x: Vec<usize> = Vec::new();
+    let mut row_len = 0usize;
+    if !fast_yuv_1to1 {
+        rgba.resize(
+            output_width.saturating_mul(output_height).saturating_mul(4),
+            0,
+        );
+        // Source column of each output column, and how much of a row they
+        // span: rows are then read as slices (per-pixel sampling with a division
+        // and bounds checks took longer than decoding a 1080p frame).
+        source_x = (0..output_width)
+            .map(|out_x| out_x * dw / output_width)
+            .collect();
+        row_len = source_x.last().map_or(0, |&x| x + 1);
+    }
 
     match (theora_type, fmt) {
         (OMV_THEORA_TYPE_RGB, _) => {
@@ -251,29 +264,173 @@ fn convert_omv_planes_into(
             }
         }
         (_, siglus_omv_decoder::TH_PF_444) => {
-            // This is the exact tona3 YUV path: all three source planes are
-            // sampled at the same x/y and the float result is truncated by the
-            // C++ `(int)` cast before clamping.
-            for out_y in 0..output_height {
-                let y = origin[1] + out_y * dh / output_height;
-                for out_x in 0..output_width {
-                    let x = origin[0] + out_x * dw / output_width;
-                    let yv = planes.sample(0, x, y, 0) as f32;
-                    let u = planes.sample(1, x, y, 128) as f32 - 128.0;
-                    let v = planes.sample(2, x, y, 128) as f32 - 128.0;
-                    let out = (out_y * output_width + out_x) * 4;
-                    rgba[out] = clamp_f(yv + 1.40200 * v);
-                    rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
-                    rgba[out + 2] = clamp_f(yv + 1.77200 * u);
-                    rgba[out + 3] = 0xff;
+            // Exact tona3/Theora 4:4:4 YUV path with row-slice integer fast path
+            // when output size matches display size.
+            if output_width == dw && output_height == dh {
+                let x0 = origin[0];
+                let y0 = origin[1];
+                let need_w = x0.saturating_add(dw);
+                rgba.clear();
+                rgba.reserve(dw.saturating_mul(dh).saturating_mul(4));
+                let mut chunk = [0u8; 256 * 4];
+                for y in 0..dh {
+                    let sy = y0 + y;
+                    if let (Some(yr), Some(ur), Some(vr)) = (
+                        planes.row(0, sy, need_w),
+                        planes.row(1, sy, need_w),
+                        planes.row(2, sy, need_w),
+                    ) {
+                        let yr = &yr[x0..need_w];
+                        let ur = &ur[x0..need_w];
+                        let vr = &vr[x0..need_w];
+                        let mut col = 0usize;
+                        while col < dw {
+                            let batch = (dw - col).min(256);
+                            for i in 0..batch {
+                                let yv = i32::from(yr[col + i]) << 10;
+                                let u = i32::from(ur[col + i]) - 128;
+                                let v = i32::from(vr[col + i]) - 128;
+                                let r = ((yv + 1436 * v) >> 10).clamp(0, 255) as u8;
+                                let g = ((yv - 352 * u - 731 * v) >> 10).clamp(0, 255) as u8;
+                                let b = ((yv + 1815 * u) >> 10).clamp(0, 255) as u8;
+                                let base = i * 4;
+                                chunk[base] = r;
+                                chunk[base + 1] = g;
+                                chunk[base + 2] = b;
+                                chunk[base + 3] = 0xff;
+                            }
+                            rgba.extend_from_slice(&chunk[..batch * 4]);
+                            col += batch;
+                        }
+                        continue;
+                    }
+                    let start = rgba.len();
+                    rgba.resize(start + dw * 4, 0);
+                    for x in 0..dw {
+                        let yv = planes.sample(0, x0 + x, sy, 0) as f32;
+                        let u = planes.sample(1, x0 + x, sy, 128) as f32 - 128.0;
+                        let v = planes.sample(2, x0 + x, sy, 128) as f32 - 128.0;
+                        let out = start + x * 4;
+                        rgba[out] = clamp_f(yv + 1.40200 * v);
+                        rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
+                        rgba[out + 2] = clamp_f(yv + 1.77200 * u);
+                        rgba[out + 3] = 0xff;
+                    }
+                }
+            } else {
+                for out_y in 0..output_height {
+                    let y = origin[1] + out_y * dh / output_height;
+                    for out_x in 0..output_width {
+                        let x = origin[0] + out_x * dw / output_width;
+                        let yv = planes.sample(0, x, y, 0) as f32;
+                        let u = planes.sample(1, x, y, 128) as f32 - 128.0;
+                        let v = planes.sample(2, x, y, 128) as f32 - 128.0;
+                        let out = (out_y * output_width + out_x) * 4;
+                        rgba[out] = clamp_f(yv + 1.40200 * v);
+                        rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
+                        rgba[out + 2] = clamp_f(yv + 1.77200 * u);
+                        rgba[out + 3] = 0xff;
+                    }
                 }
             }
         }
         _ => {
-            // Siglus-authored RGB/RGBA/YUV OMVs are 4:4:4 in the original
-            // decoder path. Retain the existing 4:2:0/4:2:2 compatibility
-            // fallback for nonstandard files, but base it on the full coded
-            // frame rather than the Theora picture rectangle.
+            // Fast fixed-point row-slice path for standard 4:2:0 and 4:2:2
+            // Theora video streams at 1:1 display resolution (eliminates per-pixel
+            // bounds checks, 64-bit bilinear math, and redundant zero-fills).
+            let subsampled_2x = matches!(
+                fmt,
+                siglus_omv_decoder::TH_PF_420 | siglus_omv_decoder::TH_PF_422
+            );
+            if subsampled_2x && output_width == dw && output_height == dh {
+                let y_shift = usize::from(fmt == siglus_omv_decoder::TH_PF_420);
+                let x0 = origin[0];
+                let y0 = origin[1];
+                let need_y = x0.saturating_add(dw);
+                let need_uv = ((x0 + dw.saturating_sub(1)) >> 1) + 1;
+                rgba.clear();
+                rgba.reserve(dw.saturating_mul(dh).saturating_mul(4));
+                let mut chunk = [0u8; 256 * 4];
+                for y in 0..dh {
+                    let sy = y0 + y;
+                    let cy = sy >> y_shift;
+                    if let (Some(yr), Some(ur), Some(vr)) = (
+                        planes.row(0, sy, need_y),
+                        planes.row(1, cy, need_uv),
+                        planes.row(2, cy, need_uv),
+                    ) {
+                        let yr = &yr[x0..need_y];
+                        let mut col = 0usize;
+                        while col < dw {
+                            let batch = (dw - col).min(256);
+                            let mut i = 0usize;
+                            // Handle leading odd source pixel so the main loop
+                            // processes aligned 2-pixel pairs sharing one (u, v) load.
+                            if ((x0 + col) & 1) != 0 && i < batch {
+                                let cx = (x0 + col) >> 1;
+                                let u = i32::from(ur[cx]) - 128;
+                                let v = i32::from(vr[cx]) - 128;
+                                let yv = i32::from(yr[col]) << 10;
+                                chunk[0] = ((yv + 1436 * v) >> 10).clamp(0, 255) as u8;
+                                chunk[1] = ((yv - 352 * u - 731 * v) >> 10).clamp(0, 255) as u8;
+                                chunk[2] = ((yv + 1815 * u) >> 10).clamp(0, 255) as u8;
+                                chunk[3] = 0xff;
+                                i = 1;
+                            }
+                            while i + 1 < batch {
+                                let sx = x0 + col + i;
+                                let cx = sx >> 1;
+                                let u = i32::from(ur[cx]) - 128;
+                                let v = i32::from(vr[cx]) - 128;
+                                let r_off = 1436 * v;
+                                let g_off = -352 * u - 731 * v;
+                                let b_off = 1815 * u;
+                                let y0v = i32::from(yr[col + i]) << 10;
+                                let y1v = i32::from(yr[col + i + 1]) << 10;
+                                let base = i * 4;
+                                chunk[base] = ((y0v + r_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 1] = ((y0v + g_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 2] = ((y0v + b_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 3] = 0xff;
+                                chunk[base + 4] = ((y1v + r_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 5] = ((y1v + g_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 6] = ((y1v + b_off) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 7] = 0xff;
+                                i += 2;
+                            }
+                            if i < batch {
+                                let cx = (x0 + col + i) >> 1;
+                                let u = i32::from(ur[cx]) - 128;
+                                let v = i32::from(vr[cx]) - 128;
+                                let yv = i32::from(yr[col + i]) << 10;
+                                let base = i * 4;
+                                chunk[base] = ((yv + 1436 * v) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 1] = ((yv - 352 * u - 731 * v) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 2] = ((yv + 1815 * u) >> 10).clamp(0, 255) as u8;
+                                chunk[base + 3] = 0xff;
+                            }
+                            rgba.extend_from_slice(&chunk[..batch * 4]);
+                            col += batch;
+                        }
+                        continue;
+                    }
+                    let start = rgba.len();
+                    rgba.resize(start + dw * 4, 0);
+                    for x in 0..dw {
+                        let cx = (x0 + x) >> 1;
+                        let yv = i32::from(planes.sample(0, x0 + x, sy, 0)) << 10;
+                        let u = i32::from(planes.sample(1, cx, cy, 128)) - 128;
+                        let v = i32::from(planes.sample(2, cx, cy, 128)) - 128;
+                        let out = start + x * 4;
+                        rgba[out] = ((yv + 1436 * v) >> 10).clamp(0, 255) as u8;
+                        rgba[out + 1] = ((yv - 352 * u - 731 * v) >> 10).clamp(0, 255) as u8;
+                        rgba[out + 2] = ((yv + 1815 * u) >> 10).clamp(0, 255) as u8;
+                        rgba[out + 3] = 0xff;
+                    }
+                }
+                return;
+            }
+            // Scaled / non-standard chroma compatibility fallback.
             let chroma_x: Vec<_> = (0..dw)
                 .map(|x| centred_resample_coordinate(origin[0] + x, uv_w, sw))
                 .collect();
@@ -496,6 +653,44 @@ mod tests {
             to_rgba(&planes, 1, 4, TH_PF_444, 1, 3, OMV_THEORA_TYPE_RGBA).unwrap(),
             [30, 20, 10, 40, 31, 21, 11, 50, 32, 22, 12, 60]
         );
+    }
+
+    #[test]
+    fn fast_yuv_1to1_matches_bt601_float_reference_within_one_lsb() {
+        for fmt in [TH_PF_420, siglus_omv_decoder::TH_PF_422, TH_PF_444] {
+            let (w, h) = (18i32, 10i32);
+            let planes: Vec<u8> = (0..packed_len(w, h, fmt).unwrap())
+                .map(|i| ((i * 53 + 17) & 0xff) as u8)
+                .collect();
+            let fast = to_rgba(&planes, w, h, fmt, w, h, OMV_THEORA_TYPE_YUV).unwrap();
+            let (uv_w, _, y_len, u_len, _) = omv_plane_layout(w, h, fmt);
+            let u_shift_x = usize::from(fmt != TH_PF_444);
+            let u_shift_y = usize::from(fmt == TH_PF_420);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let yv = planes[y * w as usize + x] as f32;
+                    let uv_idx = (y >> u_shift_y) * uv_w + (x >> u_shift_x);
+                    let u = planes[y_len + uv_idx] as f32 - 128.0;
+                    let v = planes[y_len + u_len + uv_idx] as f32 - 128.0;
+                    let exp = [
+                        clamp_f(yv + 1.40200 * v),
+                        clamp_f(yv - 0.34414 * u - 0.71414 * v),
+                        clamp_f(yv + 1.77200 * u),
+                        0xff,
+                    ];
+                    let off = (y * w as usize + x) * 4;
+                    for c in 0..4 {
+                        let diff = (i32::from(fast[off + c]) - i32::from(exp[c])).abs();
+                        assert!(
+                            diff <= 1,
+                            "fmt={fmt} ({x},{y}) c={c}: fast={} ref={}",
+                            fast[off + c],
+                            exp[c]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

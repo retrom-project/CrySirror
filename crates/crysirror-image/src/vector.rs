@@ -79,6 +79,7 @@ impl VectorPath {
     }
 }
 impl ImageSurface {
+    #[cfg(feature = "full-image")]
     pub fn draw_vector(&self, path: &VectorPath, check: &dyn Fn() -> Result<()>) -> Result<Self> {
         self.validate()?;
         path.validate()?;
@@ -167,5 +168,10 @@ impl ImageSurface {
             height: self.height,
             rgba,
         })
+    }
+
+    #[cfg(not(feature = "full-image"))]
+    pub fn draw_vector(&self, _path: &VectorPath, _check: &dyn Fn() -> Result<()>) -> Result<Self> {
+        anyhow::bail!("vector path rasterization is disabled in this build")
     }
 }

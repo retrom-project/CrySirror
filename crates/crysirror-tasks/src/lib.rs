@@ -83,6 +83,109 @@ pub fn browser_workers() -> usize {
 }
 static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
 thread_local! {static WORKER:Cell<u64>=const {Cell::new(0)};}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
+mod browser_pump {
+    use super::{Job, WORKER};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, VecDeque},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct State {
+        pools: BTreeMap<u64, VecDeque<Job>>,
+        order: VecDeque<u64>,
+        scheduled: bool,
+    }
+
+    thread_local! {
+        static QUEUE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(super) fn enqueue(pool: u64, job: Job) {
+        let should_schedule = QUEUE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let q = state.pools.entry(pool).or_default();
+            let was_empty = q.is_empty();
+            q.push_back(job);
+            if was_empty {
+                state.order.push_back(pool);
+            }
+            if !state.scheduled {
+                state.scheduled = true;
+                true
+            } else {
+                false
+            }
+        });
+        if should_schedule {
+            schedule_turn();
+        }
+    }
+
+    fn pop_next() -> Option<(u64, Job)> {
+        QUEUE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            while let Some(pool) = state.order.pop_front() {
+                if let Some(q) = state.pools.get_mut(&pool) {
+                    if let Some(job) = q.pop_front() {
+                        if !q.is_empty() {
+                            state.order.push_back(pool);
+                        } else {
+                            state.pools.remove(&pool);
+                        }
+                        return Some((pool, job));
+                    }
+                }
+                state.pools.remove(&pool);
+            }
+            None
+        })
+    }
+
+    pub(super) fn run_one() -> bool {
+        let Some((pool, job)) = pop_next() else {
+            return false;
+        };
+        let previous = WORKER.with(|v| v.replace(pool));
+        job();
+        WORKER.with(|v| v.set(previous));
+        true
+    }
+
+    fn schedule_turn() {
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(0).await;
+            let start = web_time::Instant::now();
+            // Run at least one job per turn so progress is guaranteed, then
+            // yield back to the Worker event loop (rAF & input messages) once
+            // the 8 ms cooperative slice is spent.
+            const SLICE: Duration = Duration::from_millis(8);
+            while let Some((pool, job)) = pop_next() {
+                let previous = WORKER.with(|v| v.replace(pool));
+                job();
+                WORKER.with(|v| v.set(previous));
+                if start.elapsed() >= SLICE {
+                    break;
+                }
+            }
+            let more = QUEUE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.order.is_empty() {
+                    state.scheduled = false;
+                    false
+                } else {
+                    true
+                }
+            });
+            if more {
+                schedule_turn();
+            }
+        });
+    }
+}
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 impl Cancellation {
@@ -288,6 +391,20 @@ impl TaskPool {
         }
     }
 }
+
+/// Execute at most one queued cooperative browser task synchronously on the
+/// calling thread. Returns `false` on native or threaded builds, or when the
+/// cooperative queue is empty.
+pub fn pump_browser_one() -> bool {
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
+    {
+        browser_pump::run_one()
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "web-threads"))))]
+    {
+        false
+    }
+}
 /// One admitted slot, owned by the submitter until consumed or dropped.
 /// It keeps the pool alive. An unused permit releases admission; final pool
 /// shutdown still follows the pool owner's join contract.
@@ -341,15 +458,7 @@ impl TaskPermit {
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
         {
-            let pool = self.pool.0.id;
-            wasm_bindgen_futures::spawn_local(async move {
-                // A timer yields to input/animation messages as well as JS
-                // promises; a microtask-only queue could starve presentation.
-                gloo_timers::future::TimeoutFuture::new(0).await;
-                let previous = WORKER.with(|v| v.replace(pool));
-                job();
-                WORKER.with(|v| v.set(previous));
-            });
+            browser_pump::enqueue(self.pool.0.id, job);
         }
         self.submitted = true;
         c.reserved.fetch_sub(1, Ordering::AcqRel);

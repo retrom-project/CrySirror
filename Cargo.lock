@@ -3772,6 +3772,37 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "web-time",
+]
+
+[[package]]
+name = "crysirror-qlie-web"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-qlie",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "crysirror-text",
+ "crysirror-translation",
+ "crysirror-video",
+ "crysirror-wgpu",
+ "gloo-timers",
+ "js-sys",
+ "log",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "wgpu",
 ]
 
 [[package]]
@@ -4749,6 +4780,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "web-time",
  "wgpu",
 ]
 

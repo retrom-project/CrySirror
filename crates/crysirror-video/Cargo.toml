@@ -6,31 +6,74 @@ license.workspace = true
 rust-version = "1.95"
 description = "Device-free video decoding: AVI, OMV/Theora, MPEG-1/2, WMV/VC-1, MP4 AVC/HEVC/AV1, and FLV/Sorenson Spark"
 
+[features]
+default = [
+    "theora",
+    "imoavi",
+    "mpeg",
+    "wmv",
+    "avi",
+    "mp4",
+    "webm",
+    "amv",
+    "flv",
+    "cmv",
+    "writers",
+    "crysirror-image/full-image",
+]
+theora = ["dep:siglus_omv_decoder"]
+imoavi = []
+mpeg = ["dep:na_mpeg2_decoder"]
+wmv = ["dep:wmv-decoder"]
+avi = [
+    "dep:oxideav-core",
+    "dep:oxideav-mpeg4video",
+    "dep:oxideav-msmpeg4",
+    "dep:oxideav-h264",
+    "dep:oxideav-pixfmt",
+    "dep:oxideav-cinepak",
+    "dep:symphonia",
+]
+mp4 = [
+    "dep:oxideav-core",
+    "dep:oxideav-mp4",
+    "dep:oxideav-mpeg4video",
+    "dep:oxideav-h264",
+    "dep:oxideav-h265",
+    "dep:oxideav-av1",
+    "dep:oxideav-pixfmt",
+]
+webm = ["dep:vp8-decoder", "dep:rusty_vp9"]
+amv = ["dep:amv_decoder"]
+flv = ["dep:h263-rs"]
+cmv = ["theora", "dep:vp8-decoder", "dep:rusty_vp9"]
+writers = []
+
 [dependencies]
-crysirror-image.workspace = true
+crysirror-image = { path = "../crysirror-image", default-features = false }
 crysirror-io.workspace = true
 anyhow.workspace = true
-amv_decoder = { package = "crysirror-codec-amv", path = "../crysirror-codec-amv" }
-siglus_omv_decoder = { package = "crysirror-codec-omv", path = "../crysirror-codec-omv" }
-na_mpeg2_decoder = { package = "crysirror-codec-mpeg", path = "../crysirror-codec-mpeg" }
-wmv-decoder = { package = "crysirror-codec-wmv", path = "../crysirror-codec-wmv", default-features = false, features = ["audio"] }
+amv_decoder = { package = "crysirror-codec-amv", path = "../crysirror-codec-amv", optional = true }
+siglus_omv_decoder = { package = "crysirror-codec-omv", path = "../crysirror-codec-omv", optional = true }
+na_mpeg2_decoder = { package = "crysirror-codec-mpeg", path = "../crysirror-codec-mpeg", optional = true }
+wmv-decoder = { package = "crysirror-codec-wmv", path = "../crysirror-codec-wmv", default-features = false, features = ["audio"], optional = true }
 
 # Native Rust codecs; exact versions keep the source audit reproducible.
-oxideav-core = "=0.1.42"
-oxideav-mp4 = "=0.0.10"
-oxideav-mpeg4video = "=0.1.12"
-oxideav-msmpeg4 = "=0.0.12"
-symphonia = { version = "=0.5.5", default-features = false, features = ["aac", "adpcm", "pcm"] }
-oxideav-h264 = { git = "https://github.com/OxideAV/oxideav-h264", rev = "f8404d8edfa5a4f4dff500704458da52695c24aa" }
-oxideav-h265 = { git = "https://github.com/OxideAV/oxideav-h265", rev = "276406e4288e5333c6d6d184f2a6d36e72010ba5" }
-oxideav-av1 = { git = "https://github.com/OxideAV/oxideav-av1", rev = "b3c95abe071037bb8ecf06dfc6ec17f1424a380d" }
-oxideav-pixfmt = "=0.1.11"
+oxideav-core = { version = "=0.1.42", optional = true }
+oxideav-mp4 = { version = "=0.0.10", optional = true }
+oxideav-mpeg4video = { version = "=0.1.12", optional = true }
+oxideav-msmpeg4 = { version = "=0.0.12", optional = true }
+symphonia = { version = "=0.5.5", default-features = false, features = ["aac", "adpcm", "pcm"], optional = true }
+oxideav-h264 = { git = "https://github.com/OxideAV/oxideav-h264", rev = "f8404d8edfa5a4f4dff500704458da52695c24aa", optional = true }
+oxideav-h265 = { git = "https://github.com/OxideAV/oxideav-h265", rev = "276406e4288e5333c6d6d184f2a6d36e72010ba5", optional = true }
+oxideav-av1 = { git = "https://github.com/OxideAV/oxideav-av1", rev = "b3c95abe071037bb8ecf06dfc6ec17f1424a380d", optional = true }
+oxideav-pixfmt = { version = "=0.1.11", optional = true }
 # Cinepak (AVI/CVID, MIT) for AVG32 movies; no oxideav-core registry glue.
-oxideav-cinepak = { version = "=0.0.3", default-features = false }
+oxideav-cinepak = { version = "=0.0.3", default-features = false, optional = true }
 # VP8 (RFC 6386) for WebM movies; bit-exact against the WebM test vectors.
 # Licence (MIT OR Apache-2.0) AND BSD-3-Clause (RFC 6386 tables); see NOTICE.md.
-vp8-decoder = "=0.1.2"
-rusty_vp9 = "=0.2.1"
+vp8-decoder = { version = "=0.1.2", optional = true }
+rusty_vp9 = { version = "=0.2.1", optional = true }
 
 # Sorenson Spark/FLV1; same audited pin as Ruffle.
-h263-rs = { git = "https://github.com/ruffle-rs/h263-rs", rev = "b3f905511acc7b80861dac45fdc5ca913b6029e5" }
+h263-rs = { git = "https://github.com/ruffle-rs/h263-rs", rev = "b3f905511acc7b80861dac45fdc5ca913b6029e5", optional = true }

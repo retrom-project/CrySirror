@@ -233,6 +233,30 @@ pub fn layout_cells(
     layout_cells_with_breaks(text, options, cursor, "")
 }
 
+/// Optional paragraph/wrap indentation policy (used by QLIE `\ns` / `\nsw`).
+/// When `base_indent > 0`, paragraphs whose first scalar is in `hanging_openers`
+/// begin Line 1 at `x = 0` and wrap Lines 2+ to `x = base_indent`, while all
+/// other paragraphs begin Line 1 AND Lines 2+ at `x = base_indent`. Explicit
+/// newlines start a fresh paragraph at `x = 0`.
+#[derive(Clone, Copy, Debug)]
+pub struct CellIndentPolicy<'a> {
+    pub base_indent: i32,
+    pub hanging_openers: &'a str,
+}
+
+/// Fixed-cell layout with explicit horizontal `cell_width` (distinct from
+/// vertical line height `options.size`) and optional paragraph indentation.
+pub fn layout_cells_with_width_and_indent(
+    text: &str,
+    options: &CellLayoutOptions,
+    cell_width: i32,
+    indent: Option<CellIndentPolicy<'_>>,
+    cursor: &mut CellCursor,
+    forbidden_line_end: &str,
+) -> Result<CellLayout> {
+    layout_cells_impl(text, options, cell_width, indent, cursor, forbidden_line_end, false)
+}
+
 /// Fixed-cell layout with an explicit set of characters forbidden at the end
 /// of an automatically wrapped line. Existing callers retain their profile.
 pub fn layout_cells_with_breaks(
@@ -241,7 +265,7 @@ pub fn layout_cells_with_breaks(
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
 ) -> Result<CellLayout> {
-    layout_cells_impl(text, options, cursor, forbidden_line_end, false)
+    layout_cells_impl(text, options, options.size, None, cursor, forbidden_line_end, false)
 }
 
 /// Append fixed cells, returning to the first row when the vertical cursor
@@ -255,12 +279,14 @@ pub fn layout_cells_cyclic(
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
 ) -> Result<CellLayout> {
-    layout_cells_impl(text, options, cursor, forbidden_line_end, true)
+    layout_cells_impl(text, options, options.size, None, cursor, forbidden_line_end, true)
 }
 
 fn layout_cells_impl(
     text: &str,
     options: &CellLayoutOptions,
+    cell_width: i32,
+    indent_policy: Option<CellIndentPolicy<'_>>,
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
     cyclic: bool,
@@ -270,6 +296,13 @@ fn layout_cells_impl(
         "cell line-end policy limit"
     );
     options.validate()?;
+    ensure!((1..=512).contains(&cell_width), "cell layout horizontal width");
+    if let Some(policy) = indent_policy {
+        ensure!(
+            (0..=32767).contains(&policy.base_indent) && policy.hanging_openers.len() <= 4096,
+            "cell indent policy limit"
+        );
+    }
     ensure!(
         text.len() <= 1024 * 1024 && text.chars().count() <= 65536,
         "cell text limit"
@@ -316,8 +349,21 @@ fn layout_cells_impl(
             continue;
         }
         if character == '\n' || character == '\u{7}' {
-            newline(cursor, character == '\n')?;
+            if indent_policy.is_some() {
+                cursor.indent = 0;
+                newline(cursor, false)?;
+            } else {
+                newline(cursor, character == '\n')?;
+            }
             continue;
+        }
+        if let Some(policy) = indent_policy.filter(|p| p.base_indent > 0) {
+            if cursor.line_head && cursor.position[0] == 0 {
+                cursor.indent = policy.base_indent;
+                if !policy.hanging_openers.contains(character) {
+                    cursor.position[0] = policy.base_indent;
+                }
+            }
         }
         let half = options.half_width
             && (character.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&character));
@@ -329,12 +375,12 @@ fn layout_cells_impl(
         let cell = if let Some(width) = explicit {
             width
         } else if half {
-            (options.size / 2).max(1)
+            (cell_width / 2).max(1)
         } else {
-            options.size
+            cell_width
         };
         let advance = if explicit.is_none() && half && options.half_spacing {
-            (options.size + options.spacing[0]) / 2
+            (cell_width + options.spacing[0]) / 2
         } else {
             cell + options.spacing[0]
         };
@@ -351,9 +397,9 @@ fn layout_cells_impl(
                 let next_half = options.half_width
                     && (next_character.is_ascii() || ('｡'..='ﾟ').contains(next_character));
                 let next_advance = if next_half {
-                    (options.size / 2).max(1)
+                    (cell_width / 2).max(1)
                 } else {
-                    options.size
+                    cell_width
                 } + options.spacing[0];
                 next.saturating_add(next_advance) > options.bounds[0]
             });
@@ -362,6 +408,9 @@ fn layout_cells_impl(
             || (next > options.bounds[0] && !options.forbidden_line_start.contains(character));
         if wrap {
             newline(cursor, true)?;
+            if indent_policy.is_some() {
+                cursor.line_head = false;
+            }
             if character == ' ' || character == '\u{3000}' {
                 continue;
             }
@@ -477,6 +526,64 @@ mod tests {
         assert_eq!(result.consumed, 6);
         assert_eq!(&input[result.consumed..], "うえお");
         assert_eq!(result.glyphs.len(), 2);
+    }
+    #[test]
+    fn non_square_cell_width_and_paragraph_indent_policy() {
+        let mut cursor = CellCursor::at_start();
+        let opts = CellLayoutOptions {
+            cell_widths: Vec::new(),
+            bounds: [100, 200],
+            size: 24,
+            spacing: [0, 8],
+            half_width: true,
+            half_spacing: false,
+            hanging: 0,
+            forbidden_line_start: String::new(),
+            indent_pairs: Vec::new(),
+        };
+        let policy = Some(CellIndentPolicy {
+            base_indent: 22,
+            hanging_openers: "「（",
+        });
+        // Non-hanging paragraph (speaker) starts at base_indent=22; after \n
+        // hanging opener '「' starts at x=0 and wrapped continuation at x=22.
+        let out = layout_cells_with_width_and_indent(
+            "【話】\n「あいうえお」",
+            &opts,
+            24,
+            policy,
+            &mut cursor,
+            "",
+        )
+        .unwrap();
+        assert_eq!(out.glyphs[0].position, [22, 0]);
+        assert_eq!(out.glyphs[3].character, '「');
+        assert_eq!(out.glyphs[3].position, [0, 32]);
+        // 4 full-width chars fit on [0..96] <= 100; 5th wraps to x=22, y=64.
+        assert_eq!(out.glyphs[7].character, 'え');
+        assert_eq!(out.glyphs[7].position, [22, 64]);
+
+        // Non-square cell_width=11 with line height 16 advances by 11/5 instead of 16/8.
+        let mut narrow_cursor = CellCursor::at_start();
+        let narrow_opts = CellLayoutOptions {
+            bounds: [200, 100],
+            size: 16,
+            spacing: [0, 0],
+            ..opts
+        };
+        let narrow = layout_cells_with_width_and_indent(
+            "AあB",
+            &narrow_opts,
+            11,
+            None,
+            &mut narrow_cursor,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            narrow.glyphs.iter().map(|g| g.position).collect::<Vec<_>>(),
+            [[0, 0], [5, 0], [16, 0]]
+        );
     }
 }
 

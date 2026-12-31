@@ -193,18 +193,18 @@ fn blend_argb(a: u32, b: u32, opa: u32) -> u32 {
     for (var k = 0u; k < 24u; k += 8u) {
         let m = 255u << k;
         let t = a & m;
-        r |= m & (t + (((b & m) - t) * opa >> 8u));
+        r |= m & (t + ((((b & m) - t) * opa) >> 8u));
     }
     let t = a >> 24u;
-    return r | (((t + (((b >> 24u) - t) * opa >> 8u)) & 255u) << 24u);
+    return r | (((t + ((((b >> 24u) - t) * opa) >> 8u)) & 255u) << 24u);
 }
 fn blend_opaque(s1: u32, s2: u32, opa: u32) -> u32 {
     var lo = s1 & 0xff00ffu;
-    lo = (lo + (((s2 & 0xff00ffu) - lo) * opa >> 8u)) & 0xff00ffu;
+    lo = (lo + ((((s2 & 0xff00ffu) - lo) * opa) >> 8u)) & 0xff00ffu;
     let g1 = s1 & 0xff00u;
-    let g = (g1 + (((s2 & 0xff00u) - g1) * opa >> 8u)) & 0xff00u;
+    let g = (g1 + ((((s2 & 0xff00u) - g1) * opa) >> 8u)) & 0xff00u;
     let a1 = s1 >> 24u;
-    let a = (a1 + (((s2 >> 24u) - a1) * opa >> 8u)) & 255u;
+    let a = (a1 + ((((s2 >> 24u) - a1) * opa) >> 8u)) & 255u;
     return lo | g | (a << 24u);
 }
 fn opacity_on_opacity(source: u32, dest: u32) -> u32 {
@@ -223,10 +223,10 @@ fn blend_alpha(s1: u32, s2: u32, opa: u32) -> u32 {
     let addr = ((a2 * o) & 0xff00u) + ((a1 * io) >> 8u);
     let alpha = opacity_on_opacity(addr >> 8u, addr & 255u);
     var lo = s1 & 0xff00ffu;
-    lo = (lo + (((s2 & 0xff00ffu) - lo) * alpha >> 8u)) & 0xff00ffu;
-    lo |= (a1 + ((a2 - a1) * o >> 8u)) << 24u;
+    lo = (lo + ((((s2 & 0xff00ffu) - lo) * alpha) >> 8u)) & 0xff00ffu;
+    lo |= (a1 + (((a2 - a1) * o) >> 8u)) << 24u;
     let g1 = s1 & 0xff00u;
-    return lo | ((g1 + (((s2 & 0xff00u) - g1) * alpha >> 8u)) & 0xff00u);
+    return lo | ((g1 + ((((s2 & 0xff00u) - g1) * alpha) >> 8u)) & 0xff00u);
 }
 fn layer_blend(mode: i32, s1: u32, s2: u32, opa: u32) -> u32 {
     if mode == 1 { return blend_alpha(s1, s2, opa); }

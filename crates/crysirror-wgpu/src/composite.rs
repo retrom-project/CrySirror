@@ -283,7 +283,6 @@ impl Renderer {
         assets: &mut Assets,
         canvas: [u32; 2],
     ) -> Result<()> {
-        self.retire_unused_textures(assets)?;
         let composites: Vec<_> = self
             .engine_frame
             .iter()
@@ -302,6 +301,7 @@ impl Renderer {
             }
             return Ok(());
         }
+        self.retire_unused_textures(assets)?;
         ensure!(composites.len() <= 8, "subtree composition limit");
         let bytes_per_pixel = self
             .format
@@ -349,26 +349,6 @@ impl Renderer {
             )
         }) && c.filter.is_none()
         {
-            for format in [wgpu::TextureFormat::Rgba32Float, filter::product_format(&self.gpu)] {
-                let usages = self
-                    .gpu
-                    .adapter
-                    .get_texture_format_features(format)
-                    .allowed_usages;
-                ensure!(
-                    usages.contains(
-                        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING
-                    ),
-                    "GPU lacks storage/sample support for subtree filter {format:?}"
-                );
-            }
-            let limits = self.gpu.device.limits();
-            ensure!(
-                limits.max_compute_workgroup_size_x >= 64
-                    && limits.max_compute_invocations_per_workgroup >= 64
-                    && limits.max_compute_workgroup_storage_size >= 5120,
-                "GPU lacks bounded transition filter workgroup limits"
-            );
             c.filter = Some(filter::Filter::new(&self.gpu));
         }
         let desired_snapshots: std::collections::BTreeSet<_> = composites
@@ -1226,7 +1206,6 @@ impl Renderer {
             .map(Some)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn prepare_snapshot_texture(
         &mut self,
         assets: &mut Assets,
@@ -1303,14 +1282,31 @@ impl Renderer {
         }
         Ok(reader)
     }
-    /// Browser GPU objects stay on the presenter worker. A CPU reader must
-    /// not carry JS textures into shared-memory workers or block their owner.
+    /// Browser GPU objects stay on the presenter worker. Drive bounded non-blocking
+    /// `MAP_READ` readbacks so `prepare_canvas_images` retries cleanly until pixels arrive.
     #[cfg(target_arch = "wasm32")]
     pub fn snapshot_readback(
-        &mut self, _: &mut Assets, _: u32, _: [u32; 2],
-        _: &std::sync::Arc<Vec<crysirror_scene::layer::LayerSpec>>,
+        &mut self,
+        assets: &mut Assets,
+        owner: u32,
+        size: [u32; 2],
+        layers: &std::sync::Arc<Vec<crysirror_scene::layer::LayerSpec>>,
     ) -> Result<Option<std::sync::Arc<dyn crysirror_core::service::AssetReader>>> {
-        anyhow::bail!("browser GPU snapshot readback requires an asynchronous presenter-owned transfer")
+        let key = self.prepare_snapshot_texture(assets, owner, size, layers)?;
+        let Some(texture) = self.textures.get(&key).map(|t| t.texture.clone()) else {
+            return Ok(None);
+        };
+        let Some(pixels) = self.browser_readbacks.poll_or_start(
+            &self.gpu,
+            &format!("snap:{key}"),
+            &texture,
+            size,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(std::sync::Arc::new(
+            crysirror_core::service::MemoryAssetReader(pixels),
+        )))
     }
     /// Synchronous compaction helper. Explicit ImageJobs use snapshot_readback
     /// and put its read fence on an engine worker instead.
@@ -1334,8 +1330,21 @@ impl Renderer {
         &mut self, assets: &mut Assets, owner: u32, size: [u32;2],
         layers: &std::sync::Arc<Vec<crysirror_scene::layer::LayerSpec>>,
     ) -> Result<Option<image::RgbaImage>> {
-        if self.snapshot_readback(assets,owner,size,layers)?.is_none() { return Ok(None); }
-        self.read_snapshot(assets,owner,size,layers)
+        let key = self.prepare_snapshot_texture(assets, owner, size, layers)?;
+        let Some(texture) = self.textures.get(&key).map(|t| t.texture.clone()) else {
+            return Ok(None);
+        };
+        let Some(pixels) = self.browser_readbacks.poll_or_start(
+            &self.gpu,
+            &format!("mat:{key}"),
+            &texture,
+            size,
+        )? else {
+            return Ok(None);
+        };
+        image::RgbaImage::from_raw(size[0], size[1], pixels.to_vec())
+            .context("invalid browser snapshot readback dimensions")
+            .map(Some)
     }
 }
 

@@ -18,7 +18,9 @@ pub mod cg_catalog;
 mod context;
 mod crypto;
 mod jobs;
+#[cfg(feature = "full-resource")]
 pub mod krkr_pbd;
+#[cfg(feature = "full-resource")]
 pub mod signature;
 pub mod npf;
 pub mod sniff;
@@ -29,8 +31,11 @@ pub mod checksum;
 pub mod pe_dialog;
 pub mod pe_menu;
 pub mod private_profile;
+#[cfg(feature = "full-resource")]
 pub mod xml;
+#[cfg(feature = "full-resource")]
 pub mod xml_sax;
+#[cfg(feature = "full-resource")]
 pub mod zip;
 pub mod sli;
 pub mod text_stream;
@@ -47,9 +52,11 @@ mod file;
 pub mod io;
 pub mod keys;
 pub mod lzss;
+#[cfg(feature = "full-resource")]
 pub mod lz4_frame;
 pub mod legacy_stream;
 pub mod lane_feedback;
+#[cfg(feature = "full-resource")]
 pub mod installer;
 pub mod registry;
 pub mod redirect;
@@ -59,10 +66,13 @@ pub mod xxtea;
 pub mod xor_recovery;
 
 pub use context::{DecodeContext, DecodeLimits, PipelineRules, PipelineSelector};
+#[cfg(feature = "full-resource")]
 pub use crypto::rsa_public_decrypt;
+#[cfg(feature = "full-resource")]
 pub use crypto::{
-    aes256_cbc_decrypt, aes_cbc_decrypt, blowfish_le_decrypt, blowfish_le_encrypt, md5_with_iv, rc4_crypt,
+    aes256_cbc_decrypt, aes_cbc_decrypt, blowfish_le_decrypt, blowfish_le_encrypt,
 };
+pub use crypto::{md5_with_iv, rc4_crypt};
 pub use file::{DecodedFile, DependencyResolver, FileFormat, FileKind, FileRegistry};
 pub use io::{concat, read_all, read_exact_at, subrange, AssetIo};
 pub use keys::{KeyMaterial, KeyProvider, MemoryKeyProvider};

@@ -11,17 +11,209 @@ use crysirror_scene::{
 use crysirror_text::glyph::GlyphRaster;
 
 pub(super) struct GlyphBitmap {
+    pub texture_key: String,
     pub origin: [i32; 2],
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
 }
+
+/// Compact, allocation-free key for a cached glyph coverage bitmap.
+/// Avoids per-frame `format!()` string allocation and `core::fmt::write` churn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct GlyphCellKey {
+    font_hash: [u64; 2],
+    glyph_id: u32,
+    size_bits: u32,
+    phase_bits: [u32; 2],
+    scale_bits: u32,
+    bold: bool,
+    blur: Option<(u8, u8, u16, u8, u8, u8, u8)>,
+    outline: Option<(u8, u8)>,
+    raster: (u8, [u8; 17]),
+    decorations: (bool, bool),
+    gradient: Option<(u8, [[u8; 3]; 2], u16)>,
+}
+
+fn pack_blur(blur: &Option<crysirror_scene::layer::GlyphBlur>) -> Option<(u8, u8, u16, u8, u8, u8, u8)> {
+    use crysirror_scene::layer::GlyphCoverageKernel as K;
+    blur.map(|b| {
+        let (tag, a, c, d, e) = match b.kernel {
+            K::WeightedBlur => (0, 0, 0, 0, 0),
+            K::DiskOutline => (1, 0, 0, 0, 0),
+            K::SquareFace => (2, 0, 0, 0, 0),
+            K::BoxSum => (3, 0, 0, 0, 0),
+            K::BoxSumRect { radius_x, radius_y } => (4, radius_x, radius_y, 0, 0),
+            K::ObliqueBoxSum {
+                numerator,
+                denominator,
+                radius_x,
+                radius_y,
+            } => (5, numerator, denominator, radius_x, radius_y),
+        };
+        (tag, b.radius, b.level, a, c, d, e)
+    })
+}
+
+fn pack_outline(outline: &Option<crysirror_scene::layer::GlyphOutline>) -> Option<(u8, u8)> {
+    use crysirror_scene::layer::GlyphOutlineKernel as K;
+    outline.map(|o| {
+        (
+            o.radius,
+            match o.kernel {
+                K::Disk => 0,
+                K::Square => 1,
+            },
+        )
+    })
+}
+
+fn pack_raster(raster: crysirror_core::image_processing::GlyphCoverageQuality) -> (u8, [u8; 17]) {
+    use crysirror_core::image_processing::GlyphCoverageQuality as Q;
+    let mut extra = [0u8; 17];
+    match raster {
+        Q::Grayscale => (0, extra),
+        Q::Binary { threshold } => {
+            extra[0] = threshold;
+            (1, extra)
+        }
+        Q::Supersample { factor } => {
+            extra[0] = factor;
+            (2, extra)
+        }
+        Q::SupersampleAlpha4 { table } => (3, table),
+    }
+}
+
+fn pack_gradient(
+    gradient: Option<crysirror_scene::layer::GlyphGradient>,
+) -> Option<(u8, [[u8; 3]; 2], u16)> {
+    use crysirror_scene::layer::GlyphGradientAxis as A;
+    gradient.map(|g| {
+        (
+            match g.axis {
+                A::Vertical => 0,
+                A::Horizontal => 1,
+                A::Diagonal => 2,
+            },
+            g.colors,
+            g.cell_size,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cell_key(
+    font_hash: [u64; 2],
+    request: GlyphRaster,
+    bold: bool,
+    blur: &Option<crysirror_scene::layer::GlyphBlur>,
+    outline: &Option<crysirror_scene::layer::GlyphOutline>,
+    scale: f32,
+    raster: crysirror_core::image_processing::GlyphCoverageQuality,
+    decorations: (bool, bool),
+    gradient: Option<crysirror_scene::layer::GlyphGradient>,
+) -> GlyphCellKey {
+    GlyphCellKey {
+        font_hash,
+        glyph_id: request.glyph_id,
+        size_bits: request.size.to_bits(),
+        phase_bits: [request.baseline[0].to_bits(), request.baseline[1].to_bits()],
+        scale_bits: scale.to_bits(),
+        bold,
+        blur: pack_blur(blur),
+        outline: pack_outline(outline),
+        raster: pack_raster(raster),
+        decorations,
+        gradient: pack_gradient(gradient),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_texture_key(
+    text: &crysirror_text::TextSystem,
+    font: &str,
+    request: GlyphRaster,
+    bold: bool,
+    blur: &Option<crysirror_scene::layer::GlyphBlur>,
+    outline: &Option<crysirror_scene::layer::GlyphOutline>,
+    scale: f32,
+    raster: crysirror_core::image_processing::GlyphCoverageQuality,
+    decorations: (bool, bool),
+    gradient: Option<crysirror_scene::layer::GlyphGradient>,
+) -> Result<String> {
+    Ok(format!(
+        "{}:{}:raster={:?}:decorations={:?}:gradient={:?}",
+        text.glyph_cell_key(font, request)?,
+        style_key(bold, blur, outline, scale),
+        raster,
+        decorations,
+        gradient
+    ))
+}
+
 fn phase(baseline: [f32; 2]) -> [f32; 2] {
     baseline.map(|v| {
         let p = v - v.floor();
         if p == 0. { 0. } else { p }
     })
 }
+
+pub(super) fn cell_key(assets: &Assets, owner: u32, paint: &Paint) -> Result<GlyphCellKey> {
+    let text = assets
+        .text
+        .for_client(crysirror_core::state::ClientId(owner));
+    let Paint::GlyphRun {
+        font,
+        size,
+        bold,
+        glyphs,
+        blur,
+        outline,
+        ..
+    } = paint
+    else {
+        anyhow::bail!("expected extracted glyph paint");
+    };
+    ensure!(glyphs.len() == 1, "glyph draw must have one glyph");
+    let g = &glyphs[0];
+    let font = g.font.as_deref().unwrap_or(font);
+    let request = GlyphRaster {
+        glyph_id: text.glyph_id(font, g.character)?,
+        size: *size,
+        baseline: phase(g.baseline),
+    };
+    let digest = text.font_digest_hash(font)?;
+    let scale = horizontal_scale(&text, font, g, *size)?;
+    Ok(make_cell_key(
+        digest,
+        request,
+        *bold,
+        blur,
+        outline,
+        scale,
+        g.style.map_or(Default::default(), |s| s.raster),
+        (
+            g.style.is_some_and(|s| s.underline),
+            g.style.is_some_and(|s| s.strikeout),
+        ),
+        g.style.and_then(|s| s.gradient),
+    ))
+}
+
+pub(super) fn cached_texture_key(
+    cells: &std::collections::BTreeMap<GlyphCellKey, GlyphBitmap>,
+    assets: &Assets,
+    owner: u32,
+    paint: &Paint,
+) -> Result<String> {
+    let ck = cell_key(assets, owner, paint)?;
+    if let Some(cell) = cells.get(&ck) {
+        return Ok(cell.texture_key.clone());
+    }
+    key(assets, owner, paint)
+}
+
 pub(super) fn key(assets: &Assets, owner: u32, paint: &Paint) -> Result<String> {
     let text = assets
         .text
@@ -46,19 +238,21 @@ pub(super) fn key(assets: &Assets, owner: u32, paint: &Paint) -> Result<String> 
         size: *size,
         baseline: phase(g.baseline),
     };
-    Ok(format!(
-        "{}:{}:raster={:?}:decorations={:?}:gradient={:?}",
-        text.glyph_cell_key(font, request)?,
-        style_key(
-            *bold,
-            blur,
-            outline,
-            horizontal_scale(&text, font, g, *size)?
+    format_texture_key(
+        &text,
+        font,
+        request,
+        *bold,
+        blur,
+        outline,
+        horizontal_scale(&text, font, g, *size)?,
+        g.style.map_or(Default::default(), |s| s.raster),
+        (
+            g.style.is_some_and(|s| s.underline),
+            g.style.is_some_and(|s| s.strikeout),
         ),
-        g.style.map_or(Default::default(),|s|s.raster),
-        (g.style.is_some_and(|s|s.underline),g.style.is_some_and(|s|s.strikeout)),
-        g.style.and_then(|s|s.gradient)
-    ))
+        g.style.and_then(|s| s.gradient),
+    )
 }
 fn horizontal_scale(
     text: &crysirror_text::TextSystem,
@@ -96,64 +290,165 @@ fn blur_key(blur: &Option<crysirror_scene::layer::GlyphBlur>) -> String {
         format!(":coverage={:?},{},{}", b.kernel, b.radius, b.level)
     })
 }
-pub(super) fn cache_keys(assets: &Assets, owner: u32, paint: &Paint, needed: &mut std::collections::BTreeSet<String>) -> Result<()> {
-            let text = assets
-                .text
-                .for_client(crysirror_core::state::ClientId(owner));
-            if let Paint::GlyphRun {
-                font,
-                size,
-                bold,
-                glyphs,
-                blur,
-                outline,
-                ..
-            } = paint
+pub(super) fn cache_keys(
+    cells: &std::collections::BTreeMap<GlyphCellKey, GlyphBitmap>,
+    assets: &Assets,
+    owner: u32,
+    paint: &Paint,
+    needed: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let text = assets
+        .text
+        .for_client(crysirror_core::state::ClientId(owner));
+    if let Paint::GlyphRun {
+        font,
+        size,
+        bold,
+        glyphs,
+        blur,
+        outline,
+        ..
+    } = paint
+    {
+        paint.validate()?;
+        let visible = paint.glyph_reveal_status().expect("glyph run").visible;
+        for g in glyphs.iter().take(visible) {
+            if g.crop.is_some_and(|r| r[2] == 0. || r[3] == 0.) {
+                continue;
+            }
+            if let Some(image) = &g.image {
+                needed.insert(super::Renderer::image_key(assets, owner, &image.asset)?);
+                needed.insert(super::Renderer::sampled_image_key(
+                    assets,
+                    owner,
+                    &image.asset,
+                    Default::default(),
+                )?);
+                continue;
+            }
+            let font = g.font.as_deref().unwrap_or(font);
+            let digest = text.font_digest_hash(font)?;
+            let request = GlyphRaster {
+                glyph_id: text.glyph_id(font, g.character)?,
+                size: g.size.unwrap_or(*size),
+                baseline: phase(g.baseline),
+            };
+            let scale = horizontal_scale(&text, font, g, *size)?;
+            let outline = g.style.map_or(*outline, |s| s.outline);
+            let gradient = g.style.and_then(|s| s.gradient);
+            let eff_bold = g.bold.unwrap_or(g.style.map_or(*bold, |s| s.bold));
+            let raster = g.style.map_or(Default::default(), |s| s.raster);
+            let decorations = (
+                g.style.is_some_and(|s| s.underline),
+                g.style.is_some_and(|s| s.strikeout),
+            );
+            for (pass, fill) in outline
+                .filter(|o| o.radius > 0)
+                .map(|o| (Some(o), None))
+                .into_iter()
+                .chain(g.style.and_then(|s| s.shadow).map(|_| (None, None)))
+                .chain(std::iter::once((None, gradient)))
             {
-                paint.validate()?;
-                let visible = paint.glyph_reveal_status().expect("glyph run").visible;
-                for g in glyphs.iter().take(visible) {
-                    if g.crop.is_some_and(|r| r[2] == 0. || r[3] == 0.) {
-                        continue;
-                    }
-                    if let Some(image) = &g.image {
-                        needed.insert(super::Renderer::image_key(assets, owner, &image.asset)?);
-                        needed.insert(super::Renderer::sampled_image_key(
-                            assets,
-                            owner,
-                            &image.asset,
-                            Default::default(),
-                        )?);
-                        continue;
-                    }
-                    let font = g.font.as_deref().unwrap_or(font);
-                    let request = GlyphRaster {
-                        glyph_id: text.glyph_id(font, g.character)?,
-                        size: g.size.unwrap_or(*size),
-                        baseline: phase(g.baseline),
-                    };
-                    let scale = horizontal_scale(&text, font, g, *size)?;
-                    let outline=g.style.map_or(*outline,|s|s.outline);
-                    let gradient = g.style.and_then(|s| s.gradient);
-                    for (pass, fill) in outline
-                        .filter(|o| o.radius > 0)
-                        .map(|o| (Some(o), None))
-                        .into_iter()
-                        .chain(g.style.and_then(|s|s.shadow).map(|_| (None, None)))
-                        .chain(std::iter::once((None, gradient)))
-                    {
-                        needed.insert(format!(
-                            "{}:{}:raster={:?}:decorations={:?}:gradient={:?}",
-                            text.glyph_cell_key(font, request)?,
-                            style_key(g.bold.unwrap_or(g.style.map_or(*bold,|s|s.bold)), blur, &pass, scale),
-                            g.style.map_or(Default::default(),|s|s.raster),
-                            (g.style.is_some_and(|s|s.underline),g.style.is_some_and(|s|s.strikeout)), fill
-                        ));
-                    }
+                let ck = make_cell_key(
+                    digest,
+                    request,
+                    eff_bold,
+                    blur,
+                    &pass,
+                    scale,
+                    raster,
+                    decorations,
+                    fill,
+                );
+                if let Some(cell) = cells.get(&ck) {
+                    needed.insert(cell.texture_key.clone());
+                } else {
+                    needed.insert(format_texture_key(
+                        &text,
+                        font,
+                        request,
+                        eff_bold,
+                        blur,
+                        &pass,
+                        scale,
+                        raster,
+                        decorations,
+                        fill,
+                    )?);
                 }
             }
+        }
+    }
     Ok(())
 }
+
+fn collect_needed_cell_keys(
+    assets: &Assets,
+    frame: &[Primitive],
+) -> Result<std::collections::HashSet<GlyphCellKey>> {
+    let mut needed = std::collections::HashSet::new();
+    for p in frame {
+        let Paint::GlyphRun {
+            font,
+            size,
+            bold,
+            glyphs,
+            blur,
+            outline,
+            ..
+        } = &p.paint
+        else {
+            continue;
+        };
+        let text = assets
+            .text
+            .for_client(crysirror_core::state::ClientId(p.owner));
+        p.paint.validate()?;
+        let visible = p.paint.glyph_reveal_status().expect("glyph run").visible;
+        for g in glyphs.iter().take(visible) {
+            if g.crop.is_some_and(|r| r[2] == 0. || r[3] == 0.) || g.image.is_some() {
+                continue;
+            }
+            let font = g.font.as_deref().unwrap_or(font);
+            let digest = text.font_digest_hash(font)?;
+            let request = GlyphRaster {
+                glyph_id: text.glyph_id(font, g.character)?,
+                size: g.size.unwrap_or(*size),
+                baseline: phase(g.baseline),
+            };
+            let scale = horizontal_scale(&text, font, g, *size)?;
+            let outline = g.style.map_or(*outline, |s| s.outline);
+            let gradient = g.style.and_then(|s| s.gradient);
+            let eff_bold = g.bold.unwrap_or(g.style.map_or(*bold, |s| s.bold));
+            let raster = g.style.map_or(Default::default(), |s| s.raster);
+            let decorations = (
+                g.style.is_some_and(|s| s.underline),
+                g.style.is_some_and(|s| s.strikeout),
+            );
+            for (pass, fill) in outline
+                .filter(|o| o.radius > 0)
+                .map(|o| (Some(o), None))
+                .into_iter()
+                .chain(g.style.and_then(|s| s.shadow).map(|_| (None, None)))
+                .chain(std::iter::once((None, gradient)))
+            {
+                needed.insert(make_cell_key(
+                    digest,
+                    request,
+                    eff_bold,
+                    blur,
+                    &pass,
+                    scale,
+                    raster,
+                    decorations,
+                    fill,
+                ));
+            }
+        }
+    }
+    Ok(needed)
+}
+
 impl Renderer {
     pub(super) fn expand_glyph_runs(
         &mut self,
@@ -162,9 +457,10 @@ impl Renderer {
     ) -> Result<Vec<Primitive>> {
         // Drop glyphs unused by this frame before budgeting fresh resources;
         // changing a complete paragraph must not count both paragraphs forever.
-        let mut needed = std::collections::BTreeSet::new();
-        for p in &frame { cache_keys(assets, p.owner, &p.paint, &mut needed)?; }
-        self.glyph_cells.retain(|key, _| needed.contains(key));
+        if !self.glyph_cells.is_empty() {
+            let needed = collect_needed_cell_keys(assets, &frame)?;
+            self.glyph_cells.retain(|key, _| needed.contains(key));
+        }
         let mut expanded = Vec::new();
         let mut count = 0usize;
         let mut bytes: usize = self.glyph_cells.values().map(|c| c.rgba.len()).sum();
@@ -292,8 +588,30 @@ impl Renderer {
                         reveal: None,
                         blur: *blur,
                     };
-                    let key = key(assets, p.owner, &paint)?;
-                    if !self.glyph_cells.contains_key(&key) {
+                    let cell_key = make_cell_key(
+                        text.font_digest_hash(font)?,
+                        request,
+                        bold,
+                        blur,
+                        &outline_pass,
+                        horizontal_scale,
+                        raster,
+                        (underline, strikeout),
+                        gradient,
+                    );
+                    if !self.glyph_cells.contains_key(&cell_key) {
+                        let texture_key = format_texture_key(
+                            &text,
+                            font,
+                            request,
+                            bold,
+                            blur,
+                            &outline_pass,
+                            horizontal_scale,
+                            raster,
+                            (underline, strikeout),
+                            gradient,
+                        )?;
                         let cell =
                             text.rasterize_glyph_cell_quality(font, request, horizontal_scale, raster)?;
                         let cell=text.decorate_glyph_cell(font,request,horizontal_scale,cell,underline,strikeout)?;
@@ -333,6 +651,7 @@ impl Renderer {
                             (rgba, width, cell.origin)
                         };
                         let mut bitmap = GlyphBitmap {
+                            texture_key,
                             origin,
                             width,
                             height: cell.height,
@@ -408,6 +727,7 @@ impl Renderer {
                                 "positioned glyph resource budget exceeds 64 MiB"
                             );
                             bitmap = GlyphBitmap {
+                                texture_key: bitmap.texture_key,
                                 origin: [
                                     bitmap.origin[0] + origin[0],
                                     bitmap.origin[1] + origin[1],
@@ -441,6 +761,7 @@ impl Renderer {
                                 "positioned glyph outline resource budget exceeds64MiB"
                             );
                             bitmap = GlyphBitmap {
+                                texture_key: bitmap.texture_key,
                                 origin: [
                                     bitmap.origin[0] + edge.origin[0],
                                     bitmap.origin[1] + edge.origin[1],
@@ -466,9 +787,9 @@ impl Renderer {
                                 pixel[..3].copy_from_slice(&rgb);
                             }
                         }
-                        self.glyph_cells.insert(key.clone(), bitmap);
+                        self.glyph_cells.insert(cell_key, bitmap);
                     }
-                    let cell = &self.glyph_cells[&key];
+                    let cell = &self.glyph_cells[&cell_key];
                     if cell.width == 0 || cell.height == 0 {
                         continue;
                     }

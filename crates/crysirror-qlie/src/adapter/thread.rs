@@ -106,8 +106,24 @@ pub(super) struct Callback {
     pub label: String,
     pub file: String,
     pub same_reader: bool,
+    pub custom_lock_mask: i32,
 }
 impl Callback {
+    pub(super) fn lock_mask_for(action: &str) -> i32 {
+        match action {
+            "save" | "quicksave" => 4,
+            "load" | "quickload" | "selectload" => 8,
+            "config" | "configvolume" | "configvoice" => 16,
+            "log" | "backlog" => 32,
+            "view" => 64,
+            "auto" => 128,
+            "skip" | "logskip" => 256,
+            "jump" | "scenereturn" => 512,
+            "menu" => 1024,
+            "reset" => 2048,
+            _ => 0,
+        }
+    }
     pub(super) fn default_label(&self) -> Option<&'static str> {
         match self.action.as_str() {
             "config" => Some("@@!Config"),
@@ -143,19 +159,7 @@ impl Callback {
         )
     }
     pub(super) fn lock_mask(&self) -> i32 {
-        match self.action.as_str() {
-            "save" | "quicksave" => 4,
-            "load" | "quickload" | "selectload" => 8,
-            "config" | "configvolume" | "configvoice" => 16,
-            "log" | "backlog" => 32,
-            "view" => 64,
-            "auto" => 128,
-            "skip" | "logskip" => 256,
-            "jump" | "scenereturn" => 512,
-            "menu" => 1024,
-            "reset" => 2048,
-            _ => 0,
-        }
+        Self::lock_mask_for(self.action.as_str())
     }
     pub(super) fn has_entry(&self) -> bool {
         !self.label.is_empty() || self.default_label().is_some() || self.is_host_action()
@@ -243,9 +247,10 @@ impl QlieVm {
         callback: Callback,
         check_locks: bool,
     ) -> Result<()> {
+        let sys_id = Self::builtin("sys", m.thread_kind());
         let locks = self
             .objects
-            .get(&Self::builtin("sys", m.thread_kind()))
+            .get(&sys_id)
             .and_then(|o| o.properties.get("lk"))
             .and_then(|v| v.first())
             .map(Value::integer)
@@ -254,14 +259,49 @@ impl QlieVm {
         if check_locks && locks & callback.lock_mask() != 0 {
             return Ok(());
         }
-        // A recognized host-side action with no explicit label (view/auto/skip/...)
-        // has no script entry to jump to, so dispatch skips it instead of failing
-        // the scene (e.g. back-gesture releasing a key bound to "view"). Unknown
-        // actions with no label still fail visibly so typos cannot hide silently.
+        if check_locks && callback.action == "custom" && callback.custom_lock_mask != 0 {
+            let custom_locks = self
+                .objects
+                .get(&sys_id)
+                .and_then(|o| o.properties.get("lkc"))
+                .and_then(|v| v.first())
+                .map(Value::integer)
+                .transpose()?
+                .unwrap_or(0);
+            if custom_locks & callback.custom_lock_mask != 0 {
+                return Ok(());
+            }
+        }
+        // Native Delphi 70ACF7 -> 70C994: label-less "view"/"auto"/"skip"/"logskip"
+        // toggle the thread's `sys \p` play-mode state (`0 <-> 1/2/3/4`) without
+        // entering a script subroutine. Other recognized host actions with no
+        // explicit label remain benign no-ops; unknown actions still fail visibly.
         let label = if callback.label.is_empty() {
             match callback.default_label() {
                 Some(label) => label,
-                None if callback.is_host_action() => return Ok(()),
+                None if callback.is_host_action() => {
+                    let toggle_mode = match callback.action.as_str() {
+                        "view" => Some(1),
+                        "auto" => Some(2),
+                        "skip" => Some(3),
+                        "logskip" => Some(4),
+                        _ => None,
+                    };
+                    if let Some(mode) = toggle_mode {
+                        let current = self.sys_int(&sys_id, "p", 0);
+                        let next_mode = if current == mode { 0 } else { mode };
+                        if let Some(sys) = self.objects.get_mut(&sys_id) {
+                            sys.properties.insert("p".into(), vec![Value::Int(next_mode)]);
+                        }
+                        if m.thread_kind() == ThreadKind::Game {
+                            self.native_view_mode = next_mode == 1;
+                            if mode == 1 {
+                                self.block_input(h.now_ms(), 250);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 None => anyhow::bail!(
                     "unsupported QLIE native input action {} without a script entry",
                     callback.action
@@ -962,7 +1002,7 @@ mod callback_tests {
         m.result_text(0, "caller");
         vm.dispatch_callback(&mut Host, &mut m, Callback {
             action: String::new(), file: "self".into(),
-            label: "@@!onframe".into(), same_reader: true,
+            label: "@@!onframe".into(), same_reader: true, custom_lock_mask: 0,
         }).unwrap();
         assert_eq!(m.frame.path, "events.s");
         m.result_text(0, "event");
@@ -987,6 +1027,7 @@ mod tests {
             label: label.into(),
             file: String::new(),
             same_reader: false,
+            custom_lock_mask: 0,
         }
     }
 
@@ -1275,5 +1316,86 @@ mod tests {
         let ins = machine.current().unwrap().unwrap();
         assert!(vm.thread_instruction(&mut host, &mut machine, &ins).unwrap());
         assert_eq!(machine.source_thread_kind(), ThreadKind::System);
+    }
+
+    #[test]
+    fn labelless_view_toggles_sys_p_and_custom_lock_mask_blocks_dispatch() {
+        use super::super::*;
+        use crysirror_core::{
+            Result as CoreResult,
+            path::VfsPath,
+            service::{FileSystem, HostServices},
+            state::{ClientId, Command},
+        };
+
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> CoreResult<Vec<u8>> {
+                unreachable!()
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> CoreResult<()> {
+                unreachable!()
+            }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 {
+                1_000
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> CoreResult<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let prog = Arc::new(
+            crate::program::Program::parse("startup.s", b"@@top\n\t\\ret\n@@!Custom\n\t\\ret\n")
+                .unwrap(),
+        );
+        let programs = BTreeMap::from([("startup.s".into(), prog)]);
+        let mut machine = Machine::new(programs, "startup.s").unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "startup.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        vm.objects.insert(
+            "sys".into(),
+            Object {
+                kind: "sys".into(),
+                thread: ThreadKind::Game,
+                properties: BTreeMap::from([("lkc".into(), vec![Value::Int(1)])]),
+                ..Default::default()
+            },
+        );
+        let mut host = NoopHost;
+
+        // Label-less "view" toggles sys \p 0 -> 1 -> 0 and tracks native_view_mode.
+        vm.dispatch_callback(&mut host, &mut machine, callback("view", ""))
+            .unwrap();
+        assert_eq!(vm.sys_int("sys", "p", 0), 1);
+        assert!(vm.native_view_mode);
+        vm.dispatch_callback(&mut host, &mut machine, callback("view", ""))
+            .unwrap();
+        assert_eq!(vm.sys_int("sys", "p", 0), 0);
+        assert!(!vm.native_view_mode);
+
+        // Custom button callback with custom_lock_mask & sys \lkc != 0 is ignored.
+        let mut custom = callback("custom", "@@!Custom");
+        custom.same_reader = true;
+        custom.custom_lock_mask = 1;
+        let pc_before = machine.frame.pc;
+        vm.dispatch_callback(&mut host, &mut machine, custom)
+            .unwrap();
+        assert_eq!(machine.frame.pc, pc_before);
     }
 }

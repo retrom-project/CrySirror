@@ -4,7 +4,7 @@
 //! Shared client bus sends and return routing for prepared late reverberation.
 use crate::mixer::Bus;
 use anyhow::{Result, ensure};
-use crysirror_acoustics::reverb::{LateReverb, ReverbSpec};
+use crate::acoustics::reverb::{LateReverb, ReverbSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

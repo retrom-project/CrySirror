@@ -107,6 +107,7 @@ pub fn append_polyline(
     }
     Ok(())
 }
+#[cfg(feature = "full-image")]
 pub(crate) fn build_path(commands: &[PathCommand]) -> Result<tiny_skia::Path> {
     let mut b = tiny_skia::PathBuilder::new();
     for c in commands {
@@ -134,6 +135,7 @@ pub(crate) fn build_path(commands: &[PathCommand]) -> Result<tiny_skia::Path> {
 /// Exact axis-aligned filled geometry bounds after the affine transform.
 /// Stroke extents are deliberately excluded. Curves use tiny-skia's extrema
 /// solver; polygon/rectangle bounds are exact up to f32 arithmetic.
+#[cfg(feature = "full-image")]
 pub fn fill_bounds(commands: &[PathCommand], transform: Affine2) -> Result<[f32; 4]> {
     let p = VectorPath {
         commands: commands.to_vec(),
@@ -149,6 +151,10 @@ pub fn fill_bounds(commands: &[PathCommand], transform: Affine2) -> Result<[f32;
         .context("transformed vector path")?;
     let r = path.compute_tight_bounds().context("vector bounds")?;
     Ok([r.x(), r.y(), r.width(), r.height()])
+}
+#[cfg(not(feature = "full-image"))]
+pub fn fill_bounds(_commands: &[PathCommand], _transform: Affine2) -> Result<[f32; 4]> {
+    anyhow::bail!("vector fill_bounds is disabled in this build")
 }
 pub fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let x = a[0].min(b[0]);

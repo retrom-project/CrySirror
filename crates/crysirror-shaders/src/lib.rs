@@ -1,28 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Canonical engine shader sources and assembly, independent of graphics devices.
+#[cfg(feature = "glsl-translate")]
 pub mod glsl_filter;
+#[cfg(feature = "glsl-translate")]
 pub mod glsl_program;
+#[cfg(all(feature = "full-shaders", feature = "glsl-translate"))]
 pub mod kzgpu;
+#[cfg(feature = "full-shaders")]
 pub mod native;
 pub mod wgsl {include!(concat!(env!("OUT_DIR"),"/wgsl.rs"));}
 #[derive(Clone)]
 pub struct Module {pub name:String,pub source:String,pub files:Vec<String>,pub hardware_rt:bool}
+#[cfg(feature = "full-shaders")]
 fn assembled(name:&str,parts:&[&str])->Module {
  Module {name:name.into(),source:parts.iter().map(|name|file(name)).collect::<Vec<_>>().join("\n"),files:parts.iter().map(|s|s.to_string()).collect(),hardware_rt:false}
 }
 pub fn file(name:&str)->&'static str {wgsl::FILES.iter().find(|(n,_)|*n==name).unwrap_or_else(||panic!("unknown shader {name}")).1}
+#[cfg(feature = "full-shaders")]
 pub fn surface_common(hook:&str)->String {format!("{}\n{}\n{}\n{hook}\n{}",wgsl::PBR_COMMON,wgsl::MATERIAL,wgsl::SURFACE_ABI,wgsl::SURFACE_SAMPLE)}
+#[cfg(feature = "full-shaders")]
 pub fn material_modules(hook:&str)->[String;3] {
  let common=surface_common(hook);
  [format!("{common}\n{}",wgsl::PBR),format!("{common}\n{}",wgsl::PREPASS),format!("{}\n{}\n{hook}\n{}\n{}",wgsl::MATERIAL.replace("@group(1)","@group(2)"),wgsl::SURFACE_ABI,wgsl::SURFACE_SAMPLE,wgsl::SHADOW)]
 }
 /// The screen-space sun shadow mask program over the PBR color module's
 /// group 0 (`fs_shadow_mask`, rows bottom first).
+#[cfg(feature = "full-shaders")]
 pub fn sun_shadow_mask()->String {format!("{}\n{}\n{}",surface_common(wgsl::SURFACE_PRESETS),wgsl::PBR,wgsl::SUN_SHADOW_MASK)}
 /// Opt-in for a transparent programmable surface to read the same frame's
 /// directional shadow maps at its actual 3D position. The normal opaque
 /// screen mask is for the receiver behind the glass/particle, not this one.
 pub const PROGRAM_SURFACE_SUN:&str="// crysirror programmable ABI: surface sun v1";
+#[cfg(feature = "full-shaders")]
 pub fn program_surface_sun()->String {
     fn span<'a>(s:&'a str,from:&str,to:&str)->&'a str{
         let start=s.find(from).expect("shared sun shader source start");
@@ -43,6 +52,7 @@ pub fn program_surface_sun()->String {
         .replace("if frame.rt_shadow.x>0.5 {return textureLoad(ao_texture,vec2<i32>(pixel),0).g;}","");
     format!("{PROGRAM_SURFACE_SUN}\n{source}\nfn surface_sun_visibility(pos:vec3<f32>,normal:vec3<f32>)->f32{{if frame.sun_color.w<=0.{{return 1.;}}let n=max(dot(normalize(normal),normalize(-frame.sun_dir.xyz)),0.);return mix(1.,sun_shadow(pos,n,vec2<f32>(0.)),frame.sun_color.w);}}\n")
 }
+#[cfg(feature = "full-shaders")]
 pub fn modules()->Vec<Module> {
  let mut result=Vec::new();
  result.push(assembled("quad_v2",&["quad_v2.wgsl"]));

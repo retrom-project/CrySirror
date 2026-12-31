@@ -124,6 +124,9 @@ fn drum(key: u16) -> Vec<i16> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_FULL_AUDIO").is_none() {
+        return;
+    }
     let mut sf = b"sfbk".to_vec();
     let mut info = b"INFO".to_vec();
     chunk(&mut info, b"ifil", &[2, 0, 1, 0]);

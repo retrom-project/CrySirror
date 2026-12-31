@@ -62,14 +62,17 @@ pub(crate) fn shares_image_preparation(path: &str) -> bool {
 
 #[derive(Clone)]
 enum Prepared {
+    #[cfg(feature = "full-runtime")]
     Level(
         Arc<crysirror_asset::ImportedModel>,
         Arc<crysirror_asset::pbr::PbrModel>,
         usize,
     ),
+    #[cfg(feature = "full-runtime")]
     Scene(Arc<crysirror_asset::ImportedModel>, usize),
     Bytes(Arc<[u8]>),
     Image(Arc<crysirror_image::ImageSurface>, Option<ImageFacts>),
+    #[cfg(feature = "full-runtime")]
     Model(Arc<crysirror_asset::pbr::PbrModel>, usize),
 }
 impl Prepared {
@@ -77,6 +80,7 @@ impl Prepared {
         match self {
             Self::Bytes(b) => b.len(),
             Self::Image(i, _) => i.rgba.len(),
+            #[cfg(feature = "full-runtime")]
             Self::Model(_, bytes) | Self::Scene(_, bytes) | Self::Level(_, _, bytes) => *bytes,
         }
     }
@@ -116,8 +120,11 @@ impl Entry {
             && match &self.value {
                 Some(Prepared::Bytes(v)) => Arc::strong_count(v) == 1,
                 Some(Prepared::Image(v, _)) => Arc::strong_count(v) == 1,
+                #[cfg(feature = "full-runtime")]
                 Some(Prepared::Model(v, _)) => Arc::strong_count(v) == 1,
+                #[cfg(feature = "full-runtime")]
                 Some(Prepared::Scene(v, _)) => Arc::strong_count(v) == 1,
+                #[cfg(feature = "full-runtime")]
                 Some(Prepared::Level(v, m, _)) => {
                     Arc::strong_count(v) == 1 && Arc::strong_count(m) == 1
                 }
@@ -144,6 +151,8 @@ pub(super) struct AsyncAssets {
     next: u64,
     io: TaskPool,
     cpu: TaskPool,
+    #[cfg(target_arch = "wasm32")]
+    audio: TaskPool,
     entries: BTreeMap<u64, Entry>,
     keys: BTreeMap<(ClientId, AssetKind, String), u64>,
     epochs: BTreeMap<ClientId, u64>,
@@ -164,6 +173,8 @@ impl AsyncAssets {
             next: 1,
             io: TaskPool::new("assets", 2, 64)?,
             cpu: TaskPool::new("cpu", cpu, 256)?,
+            #[cfg(target_arch = "wasm32")]
+            audio: TaskPool::new("audio", 1, 64)?,
             entries: BTreeMap::new(),
             keys: BTreeMap::new(),
             epochs: BTreeMap::new(),
@@ -410,34 +421,50 @@ impl AsyncAssets {
                     Ok(Prepared::Image(Arc::new(image), facts))
                 }
                 AssetKind::Scene | AssetKind::Level => {
-                    let dir = name
-                        .rsplit_once('/')
-                        .map(|(d, _)| format!("{d}/"))
-                        .unwrap_or_default();
-                    let options = crysirror_asset::ImportOptions {
-                        reference_asset: (kind == AssetKind::Level).then(|| name.clone()),
-                        ..Default::default()
-                    };
-                    let scene = crysirror_asset::import_gltf(&bytes, &options, |uri| {
-                        source
-                            .read(&format!("{dir}{uri}"), &cancel)
-                            .map(|b| b.to_vec())
-                    })?;
-                    cancel.check()?;
-                    let accounted = serde_json::to_vec(&scene.entities)?.len();
-                    if kind == AssetKind::Level {
-                        let model = load_model(&source, &name, &bytes, &cancel, &decoders)?;
-                        let size = accounted + model_bytes(&model);
-                        Ok(Prepared::Level(Arc::new(scene), Arc::new(model), size))
-                    } else {
-                        Ok(Prepared::Scene(Arc::new(scene), accounted))
+                    #[cfg(feature = "full-runtime")]
+                    {
+                        let dir = name
+                            .rsplit_once('/')
+                            .map(|(d, _)| format!("{d}/"))
+                            .unwrap_or_default();
+                        let options = crysirror_asset::ImportOptions {
+                            reference_asset: (kind == AssetKind::Level).then(|| name.clone()),
+                            ..Default::default()
+                        };
+                        let scene = crysirror_asset::import_gltf(&bytes, &options, |uri| {
+                            source
+                                .read(&format!("{dir}{uri}"), &cancel)
+                                .map(|b| b.to_vec())
+                        })?;
+                        cancel.check()?;
+                        let accounted = serde_json::to_vec(&scene.entities)?.len();
+                        if kind == AssetKind::Level {
+                            let model = load_model(&source, &name, &bytes, &cancel, &decoders)?;
+                            let size = accounted + model_bytes(&model);
+                            Ok(Prepared::Level(Arc::new(scene), Arc::new(model), size))
+                        } else {
+                            Ok(Prepared::Scene(Arc::new(scene), accounted))
+                        }
+                    }
+                    #[cfg(not(feature = "full-runtime"))]
+                    {
+                        let _ = (&source, &name, &bytes, &decoders);
+                        anyhow::bail!("3D scene/level import disabled in this build")
                     }
                 }
                 AssetKind::Model => {
-                    let model = load_model(&source, &name, &bytes, &cancel, &decoders)?;
-                    cancel.check()?;
-                    let accounted = model_bytes(&model);
-                    Ok(Prepared::Model(Arc::new(model), accounted))
+                    #[cfg(feature = "full-runtime")]
+                    {
+                        let model = load_model(&source, &name, &bytes, &cancel, &decoders)?;
+                        cancel.check()?;
+                        let accounted = model_bytes(&model);
+                        Ok(Prepared::Model(Arc::new(model), accounted))
+                    }
+                    #[cfg(not(feature = "full-runtime"))]
+                    {
+                        let _ = (&source, &name, &bytes, &decoders);
+                        anyhow::bail!("3D model import disabled in this build")
+                    }
                 }
             }
         })?;
@@ -527,6 +554,7 @@ impl Source {
         Ok(Arc::from(bytes))
     }
 }
+#[cfg(feature = "full-runtime")]
 fn load_model(
     source: &Source,
     name: &str,
@@ -702,6 +730,18 @@ impl Assets {
     /// Bounded blocking-I/O executor; CPU continuations are polled by owners.
     pub fn io_tasks(&self) -> TaskPool {
         self.prepared().io.clone()
+    }
+    /// Dedicated audio-streaming executor on wasm32 so cooperative Vorbis chunk
+    /// prefetches round-robin independently of queued image/asset reads.
+    pub fn audio_tasks(&self) -> TaskPool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.prepared().audio.clone()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prepared().io.clone()
+        }
     }
     pub fn cpu_tasks(&self) -> TaskPool {
         self.prepared().cpu.clone()
@@ -906,6 +946,7 @@ impl Assets {
         self.request_inner(client, path, AssetKind::Model, false).is_ok()
     }
 
+    #[cfg(feature = "full-runtime")]
     pub fn model_for(
         &mut self,
         client: ClientId,
@@ -937,6 +978,7 @@ impl Assets {
     /// GLB and its immutable external images remain available for re-import.
     /// Never retire explicit tickets, leases, shared CPU consumers or levels.
     /// Image identities are in glTF order and survive dropping decoded mips.
+    #[cfg(feature = "full-runtime")]
     pub fn take_generated_upload(
         &mut self,
         client: ClientId,
@@ -969,6 +1011,7 @@ impl Assets {
     }
 
     /// Consume only a ready CPU import; this never joins a worker.
+    #[cfg(feature = "full-runtime")]
     pub fn ready_scene(
         &mut self,
         client: ClientId,
@@ -1084,6 +1127,7 @@ fn verified_bitmap_lookup_borrows_only_matching_published_pixels() {
 
 // Account retained CPU payloads before publishing on the main thread. This is
 // cache accounting, not a bound on all transient decoder/driver allocations.
+#[cfg(feature = "full-runtime")]
 fn model_bytes(m: &crysirror_asset::pbr::PbrModel) -> usize {
     use std::mem::size_of;
     size_of::<crysirror_asset::pbr::PbrModel>()

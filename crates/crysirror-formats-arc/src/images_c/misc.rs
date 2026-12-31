@@ -296,6 +296,7 @@ pub(super) fn mnc(b: &[u8]) -> Result<ImageSurface> {
     flip(&mut out);
     Ok(out)
 }
+#[cfg(feature = "all-formats")]
 pub(super) fn abm(b: &[u8]) -> Result<ImageSurface> {
     let mut c = Cursor::at(b, 18)?;
     let w = c.u32()?;

@@ -1,17 +1,27 @@
 //! Native VM/resource naming remains the caller's job.
 mod common;
+#[cfg(feature = "all-formats")]
 mod elg;
+#[cfg(feature = "all-formats")]
 mod extra;
+#[cfg(feature = "all-formats")]
 mod gwd;
+#[cfg(feature = "all-formats")]
 mod leaf;
+#[cfg(feature = "all-formats")]
 mod liar;
+#[cfg(feature = "all-formats")]
 pub mod majiro;
+#[cfg(feature = "all-formats")]
 pub mod mgd;
 mod misc;
+#[cfg(feature = "all-formats")]
 mod pgd;
+#[cfg(feature = "all-formats")]
 mod wbm;
 use anyhow::{bail, ensure, Result};
 use crysirror_image::{ImageDecodeContext, ImageSurface, MAX_DECODED_BYTES};
+#[cfg(feature = "all-formats")]
 pub const FORMATS: &[&str] = &[
     "abogado/kg",
     "bishop/bsg",
@@ -46,14 +56,26 @@ pub const FORMATS: &[&str] = &[
     "lilim/abm",
     "lilim/dbm",
 ];
+#[cfg(not(feature = "all-formats"))]
+pub const FORMATS: &[&str] = &["qlie/dpng"];
 fn has(b: &[u8], offset: usize, magic: &[u8]) -> bool {
     b.get(offset..offset.saturating_add(magic.len())) == Some(magic)
 }
+#[cfg(feature = "all-formats")]
 fn ext(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension))
 }
 pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
+    #[cfg(not(feature = "all-formats"))]
+    {
+        let _ = path;
+        return match id {
+            "qlie/dpng" => has(b, 0, b"DPNG"),
+            _ => false,
+        };
+    }
+    #[cfg(feature = "all-formats")]
     match id {
         "abogado/kg" => has(b, 0, b"KG\x02"),
         "bishop/bsg" => has(b, 0, b"BSS-Graphics"),
@@ -118,6 +140,12 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
         "encoded C-group image exceeds 64 MiB"
     );
     ensure!(probe(id, ctx.path, b), "image does not match {id}");
+    #[cfg(not(feature = "all-formats"))]
+    let image = match id {
+        "qlie/dpng" => misc::dpng(b, ctx),
+        _ => bail!("unknown C-group image format: {id}"),
+    }?;
+    #[cfg(feature = "all-formats")]
     let image = match id {
         "abogado/kg" => extra::kg(b),
         "bishop/bsg" => extra::bsg(b),

@@ -7,7 +7,7 @@ const UNBOUNDED: [f32; 4] = [-1e20, -1e20, 1e20, 1e20];
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct LayerVertex {
-    position: [f32; 4],
+    pub(crate) position: [f32; 4],
     uv: [f32; 2],
     pub(crate) color: [f32; 4],
     pub(crate) filter: f32,

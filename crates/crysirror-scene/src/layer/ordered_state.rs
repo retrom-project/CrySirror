@@ -80,10 +80,12 @@ impl State {
     }
     fn apply(&self, p: &mut Primitive) {
         p.opacity = (u16::from(p.opacity) * u16::from(self.tint[3]) / 255) as u8;
-        let filter = p.filter.get_or_insert_with(LayerFilter::default);
-        for axis in 0..3 {
-            filter.multiply[axis] *= f32::from(self.tint[axis]) / 255.;
-            filter.add[axis] = (filter.add[axis] + f32::from(self.add[axis]) / 255.).min(1.);
+        if self.tint[..3] != [255, 255, 255] || self.add != [0, 0, 0] {
+            let filter = p.filter.get_or_insert_with(LayerFilter::default);
+            for axis in 0..3 {
+                filter.multiply[axis] *= f32::from(self.tint[axis]) / 255.;
+                filter.add[axis] = (filter.add[axis] + f32::from(self.add[axis]) / 255.).min(1.);
+            }
         }
         if let Some(blend) = self.blend {
             p.blend = blend;
@@ -270,4 +272,53 @@ pub(super) fn resolve(mut pending: Vec<Pending>, canvas: [u32; 2]) -> Result<Vec
         output.push(item.primitive);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_tint_and_add_do_not_attach_unnecessary_filter() {
+        let state = State {
+            translation: [0.; 3],
+            scale: [1.; 3],
+            rotation: 0.,
+            pivot: [0.; 3],
+            tint: [255, 255, 255, 128],
+            add: [0, 0, 0],
+            blend: None,
+            linear: None,
+        };
+        let mut prim = Primitive {
+            target: None,
+            output: None,
+            coverage: super::super::coverage::Operation::None,
+            tie_order: None,
+            depth_order: None,
+            composite: None,
+            owner: 1,
+            id: 1,
+            sub: 0,
+            order: [0, 0],
+            size: [10, 10],
+            extent: [10., 10.],
+            paint: Paint::Solid { color: [255, 255, 255, 255] },
+            quad: [[0., 0., 0., 1.]; 4],
+            clip: None,
+            opacity: 255,
+            blend: Blend::Normal,
+            uv: [0., 0., 1., 1.],
+            sampling: Default::default(),
+            filter: None,
+            puppet: None,
+        };
+        state.apply(&mut prim);
+        assert_eq!(prim.opacity, 128);
+        assert!(prim.filter.is_none());
+
+        let tinted = State { tint: [255, 128, 255, 255], ..state };
+        tinted.apply(&mut prim);
+        assert!(prim.filter.is_some());
+    }
 }

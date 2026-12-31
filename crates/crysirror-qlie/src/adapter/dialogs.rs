@@ -53,17 +53,23 @@ impl QlieVm {
             let x = (self.config.canvas[0] as f32 - width) / 2.;
             let y = (self.config.canvas[1] as f32 - height) / 2.;
             let ok_x = if cancel.is_some() { width - 296. } else { width - 156. };
+            let title = self.translate_plain_text(&a[1].text());
+            let prompt = self.translate_plain_text(&a[2].text());
+            let ok_caption = self.translate_plain_text(&a[3].text());
+            let cancel_caption = cancel.map(|_| self.translate_plain_text(&a[4].text()));
             let mut widgets = vec![
                 json!({"op":"put","widget":{"id":root,"rect":[x,y,width,height],"kind":"panel","modal":true,"z":i32::MAX,"color":[36,40,48,255],"keyboard_focusable":false}}),
-                json!({"op":"put","widget":{"id":root+1,"parent":root,"rect":[20,12,width-40.,32],"kind":"label","text":a[1].text(),"font":"default","text_size":24,"keyboard_focusable":false}}),
-                json!({"op":"put","widget":{"id":root+2,"parent":root,"rect":[20,58,width-40.,54],"kind":"label","text":a[2].text(),"font":"default","text_size":22,"keyboard_focusable":false}}),
+                json!({"op":"put","widget":{"id":root+1,"parent":root,"rect":[20,12,width-40.,32],"kind":"label","text":title,"font":"default","text_size":24,"keyboard_focusable":false}}),
+                json!({"op":"put","widget":{"id":root+2,"parent":root,"rect":[20,58,width-40.,54],"kind":"label","text":prompt,"font":"default","text_size":22,"keyboard_focusable":false}}),
                 json!({"op":"put","widget":{"id":field,"parent":root,"rect":[20,118,width-40.,44],"kind":"text_field","text":a[0].text(),"font":"default","text_size":24,"max_length":4096}}),
-                json!({"op":"put","widget":{"id":button,"parent":root,"rect":[ok_x,height-68.,136,44],"kind":"button","text":a[3].text(),"font":"default","text_size":22}}),
+                json!({"op":"put","widget":{"id":button,"parent":root,"rect":[ok_x,height-68.,136,44],"kind":"button","text":ok_caption,"font":"default","text_size":22}}),
             ];
-            if let Some(cancel) = cancel {
-                widgets.push(json!({"op":"put","widget":{"id":cancel,"parent":root,"rect":[width-156.,height-68.,136,44],"kind":"button","text":a[4].text(),"font":"default","text_size":22}}));
+            if let (Some(cancel), Some(cancel_caption)) = (cancel, cancel_caption) {
+                widgets.push(json!({"op":"put","widget":{"id":cancel,"parent":root,"rect":[width-156.,height-68.,136,44],"kind":"button","text":cancel_caption,"font":"default","text_size":22}}));
             }
             widgets.push(json!({"op":"focus","id":field}));
+            let end = a[0].text().encode_utf16().count() as i64;
+            widgets.push(json!({"op":"set_text_selection","id":field,"start":end,"end":end}));
             self.submit(h, json!({"ui":widgets}))?;
             self.dialog = Some(TextDialog {
                 root,

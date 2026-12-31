@@ -5,21 +5,35 @@
 //! presentation times. The crate never opens a window, GPU or audio device;
 //! renderers upload frames as textures and audio is handed to the mixer.
 #![forbid(unsafe_code)]
+#[cfg(feature = "amv")]
 pub mod amv;
+#[cfg(feature = "avi")]
 pub mod avi;
+#[cfg(feature = "writers")]
 pub mod avi_writer;
+#[cfg(feature = "writers")]
 pub mod wmv_writer;
+#[cfg(feature = "cmv")]
 pub mod cmv;
+#[cfg(feature = "theora")]
 pub mod mgv;
+#[cfg(feature = "imoavi")]
 pub mod imoavi;
+#[cfg(feature = "mp4")]
 pub mod isobmff;
 pub mod mpeg;
+#[cfg(feature = "mpeg")]
 pub mod mpeg_probe;
+#[cfg(feature = "theora")]
 pub mod omv;
 pub mod asf;
+#[cfg(feature = "theora")]
 pub mod theora;
+#[cfg(feature = "webm")]
 pub mod webm;
+#[cfg(feature = "flv")]
 pub mod flv;
+#[cfg(any(feature = "avi", feature = "mp4", feature = "webm", feature = "flv", feature = "cmv"))]
 mod i420;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -93,12 +107,14 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
     if bytes.starts_with(b"IMOAVI\0\0") {
         return Ok(Container::ImoAvi);
     }
+    #[cfg(feature = "webm")]
     if webm::matches_header(bytes) {
         return Ok(Container::WebM);
     }
     if bytes.starts_with(b"FLV") {
         return Ok(Container::Flv);
     }
+    #[cfg(feature = "mp4")]
     if isobmff::is_mp4(bytes) {
         return Ok(Container::Mp4);
     }
@@ -111,6 +127,7 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
     if bytes.starts_with(b"AJPM") {
         return Ok(Container::Amv);
     }
+    #[cfg(feature = "avi")]
     if avi::is_avi(bytes) {
         return Ok(Container::Avi);
     }
@@ -132,24 +149,39 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
 
 pub fn open(bytes: Vec<u8>) -> Result<Box<dyn VideoStream>> {
     ensure!(bytes.len() <= MAX_VIDEO_BYTES, "video exceeds 1 GiB");
-    Ok(match sniff(&bytes)? {
-        Container::Omv => Box::new(TheoraStream::omv(bytes)?),
-        Container::Ogg => Box::new(TheoraStream::ogg(bytes)?),
-        Container::Mpeg => Box::new(MpegStream::new(bytes)?),
-        Container::Asf => Box::new(AsfStream::new(bytes)?),
-        Container::Mp4 => Box::new(isobmff::Mp4Stream::new(Cursor::new(bytes))?),
-        Container::Amv => Box::new(AmvStream::new(bytes)?),
-        Container::Avi => Box::new(avi::stream::MemoryMovie::new(bytes)?),
-        Container::ImoAvi => Box::new(imoavi::Movie::new(Cursor::new(bytes))?),
-        Container::Cmv => Box::new(cmv::Movie::new(Cursor::new(bytes))?),
-        Container::Flv => Box::new(flv::FlvStream::new(Cursor::new(bytes), || false)?),
-        Container::WebM => Box::new(webm::WebmStream::new(bytes)?),
-    })
+    let container = sniff(&bytes)?;
+    match container {
+        #[cfg(feature = "theora")]
+        Container::Omv => Ok(Box::new(TheoraStream::omv(bytes)?)),
+        #[cfg(feature = "theora")]
+        Container::Ogg => Ok(Box::new(TheoraStream::ogg(bytes)?)),
+        #[cfg(feature = "mpeg")]
+        Container::Mpeg => Ok(Box::new(MpegStream::new(bytes)?)),
+        #[cfg(feature = "wmv")]
+        Container::Asf => Ok(Box::new(AsfStream::new(bytes)?)),
+        #[cfg(feature = "mp4")]
+        Container::Mp4 => Ok(Box::new(isobmff::Mp4Stream::new(Cursor::new(bytes))?)),
+        #[cfg(feature = "amv")]
+        Container::Amv => Ok(Box::new(AmvStream::new(bytes)?)),
+        #[cfg(feature = "avi")]
+        Container::Avi => Ok(Box::new(avi::stream::MemoryMovie::new(bytes)?)),
+        #[cfg(feature = "imoavi")]
+        Container::ImoAvi => Ok(Box::new(imoavi::Movie::new(Cursor::new(bytes))?)),
+        #[cfg(feature = "cmv")]
+        Container::Cmv => Ok(Box::new(cmv::Movie::new(Cursor::new(bytes))?)),
+        #[cfg(feature = "flv")]
+        Container::Flv => Ok(Box::new(flv::FlvStream::new(Cursor::new(bytes), || false)?)),
+        #[cfg(feature = "webm")]
+        Container::WebM => Ok(Box::new(webm::WebmStream::new(bytes)?)),
+        #[allow(unreachable_patterns)]
+        other => bail!("video container {other:?} is disabled in this build"),
+    }
 }
 
 /// AlphaMovie (AJPM) through the adopted amv_decoder: packets are decoded in
 /// file order onto the previous frame (delta frames), timed by index at the
 /// header's frame duration. Frames carry the movie's own alpha.
+#[cfg(feature = "amv")]
 struct AmvStream {
     bytes: std::sync::Arc<[u8]>,
     file: amv_decoder::AmvFile<Cursor<std::sync::Arc<[u8]>>>,
@@ -158,6 +190,7 @@ struct AmvStream {
     index: u64,
     frame_ms: f64,
 }
+#[cfg(feature = "amv")]
 impl AmvStream {
     fn new(bytes: Vec<u8>) -> Result<Self> {
         let bytes: std::sync::Arc<[u8]> = bytes.into();
@@ -192,6 +225,7 @@ impl AmvStream {
         Ok((file, decoder))
     }
 }
+#[cfg(feature = "amv")]
 impl VideoStream for AmvStream {
     fn info(&self) -> &VideoInfo {
         &self.info
@@ -224,6 +258,7 @@ impl VideoStream for AmvStream {
     }
 }
 
+#[cfg(feature = "theora")]
 struct TheoraStream {
     file: siglus_omv_decoder::TheoraFile,
     info: VideoInfo,
@@ -233,6 +268,7 @@ struct TheoraStream {
     index: u64,
     frame_ms: f64,
 }
+#[cfg(feature = "theora")]
 impl TheoraStream {
     fn omv(bytes: Vec<u8>) -> Result<Self> {
         use crate::omv;
@@ -285,6 +321,7 @@ impl TheoraStream {
         })
     }
 }
+#[cfg(feature = "theora")]
 impl VideoStream for TheoraStream {
     fn info(&self) -> &VideoInfo {
         &self.info
@@ -319,6 +356,9 @@ impl VideoStream for TheoraStream {
     }
 }
 
+#[cfg(feature = "mpeg")]
+mod mpeg_stream {
+use super::*;
 /// Open a seekable MPEG input without allocating a whole-file copy. Uses
 /// the same decode pipeline, timing and EOF behavior as the in-memory path.
 pub fn open_mpeg_seekable<R: Read + Seek + Send + 'static>(mut input: R) -> Result<Box<dyn VideoStream>> {
@@ -370,22 +410,22 @@ impl MpegInput {
 
 /// MPEG-1/2 program or elementary streams, decoded on demand. Frames are
 /// timed by index at the sequence header's rate.
-struct MpegStream {
+pub(super) struct MpegStream {
     input: MpegInput,
     pos: usize,
     picture_prefix: Option<u32>,
     flushed: bool,
     pipe: na_mpeg2_decoder::av::MpegAvPipeline,
-    queue: std::collections::VecDeque<na_mpeg2_decoder::av::MpegRgbaFrame>,
+    pub(super) queue: std::collections::VecDeque<na_mpeg2_decoder::av::MpegRgbaFrame>,
     index: u64,
-    frame_ms: f64,
+    pub(super) frame_ms: f64,
     info: VideoInfo,
 }
-const MPEG_CHUNK: usize = 256 << 10;
+pub(super) const MPEG_CHUNK: usize = 256 << 10;
 
 /// Include the delimiter. The decoder keeps the header until its payload
 /// arrives. Carry the prefix across reads, including a split 00 00 01 00.
-fn picture_packet(bytes: &[u8], prefix: &mut u32) -> usize {
+pub(super) fn picture_packet(bytes: &[u8], prefix: &mut u32) -> usize {
     let mut word = *prefix;
     for (i, &byte) in bytes.iter().enumerate() {
         word = (word << 8) | u32::from(byte);
@@ -404,7 +444,7 @@ impl MpegStream {
             .and_then(|h| crate::mpeg_probe::fps_from_frame_rate_code(h.frame_rate_code))
             .map(f64::from)
     }
-    fn new(bytes: Vec<u8>) -> Result<Self> {
+    pub(super) fn new(bytes: Vec<u8>) -> Result<Self> {
         let fps = Self::frame_rate(&bytes[..bytes.len().min(1 << 20)]);
         Self::from_input(MpegInput::Bytes(bytes), fps)
     }
@@ -491,8 +531,16 @@ impl VideoStream for MpegStream {
         Ok(())
     }
 }
+}
+#[cfg(feature = "mpeg")]
+pub use mpeg_stream::open_mpeg_seekable;
+#[cfg(feature = "mpeg")]
+use mpeg_stream::MpegStream;
 
-struct AsfStream {
+#[cfg(feature = "wmv")]
+mod asf_stream {
+use super::*;
+pub(super) struct AsfStream {
     bytes: std::sync::Arc<Vec<u8>>,
     dec: wmv_decoder::AsfWmv2Decoder<Cursor<SharedBytes>>,
     info: VideoInfo,
@@ -505,7 +553,7 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 impl AsfStream {
-    fn new(bytes: Vec<u8>) -> Result<Self> {
+    pub(super) fn new(bytes: Vec<u8>) -> Result<Self> {
         let bytes = std::sync::Arc::new(bytes);
         let dec = wmv_decoder::AsfWmv2Decoder::open(Cursor::new(SharedBytes(bytes.clone())))
             .map_err(|e| anyhow::anyhow!("open ASF: {e}"))?;
@@ -548,6 +596,9 @@ impl VideoStream for AsfStream {
         Ok(())
     }
 }
+}
+#[cfg(feature = "wmv")]
+use asf_stream::AsfStream;
 
 /// Time-driven playback: `advance` decodes up to the frame due at the current
 /// time and keeps it as the presented frame.
@@ -689,8 +740,9 @@ impl Player {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mpeg"))]
 mod streaming_mpeg_tests {
+    use super::mpeg_stream::{MPEG_CHUNK, picture_packet};
     use super::*;
     use std::io;
     use std::sync::{Arc, Mutex};

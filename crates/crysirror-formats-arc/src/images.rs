@@ -39,60 +39,73 @@ impl ImageFormat for Plugin {
     }
     fn encoding_info(&self, bytes: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<Option<crysirror_core::image_encoding::ImageEncodingInfo>> {
         ctx.check_cancelled()?;
+        #[cfg(feature = "all-formats")]
         match self.id {
-            "alice-soft/qnt" => Ok(Some(crate::images_a::qnt_encoding_info(bytes)?)),
-            "alice-soft/ajp" => Ok(Some(crate::images_a::ajp_encoding_info(bytes)?)),
-            _ => Ok(None),
+            "alice-soft/qnt" => return Ok(Some(crate::images_a::qnt_encoding_info(bytes)?)),
+            "alice-soft/ajp" => return Ok(Some(crate::images_a::ajp_encoding_info(bytes)?)),
+            _ => {}
         }
+        let _ = bytes;
+        Ok(None)
     }
 }
 pub fn image_format_ids() -> Vec<&'static str> {
-    let mut ids = vec!["bgi/cbg", "minori/sqz", CMVS_MSK0, CMVS_PB2];
-    ids.extend_from_slice(crate::images_a::FORMATS);
-    ids.extend_from_slice(crate::images_b::FORMATS);
-    ids.extend_from_slice(crate::images_c::FORMATS);
-    ids.extend_from_slice(crate::livemaker::IMAGE_FORMATS);
-    ids.sort_unstable();
-    ids.into_iter()
-        .chain(crate::images_d::FORMATS.iter().copied())
-        .collect()
+    #[cfg(feature = "all-formats")]
+    {
+        let mut ids = vec!["bgi/cbg", "minori/sqz", CMVS_MSK0, CMVS_PB2];
+        ids.extend_from_slice(crate::images_a::FORMATS);
+        ids.extend_from_slice(crate::images_b::FORMATS);
+        ids.extend_from_slice(crate::images_c::FORMATS);
+        ids.extend_from_slice(crate::livemaker::IMAGE_FORMATS);
+        ids.sort_unstable();
+        ids.into_iter()
+            .chain(crate::images_d::FORMATS.iter().copied())
+            .collect()
+    }
+    #[cfg(not(feature = "all-formats"))]
+    {
+        crate::images_c::FORMATS.to_vec()
+    }
 }
 pub fn register_images(registry: &mut DecoderRegistry) -> Result<()> {
-    registry.register_format(Arc::new(Plugin {
-        id: "minori/sqz",
-        probe: |_, _, bytes| bytes.starts_with(b"SQZ1"),
-        decode: |_, bytes, _| crysirror_image::sqz::Sequence::first(bytes),
-    }))?;
-    registry.register_format(Arc::new(Plugin {
-        id: CMVS_PB2,
-        probe: |_, _, bytes| bytes.starts_with(b"PB2A"),
-        decode: |_, bytes, context| crate::images_a::pb2::decode(bytes, context),
-    }))?;
-    registry.register_format(Arc::new(Plugin {
-        id: CMVS_MSK0,
-        probe: |_, _, bytes| bytes.starts_with(b"MSK0"),
-        decode: |_, bytes, _| crate::images_a::msk0::decode(bytes),
-    }))?;
-    for &id in crate::images_d::FORMATS {
+    #[cfg(feature = "all-formats")]
+    {
         registry.register_format(Arc::new(Plugin {
-            id,
-            probe: crate::images_d::probe,
-            decode: crate::images_d::decode,
+            id: "minori/sqz",
+            probe: |_, _, bytes| bytes.starts_with(b"SQZ1"),
+            decode: |_, bytes, _| crysirror_image::sqz::Sequence::first(bytes),
         }))?;
-    }
-    for &id in crate::images_a::FORMATS {
         registry.register_format(Arc::new(Plugin {
-            id,
-            probe: crate::images_a::probe,
-            decode: crate::images_a::decode,
+            id: CMVS_PB2,
+            probe: |_, _, bytes| bytes.starts_with(b"PB2A"),
+            decode: |_, bytes, context| crate::images_a::pb2::decode(bytes, context),
         }))?;
-    }
-    for &id in crate::images_b::FORMATS {
         registry.register_format(Arc::new(Plugin {
-            id,
-            probe: crate::images_b::probe,
-            decode: crate::images_b::decode,
+            id: CMVS_MSK0,
+            probe: |_, _, bytes| bytes.starts_with(b"MSK0"),
+            decode: |_, bytes, _| crate::images_a::msk0::decode(bytes),
         }))?;
+        for &id in crate::images_d::FORMATS {
+            registry.register_format(Arc::new(Plugin {
+                id,
+                probe: crate::images_d::probe,
+                decode: crate::images_d::decode,
+            }))?;
+        }
+        for &id in crate::images_a::FORMATS {
+            registry.register_format(Arc::new(Plugin {
+                id,
+                probe: crate::images_a::probe,
+                decode: crate::images_a::decode,
+            }))?;
+        }
+        for &id in crate::images_b::FORMATS {
+            registry.register_format(Arc::new(Plugin {
+                id,
+                probe: crate::images_b::probe,
+                decode: crate::images_b::decode,
+            }))?;
+        }
     }
     for &id in crate::images_c::FORMATS {
         registry.register_format(Arc::new(Plugin {
@@ -101,34 +114,37 @@ pub fn register_images(registry: &mut DecoderRegistry) -> Result<()> {
             decode: crate::images_c::decode,
         }))?;
     }
-    for &id in crate::livemaker::IMAGE_FORMATS {
+    #[cfg(feature = "all-formats")]
+    {
+        for &id in crate::livemaker::IMAGE_FORMATS {
+            registry.register_format(Arc::new(Plugin {
+                id,
+                probe: crate::livemaker::probe_image,
+                decode: crate::livemaker::decode_image,
+            }))?;
+        }
         registry.register_format(Arc::new(Plugin {
-            id,
-            probe: crate::livemaker::probe_image,
-            decode: crate::livemaker::decode_image,
+            id: "bgi/cbg",
+            probe: |_, _, bytes| bytes.starts_with(b"CompressedBG___\0"),
+            decode: |_, bytes, _| {
+                let info = crysirror_image::cbg::parse_cbg_metadata(bytes)
+                    .map_err(|e| anyhow::anyhow!("CBG header: {e}"))?;
+                crysirror_image::rgba_len(info.width, info.height)?;
+                ensure!(
+                    info.intermediate_length.unwrap_or(0) as usize
+                        <= crysirror_image::MAX_DECODED_BYTES,
+                    "CBG intermediate byte limit"
+                );
+                ensure!(
+                    info.encoded_length.unwrap_or(0) as usize <= crysirror_image::MAX_DECODED_BYTES,
+                    "CBG encoded byte limit"
+                );
+                let image = crysirror_image::cbg::decode_cbg(bytes)
+                    .map_err(|e| anyhow::anyhow!("CBG decode: {e}"))?;
+                image.validate()?;
+                Ok(image)
+            },
         }))?;
     }
-    registry.register_format(Arc::new(Plugin {
-        id: "bgi/cbg",
-        probe: |_, _, bytes| bytes.starts_with(b"CompressedBG___\0"),
-        decode: |_, bytes, _| {
-            let info = crysirror_image::cbg::parse_cbg_metadata(bytes)
-                .map_err(|e| anyhow::anyhow!("CBG header: {e}"))?;
-            crysirror_image::rgba_len(info.width, info.height)?;
-            ensure!(
-                info.intermediate_length.unwrap_or(0) as usize
-                    <= crysirror_image::MAX_DECODED_BYTES,
-                "CBG intermediate byte limit"
-            );
-            ensure!(
-                info.encoded_length.unwrap_or(0) as usize <= crysirror_image::MAX_DECODED_BYTES,
-                "CBG encoded byte limit"
-            );
-            let image = crysirror_image::cbg::decode_cbg(bytes)
-                .map_err(|e| anyhow::anyhow!("CBG decode: {e}"))?;
-            image.validate()?;
-            Ok(image)
-        },
-    }))?;
     Ok(())
 }

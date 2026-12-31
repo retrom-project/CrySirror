@@ -2014,7 +2014,12 @@ impl QlieVm {
                 // 6B8C98 / 6B9010 case 10: the capture stays opaque until
                 // progress 111, fades out by 143, while the screen below the
                 // effect priority is pixelated in cells of 2*min(p, 255-p).
-                ensure!(self.capture, "QLIE fade requires captured scene");
+                if !self.capture {
+                    // Native Delphi TImoGraphic ignores FadeIn/FadeOut when no
+                    // scene capture is active (e.g. a System-thread OnLoad
+                    // script that leaves `\srct,1` active before `\scp,eff \fdi`).
+                    return Ok(true);
+                }
                 ensure!(a.len() >= 2, "QLIE mosaic transition ABI");
                 let duration = a[1].integer()?.max(0) as u64;
                 let priority = a.get(3).map(Value::integer).transpose()?.unwrap_or(60000);
@@ -2046,7 +2051,9 @@ impl QlieVm {
             // scene under the capture; fade-out (states 3/5) runs the same
             // progress backwards, bringing the capture back over the scene.
             "fdi" | "fdo" => {
-                ensure!(self.capture, "QLIE fade requires captured scene");
+                if !self.capture {
+                    return Ok(true);
+                }
                 ensure!(a.len() >= 2, "QLIE fade ABI");
                 let (from, to) = if op == "fdo" { (0, 255) } else { (255, 0) };
                 ensure!(
@@ -3350,5 +3357,66 @@ mod tests {
             Some(&vec![Value::Text(virtual_path.into())])
         );
         assert!(!vm.image_cache.keys().any(|(path, _)| path.starts_with("$$$")));
+    }
+
+    #[test]
+    fn fdi_and_fdo_without_capture_are_safe_noops() {
+        let program = Arc::new(crate::program::Program::parse("onload.s", b"@@top\n").unwrap());
+        let mut machine = Machine::new(
+            BTreeMap::from([("onload.s".into(), program)]),
+            "onload.s",
+        )
+        .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "onload.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        vm.objects.insert(
+            "eff".into(),
+            Object {
+                kind: "eff".into(),
+                thread: ThreadKind::Game,
+                layer: 2,
+                ..Default::default()
+            },
+        );
+        machine.scope = "eff".into();
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(
+                &mut self,
+                _: ClientId,
+                _: &[crysirror_core::state::Command],
+            ) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        let mut host = NoopHost;
+        // Standard fade-in (mode 0), fade-out (mode 0), and mosaic (mode 4)
+        // must all succeed cleanly as no-ops when no scene capture is active.
+        assert!(!vm.capture);
+        assert!(vm.effect(&mut host, &mut machine, "fdi", &[Value::Int(0), Value::Int(500)]).unwrap());
+        assert!(vm.effect(&mut host, &mut machine, "fdo", &[Value::Int(0), Value::Int(500)]).unwrap());
+        assert!(vm.effect(&mut host, &mut machine, "fdi", &[Value::Int(4), Value::Int(500)]).unwrap());
     }
 }

@@ -19,6 +19,7 @@ pub mod vfs;
 pub mod storage;
 pub mod vfx;
 mod vfx_query;
+#[cfg(feature = "full-runtime")]
 pub mod vector;
 pub use model::Project;
 pub use runtime::{AdapterRegistry, Runtime};

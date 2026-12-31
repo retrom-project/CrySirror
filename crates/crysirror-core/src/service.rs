@@ -1422,6 +1422,9 @@ pub enum EngineQuery {
     UiWidget(u32),
     /// Owner-scoped retained button pointer/focus/press state.
     UiInteraction(u32),
+    /// Monotonic engine UI interaction revision; advances whenever widget
+    /// registration, hover, press, focus, activation, or queued events change.
+    UiRevision,
     /// Retained last text-control action for one owned widget; does not drain UI events.
     UiTextAction(u32),
     /// Whether an owned interactive widget is enabled, visible and admitted
@@ -2691,6 +2694,17 @@ pub trait HostServices: FileSystem {
     /// the entire batch and scope every handle to the submitting client.
     fn submit_engine(&mut self, _client: ClientId, _schema: u32, _data: &[u8]) -> Result<()> {
         Err(crate::Error::Unsupported("engine services"))
+    }
+    /// Zero-serialization typed fast path for `submit_engine`. Returning
+    /// `Ok(false)` indicates the host does not accept the typed payload and
+    /// callers should fall back to `submit_engine` with serialized bytes.
+    fn submit_engine_typed(
+        &mut self,
+        _client: ClientId,
+        _schema: u32,
+        _batch: &dyn core::any::Any,
+    ) -> Result<bool> {
+        Ok(false)
     }
     /// Publish an already-completed immutable ImageResource on the owner.
     /// No pixel algorithm/encoding/copy; returned path is a new generation.

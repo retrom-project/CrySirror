@@ -10,12 +10,10 @@ pub(super) fn compact_key(b: &[u8]) -> Result<[i32; 115]> {
         32720..=32735 => v - 32720 + 0x10000100,
         _ => v,
     };
-    let image = |v: u8| {
-        if (200..216).contains(&v) {
-            i32::from(v) - 200 + 0x10000000
-        } else {
-            i32::from(v)
-        }
+    let image = |v: u8| match v {
+        200..=215 => i32::from(v) - 200 + 0x10000000,
+        220..=235 => i32::from(v) - 220 + 0x10000100,
+        _ => i32::from(v),
     };
     let alpha = |v: i32| match v {
         256..=271 => v - 256 + 0x10000000,

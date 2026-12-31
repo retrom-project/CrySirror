@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Seekable Standard MIDI File source. Scores and optional bank overrides
 //! use client-scoped handles. Synthesis stays on the audio preparation worker.
+#[cfg(feature = "full-audio")]
+mod imp {
 use crate::decoder::{AudioSource, StereoFrame};
 use anyhow::{Context, Result, ensure};
 use crysirror_core::service::AssetReader;
@@ -296,3 +298,52 @@ mod live_tests {
         assert!(q.push(vec![vec![]]).is_err());
     }
 }
+}
+#[cfg(feature = "full-audio")]
+pub(crate) use imp::{Bank, Banks, LiveMidiQueue, live, open};
+
+#[cfg(not(feature = "full-audio"))]
+mod stub {
+    use crate::decoder::AudioSource;
+    use anyhow::{Result, bail};
+    use crysirror_core::service::AssetReader;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    pub(crate) struct Banks;
+    impl Banks {
+        pub(crate) fn get(
+            &self,
+            _client: u32,
+            _storage: &Arc<dyn crysirror_core::service::ClientStorage>,
+        ) -> Arc<Bank> {
+            Arc::new(Bank)
+        }
+    }
+    pub(crate) struct Bank;
+    impl Bank {
+        pub(crate) fn font(&self) -> Result<Arc<()>> {
+            bail!("MIDI synthesis disabled in this build")
+        }
+    }
+    impl crysirror_core::service::MidiBankPreparation for Bank {
+        fn prepare(&self) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::Unsupported("MIDI synthesis disabled in this build"))
+        }
+    }
+    #[derive(Default)]
+    pub(crate) struct LiveMidiQueue;
+    impl LiveMidiQueue {
+        pub(crate) fn push(&self, _messages: Vec<Vec<u8>>) -> Result<()> {
+            bail!("MIDI synthesis disabled in this build")
+        }
+    }
+    pub(crate) fn open(_score: &dyn AssetReader, _font: Arc<()>) -> Result<Box<dyn AudioSource>> {
+        bail!("MIDI synthesis disabled in this build")
+    }
+    pub(crate) fn live(_font: Arc<()>, _queue: Arc<LiveMidiQueue>) -> Result<Box<dyn AudioSource>> {
+        bail!("MIDI synthesis disabled in this build")
+    }
+}
+#[cfg(not(feature = "full-audio"))]
+pub(crate) use stub::{Banks, LiveMidiQueue, live, open};

@@ -43,10 +43,13 @@ impl QlieVm {
         }
         let owner = (m.frame.path.clone(), m.frame.pc, op.to_owned());
         if self.sdat_io.is_none() {
-            let name = crate::program::canonical(&name.replace('\\', "/"))?;
-            let path = VfsPath::new(Mount::Save, if name.eq_ignore_ascii_case(system_data::FILE) {
+            let canonical_name = crate::program::canonical(&name.replace('\\', "/"))?;
+            if matches!(op, "s" | "d") {
+                self.invalidate_save_cache(h, Some(&canonical_name))?;
+            }
+            let path = VfsPath::new(Mount::Save, if canonical_name.eq_ignore_ascii_case(system_data::FILE) {
                 system_data::FILE
-            } else { &name })?;
+            } else { &canonical_name })?;
             let storage = h.storage(self.client)?;
             let key = self.save_key();
             let pc_source = self.config.pc_system_data_path.clone();

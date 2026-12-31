@@ -5,11 +5,15 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["full-image"]
+full-image = ["crysirror-puppet/full-image"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 glam.workspace = true
-crysirror-puppet.workspace = true
+crysirror-puppet = { path = "../crysirror-puppet", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true

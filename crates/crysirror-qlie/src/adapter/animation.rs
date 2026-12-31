@@ -601,31 +601,39 @@ pub(super) struct Values {
 }
 impl Values {
     pub(super) fn number(&self, n: i32, time: u64, key: u64, next: u64) -> Result<f32> {
-        let values = self;
-        let mut internal = [0.; 32];
-        internal[0] = values.elapsed.min(0xffffff) as f32;
-        internal[1] = values.elapsed.min(0xffffff) as f32;
-        internal[2] = time.min(0xffffff) as f32;
-        internal[3] = time.saturating_sub(key).min(0xffffff) as f32;
-        internal[4] = if next > key {
-            (time.saturating_sub(key) as f32 / (next - key) as f32).clamp(0., 1.) * 255.
-        } else {
-            0.
-        };
-        internal[7] = values.size[0] as f32;
-        internal[8] = values.size[1] as f32;
-        internal[9] = values.canvas[0] as f32;
-        internal[10] = values.canvas[1] as f32;
-        internal[11] = internal[7] * 0.5;
-        internal[12] = internal[8] * 0.5;
-        internal[13] = internal[9] * 0.5;
-        internal[14] = internal[10] * 0.5;
+        if !(0x1000_0000..=0x1000_021f).contains(&n) {
+            return Ok((n as f32).clamp(-16777215., 16777215.));
+        }
         Ok(match n {
-            0x10000000..=0x1000001f => values.external[(n - 0x10000000) as usize],
+            0x1000_0000..=0x1000_001f => self.external[(n - 0x1000_0000) as usize],
             // Native reset (59DDBC) uses unit scale AND unit offset in
             // this internal bank. The external bank starts at scale1/offset0.
-            0x10000100..=0x1000011f => internal[(n - 0x10000100) as usize] + 1.,
-            0x10000200..=0x1000021f => {
+            0x1000_0100..=0x1000_011f => {
+                let value = match (n - 0x1000_0100) as usize {
+                    0 | 1 => self.elapsed.min(0xffffff) as f32,
+                    2 => time.min(0xffffff) as f32,
+                    3 => time.saturating_sub(key).min(0xffffff) as f32,
+                    4 => {
+                        if next > key {
+                            (time.saturating_sub(key) as f32 / (next - key) as f32).clamp(0., 1.)
+                                * 255.
+                        } else {
+                            0.
+                        }
+                    }
+                    7 => self.size[0] as f32,
+                    8 => self.size[1] as f32,
+                    9 => self.canvas[0] as f32,
+                    10 => self.canvas[1] as f32,
+                    11 => self.size[0] as f32 * 0.5,
+                    12 => self.size[1] as f32 * 0.5,
+                    13 => self.canvas[0] as f32 * 0.5,
+                    14 => self.canvas[1] as f32 * 0.5,
+                    _ => 0.,
+                };
+                value + 1.
+            }
+            0x1000_0200..=0x1000_021f => {
                 bail!("QLIE animation generator value bank is not installed: {n:#x}")
             }
             // Native 59D50C / 59EC34 initialize the result to `n` and only
@@ -704,18 +712,20 @@ pub(super) fn sample(
         .sample(time))
     };
     let scalar = |field: usize, mode: usize| -> Result<f32> {
+        let m = a[mode];
+        if m == 0 || m == 11 || !(0..=21).contains(&m) || a[0] == b[0] {
+            return number(a[field]);
+        }
         let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
         let following = track.frames.get(index + 1).unwrap_or(b);
-        interpolate(
-            [
-                number(previous[field])?,
-                number(a[field])?,
-                number(b[field])?,
-                number(following[field])?,
-            ],
-            a[mode],
-            number(a[mode + 1])?.round() as i32,
-        )
+        let p1 = number(a[field])?;
+        let p2 = number(b[field])?;
+        let p0 = number(previous[field])?;
+        let p3 = number(following[field])?;
+        if p0 == p1 && p1 == p2 && p2 == p3 {
+            return Ok(p1);
+        }
+        interpolate([p0, p1, p2, p3], m, number(a[mode + 1])?.round() as i32)
     };
     let rgb = |color: i32| {
         [
@@ -729,17 +739,12 @@ pub(super) fn sample(
         if a[45] != 0 && a[0] != b[0] {
             let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
             let following = track.frames.get(index + 1).unwrap_or(b);
+            let prev_rgb = rgb(number(previous[field])?.round() as i32);
+            let next_rgb = rgb(number(b[field])?.round() as i32);
+            let foll_rgb = rgb(number(following[field])?.round() as i32);
+            let strength = number(a[46])?.round() as i32;
             for (i, v) in color.iter_mut().enumerate() {
-                *v = interpolate(
-                    [
-                        rgb(number(previous[field])?.round() as i32)[i],
-                        *v,
-                        rgb(number(b[field])?.round() as i32)[i],
-                        rgb(number(following[field])?.round() as i32)[i],
-                    ],
-                    a[45],
-                    number(a[46])?.round() as i32,
-                )?;
+                *v = interpolate([prev_rgb[i], *v, next_rgb[i], foll_rgb[i]], a[45], strength)?;
             }
         }
         Ok(color)
@@ -763,9 +768,50 @@ pub(super) fn sample(
     let selected=f64::from(selected_value.trunc())-if selected_value<0.{1.}else{0.};
     ensure!(selected.is_finite()&&selected>=i32::MIN as f64&&selected<=i32::MAX as f64,"QLIE object selector overflow");
     let selected_object=selected as i32;
-    Ok(Some(Sample {
+    let sample_selector = |field: usize| -> Result<i32> {
+        // Native 0x4ef70c / 0x4f090c clamps resolved bank lookups and
+        // interpolated selector values to 0..=199 while preserving sentinel 255.
+        let clamp_selector = |v: i32| {
+            let v = v.max(0);
+            if v > 199 && v != 255 { 199 } else { v }
+        };
+        let resolve_point = |raw: i32| -> Result<f32> {
+            let v = number(raw)?;
+            if raw >= 0x1000_0000 {
+                Ok(clamp_selector(v.round() as i32) as f32)
+            } else {
+                Ok(v)
+            }
+        };
+        let m = a[7];
+        if m == 0 || m == 11 || !(0..=21).contains(&m) || a[0] == b[0] {
+            return Ok(resolve_point(a[field])?.round() as i32);
+        }
+        let previous = track.frames.get(index.saturating_sub(2)).unwrap_or(a);
+        let following = track.frames.get(index + 1).unwrap_or(b);
+        let p0 = resolve_point(previous[field])?;
+        let p1 = resolve_point(a[field])?;
+        let p2 = resolve_point(b[field])?;
+        let p3 = resolve_point(following[field])?;
+        // Preserve uninterpolated constant selectors (e.g. V25 mask == -1 while
+        // `image` animates under mode a[7]). Only active interpolation applies
+        // 0x4f090c's _TRUNC + overshoot clamp.
+        let constant =
+            (p0 == p1 && p1 == p2 && p2 == p3) || (!matches!(m, 2 | 5 | 6 | 9 | 10) && p1 == p2);
+        if constant {
+            return Ok(p1.round() as i32);
+        }
+        // Native 0x4f1e20 -> 0x4f090c interpolates image (+0x06) and mask
+        // (+0x07) indices with mode a[7] / strength a[8], truncates via
+        // _TRUNC, clamps < 0 to 0, and clamps > 199 (except sentinel 255)
+        // to 199.
+        let value = interpolate([p0, p1, p2, p3], m, number(a[8])?.round() as i32)?;
+        ensure!(value.is_finite(), "QLIE image selector non-finite");
+        Ok(clamp_selector(value.trunc() as i32))
+    };
+    let mut sample = Sample {
         kind: a[1] as u8,
-        image: number(a[9])?.round() as i32,
+        image: sample_selector(9)?,
         nested_motion: usize::try_from(selected_object).unwrap_or(usize::MAX),
         model_object: selected_object,
         model_morph_object: number(b[97])?.floor().clamp(0.,255.)as i32,
@@ -775,7 +821,7 @@ pub(super) fn sample(
         absolute_dimensions: a[102]as u8==1,
         snap_anchor: a[30]as u8==1,
         native_depth: a[4]as u8,
-        mask: number(a[10])?.round() as i32,
+        mask: sample_selector(10)?,
         mask_progress: scalar(50, 45)?,
         mask_power: number(a[51])?,
         particle_legacy: source_rect,
@@ -805,7 +851,195 @@ pub(super) fn sample(
         rotation: scalar(41, 31)?,
         order: number(a[42])?,
         blend,
-    }))
+    };
+    // Native 0x4f3ab0 -> 0x4f2e50 evaluates up to four per-key modifier slots
+    // (v[57..89]) after sampling base fields and applies each delta to the
+    // selected output property.
+    let key_elapsed = time.saturating_sub(a[0] as u64);
+    for slot in 0..4 {
+        let base = 57 + 8 * slot;
+        let fn_kind = a[base];
+        let target = a[base + 1];
+        if fn_kind == 0 || target == 0 {
+            continue;
+        }
+        let p = [
+            scalar(base + 4, base + 2)?,
+            scalar(base + 5, base + 2)?,
+            scalar(base + 6, base + 2)?,
+            scalar(base + 7, base + 2)?,
+        ];
+        let symmetric = a[base + 7] == 1;
+        let range = || -> (f32, f32) {
+            if symmetric {
+                let bound = p[0].abs().max(p[1].abs());
+                (-bound, bound)
+            } else {
+                (p[0], p[1])
+            }
+        };
+        // Native 0x4f2870 / 0x4f2a20 / 0x4f2b30 embed literal 3.14159265.
+        #[allow(clippy::approx_constant)]
+        const NATIVE_PI: f64 = 3.14159265;
+        let delta = match fn_kind {
+            // 0x4f2710: per-frame uniform random in [p0, p1]
+            1 => {
+                let noise = random.borrow_mut().sample(0xffffff) as f64 / 16_777_215.0;
+                (f64::from(p[0]) + f64::from(p[1] - p[0]) * noise) as f32
+            }
+            // 0x4f2830: sin(p0 deg) * p1
+            2 => ((f64::from(p[0]) * (NATIVE_PI / 180.0)).sin() * f64::from(p[1])) as f32,
+            // 0x4f287c: cos(p0 deg) * p1
+            3 => ((f64::from(p[0]) * (NATIVE_PI / 180.0)).cos() * f64::from(p[1])) as f32,
+            // 0x4f28c8: direct value p0
+            4 => p[0],
+            // 0x4f2738: stepped deterministic random held for period p2 ms
+            5 => {
+                let (lo, hi) = range();
+                let period = (p[2].round() as i64).max(1);
+                let step_idx = (key_elapsed as i64) / period;
+                let idx = (step_idx.wrapping_add((slot as i64) * 7) & 0x3ff) as usize;
+                let noise = (random.borrow().words()[idx] & 0xffffff) as f64 / 16_777_215.0;
+                (f64::from(lo) + f64::from(hi - lo) * noise) as f32
+            }
+            // 0x4f28d8: quantize p0 to integer multiples of trunc(p1)
+            6 => {
+                let step = p[1].trunc() as i64;
+                if step == 0 {
+                    0.0
+                } else {
+                    let q = (f64::from(p[0]) / step as f64).trunc() as i64;
+                    q.saturating_mul(step) as f32
+                }
+            }
+            // 0x4f291c / 0x4f2a2c / 0x4f2b3c / 0x4f2c38: periodic waveforms over p2 ms
+            7..=10 => {
+                let (lo, hi) = range();
+                let period = p[2].round() as i64;
+                let phase = if period > 1 {
+                    ((key_elapsed as i64) % period) as f64 / period as f64
+                } else if period == 1 {
+                    1.0
+                } else {
+                    0.0
+                };
+                match fn_kind {
+                    7 => {
+                        let mid = (f64::from(hi) + f64::from(lo)) * 0.5;
+                        let half = (f64::from(hi) - f64::from(lo)) * 0.5;
+                        (mid + (phase * 2.0 * NATIVE_PI).sin() * half) as f32
+                    }
+                    8 => {
+                        let mid = (f64::from(hi) + f64::from(lo)) * 0.5;
+                        let half = (f64::from(hi) - f64::from(lo)) * 0.5;
+                        (mid + (phase * 2.0 * NATIVE_PI).cos() * half) as f32
+                    }
+                    9 => {
+                        let mut u = phase * 2.0;
+                        if u > 1.0 {
+                            u = 2.0 - u;
+                        }
+                        (f64::from(lo) * (1.0 - u) + f64::from(hi) * u) as f32
+                    }
+                    _ => {
+                        if phase < 0.5 {
+                            lo
+                        } else {
+                            hi
+                        }
+                    }
+                }
+            }
+            // 0x4f2d0c: external value bank lookup (native bounds index to 0..=15)
+            11 => {
+                let ext_idx = p[0].round() as i32;
+                if (0..=15).contains(&ext_idx) {
+                    values.external[ext_idx as usize]
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        if delta.is_finite() {
+            apply_key_modifier(&mut sample, target, delta);
+        }
+    }
+    Ok(Some(sample))
+}
+
+/// Native 0x4f3081 target dispatch (jump table 0x4f3095, targets 1..=34).
+fn apply_key_modifier(sample: &mut Sample, target: i32, delta: f32) {
+    match target {
+        1 => sample.image = sample.image.saturating_add(delta.round() as i32).clamp(0, 255),
+        2 => {
+            if matches!(sample.kind, 3 | 4 | 7 | 13 | 18 | 19) {
+                let next = sample
+                    .model_object
+                    .saturating_add(delta.round() as i32)
+                    .clamp(0, 255);
+                sample.model_object = next;
+                sample.nested_motion = next as usize;
+            } else {
+                sample.mask = sample.mask.saturating_add(delta.round() as i32).clamp(0, 255);
+            }
+        }
+        3 => sample.seek = (sample.seek as i64).saturating_add(delta.round() as i64).max(0) as u64,
+        4 => {
+            sample.seek_end = (sample.seek_end as i64)
+                .saturating_add(delta.round() as i64)
+                .max(0) as u64
+        }
+        5..=8 => {
+            let idx = (target - 5) as usize;
+            sample.primary_rect[idx] += delta;
+            sample.particle_legacy[idx] += delta;
+        }
+        9..=12 => {
+            let idx = (target - 9) as usize;
+            sample.secondary_rect[idx] += delta;
+            sample.particle_legacy[idx + 4] += delta;
+        }
+        13 => sample.position[0] += delta,
+        14 => sample.position[1] += delta,
+        15 => sample.scale[0] += delta,
+        16 => sample.scale[1] += delta,
+        17 => sample.rotation += delta,
+        18 => sample.rotation_xy[0] += delta,
+        19 => sample.rotation_xy[1] += delta,
+        20 | 26 => sample.z += delta,
+        21 => sample.order += delta,
+        22 => {
+            let add = delta.round() as i32;
+            for c in &mut sample.tint[..3] {
+                *c = (c.trunc() as i32).saturating_add(add).clamp(0, 255) as f32;
+            }
+        }
+        23 => {
+            let add = delta.round() as i32;
+            for c in &mut sample.add {
+                let byte = ((*c * 255.).round() as i32).saturating_add(add).clamp(0, 255);
+                *c = byte as f32 / 255.;
+            }
+        }
+        24 => {
+            sample.tint[3] = (sample.tint[3].trunc() as i32)
+                .saturating_add(delta.round() as i32)
+                .clamp(0, 255) as f32;
+        }
+        25 => {
+            sample.mask_progress = (sample.mask_progress.trunc() as i32)
+                .saturating_add(delta.round() as i32)
+                .clamp(0, 255) as f32;
+        }
+        27 => sample.scale_z += delta,
+        28 => sample.scale[0] *= delta * 0.01,
+        29 => sample.scale[1] *= delta * 0.01,
+        30 => sample.scale_z *= delta * 0.01,
+        33 => sample.anchor[0] += delta,
+        34 => sample.anchor[1] += delta,
+        _ => {}
+    }
 }
 ///59D470 ->55E8EC ->538138. All ordinary native blend selectors
 ///produce odd raster IDs>=3: source alpha is retained and output alpha is
@@ -1146,5 +1380,326 @@ mod tests {
         assert_eq!(values.number(0x15000108, 0, 0, 0).unwrap(), 16_777_215.0);
         assert_eq!(values.number(i32::MAX, 0, 0, 0).unwrap(), 16_777_215.0);
         assert_eq!(values.number(-20_000_000, 0, 0, 0).unwrap(), -16_777_215.0);
+    }
+
+    #[test]
+    fn image_and_mask_selectors_interpolate_with_mode_and_strength() {
+        // Mirrors Button_Save.b / Button_Load.b *OnMouse Layer[0] (image 0 -> 1
+        // with _mmSquare mode=12 strength=8 over 0..250ms, matching Layer[2]
+        // alpha 0 -> 255 mode=12 strength=8) plus linear truncation on mask.
+        let mut k0 = [0i32; 115];
+        k0[0] = 0;
+        k0[1] = 4;
+        k0[7] = 12; // _mmSquare
+        k0[8] = 8; // 8 half-cycles (31.25ms each)
+        k0[9] = 0;
+        k0[45] = 12;
+        k0[46] = 8;
+        k0[49] = 0;
+
+        let mut k1 = [0i32; 115];
+        k1[0] = 250;
+        k1[1] = 4;
+        k1[9] = 1;
+        k1[49] = 255;
+
+        let track = Track {
+            name: "Base".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![k0, k1],
+        };
+        let values = Values {
+            external: [0.; 32],
+            elapsed: 0,
+            size: [1280, 720],
+            canvas: [1280, 720],
+        };
+        let mut rng = animation_clock::RandomTable::new(1);
+
+        // Even segments (0, 64, 128, 192ms) select dst (image=1, alpha=255);
+        // odd segments (32, 96, 160, 224ms) select src (image=0, alpha=0);
+        // t >= 250ms stays solid dst (image=1, alpha=255).
+        for (t, expected_img, expected_alpha) in [
+            (0u64, 1, 255.0),
+            (32, 0, 0.0),
+            (64, 1, 255.0),
+            (96, 0, 0.0),
+            (128, 1, 255.0),
+            (160, 0, 0.0),
+            (192, 1, 255.0),
+            (224, 0, 0.0),
+            (250, 1, 255.0),
+            (500, 1, 255.0),
+        ] {
+            let s = sample(&track, t, &values, &mut rng).unwrap().unwrap();
+            assert_eq!(s.image, expected_img, "image mismatch at t={t}");
+            assert_eq!(s.tint[3], expected_alpha, "alpha mismatch at t={t}");
+        }
+
+        // Linear mode (1) truncates toward zero (0x4f090c _TRUNC), and mode 0
+        // preserves raw selectors including sentinels (-1, 255).
+        let mut m0 = [0i32; 115];
+        m0[0] = 0;
+        m0[1] = 10;
+        m0[7] = 1;
+        m0[8] = 100;
+        m0[9] = 0;
+        m0[10] = 0;
+        let mut m1 = [0i32; 115];
+        m1[0] = 100;
+        m1[1] = 10;
+        m1[7] = 0;
+        m1[9] = 5;
+        m1[10] = 5;
+        let linear_track = Track {
+            name: "Linear".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![m0, m1],
+        };
+        let mid = sample(&linear_track, 50, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(mid.image, 2); // trunc(2.5) == 2
+        assert_eq!(mid.mask, 2);
+
+        let mut static_key = [0i32; 115];
+        static_key[1] = 4;
+        static_key[7] = 0;
+        static_key[9] = 255;
+        static_key[10] = -1;
+        let static_track = Track {
+            name: "Static".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![static_key],
+        };
+        let st = sample(&static_track, 0, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(st.image, 255);
+        assert_eq!(st.mask, -1);
+
+        // Native 0x4f090c clamps interpolated overshoot > 199 (except 255) to 199.
+        let mut o0 = [0i32; 115];
+        o0[0] = 0;
+        o0[1] = 4;
+        o0[7] = 1;
+        o0[8] = 100;
+        o0[9] = 190;
+        o0[10] = 255;
+        let mut o1 = [0i32; 115];
+        o1[0] = 100;
+        o1[1] = 4;
+        o1[9] = 230;
+        o1[10] = 255;
+        let over_track = Track {
+            name: "Overshoot".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![o0, o1],
+        };
+        let ov = sample(&over_track, 50, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(ov.image, 199); // trunc(210) -> clamped to 199
+        assert_eq!(ov.mask, 255); // sentinel 255 preserved
+
+        // A constant V25 mask == -1 must stay -1 even while `image` animates
+        // under a[7] != 0 (including after an earlier span with a real mask).
+        let mut v25_prev = [0i32; 115];
+        v25_prev[0] = 0;
+        v25_prev[1] = 10;
+        v25_prev[7] = 1;
+        v25_prev[8] = 100;
+        v25_prev[9] = 0;
+        v25_prev[10] = 2;
+        let mut v25_a = [0i32; 115];
+        v25_a[0] = 100;
+        v25_a[1] = 10;
+        v25_a[7] = 1;
+        v25_a[8] = 100;
+        v25_a[9] = 0;
+        v25_a[10] = -1;
+        let mut v25_b = [0i32; 115];
+        v25_b[0] = 200;
+        v25_b[1] = 10;
+        v25_b[9] = 4;
+        v25_b[10] = -1;
+        let v25_track = Track {
+            name: "V25MaskSentinel".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![v25_prev, v25_a, v25_b],
+        };
+        let v25 = sample(&v25_track, 150, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(v25.image, 2);
+        assert_eq!(v25.mask, -1);
+
+        // Native 0x4ef70c clamps bank-resolved selector lookups (< 0 -> 0,
+        // > 199 && != 255 -> 199, preserving 255) even when a[7] == 0.
+        let mut bank_ext = [0.; 32];
+        bank_ext[0] = 230.0;
+        bank_ext[1] = -5.0;
+        bank_ext[2] = 255.0;
+        let bank_values = Values {
+            external: bank_ext,
+            elapsed: 0,
+            size: [82, 82],
+            canvas: [1280, 720],
+        };
+        let mut bank_key = [0i32; 115];
+        bank_key[1] = 4;
+        bank_key[7] = 0;
+        bank_key[9] = 0x1000_0000; // ext[0] = 230 -> 199
+        bank_key[10] = 0x1000_0001; // ext[1] = -5 -> 0
+        let bank_track = Track {
+            name: "BankClamp".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![bank_key],
+        };
+        let bk = sample(&bank_track, 0, &bank_values, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bk.image, 199);
+        assert_eq!(bk.mask, 0);
+        let mut bank_sentinel = bank_key;
+        bank_sentinel[9] = 0x1000_0002; // ext[2] = 255 -> preserved
+        let bank_sentinel_track = Track {
+            name: "BankSentinel".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![bank_sentinel],
+        };
+        let bs = sample(&bank_sentinel_track, 0, &bank_values, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bs.image, 255);
+    }
+
+    #[test]
+    fn key_modifier_slots_step_comb_sheet_and_waveforms() {
+        // Mirrors c_Save / c_Load vertical comb sprite sheet:
+        // primary_rect = [0, 0, 82, 82], slot 0 fn=6 (step/quantize),
+        // target=6 (primary_rect.y), interp=1 (linear), p0: 0 -> 4100, p1: 82.
+        let mut k0 = [0i32; 115];
+        k0[0] = 0;
+        k0[1] = 4;
+        k0[22] = 82;
+        k0[23] = 82;
+        k0[36] = 100;
+        k0[37] = 100;
+        k0[49] = 255;
+        k0[57] = 6; // step quantize
+        k0[58] = 6; // target primary_rect[1] (Y)
+        k0[59] = 1; // linear param interpolation
+        k0[60] = 100;
+        k0[61] = 0;
+        k0[62] = 82;
+
+        let mut k1 = [0i32; 115];
+        k1[0] = 1000;
+        k1[1] = 4;
+        k1[22] = 82;
+        k1[23] = 82;
+        k1[36] = 100;
+        k1[37] = 100;
+        k1[49] = 255;
+        k1[57] = 6;
+        k1[58] = 0; // target 0 at end key -> clean wrap to frame 0
+        k1[60] = 100;
+        k1[61] = 4100;
+        k1[62] = 82;
+
+        let comb_track = Track {
+            name: "Comb".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![k0, k1],
+        };
+        let mut external = [0.; 32];
+        external[2] = 150.0;
+        let values = Values {
+            external,
+            elapsed: 0,
+            size: [82, 82],
+            canvas: [1280, 720],
+        };
+        let mut rng = animation_clock::RandomTable::new(7);
+
+        for (t, expected_y) in [
+            (0u64, 0.0),
+            (19, 0.0),
+            (20, 82.0),
+            (500, 2050.0),
+            (999, 4018.0),
+            (1000, 0.0),
+        ] {
+            let s = sample(&comb_track, t, &values, &mut rng).unwrap().unwrap();
+            assert_eq!(s.primary_rect, [0.0, expected_y, 82.0, 82.0], "t={t}");
+        }
+
+        // Verify periodic waveforms (fn=7 sine, fn=10 square with symmetric=1),
+        // external lookup (fn=11 -> target 28 scale_x%), and zero-step safety (fn=6 p1=0).
+        let mut w0 = [0i32; 115];
+        w0[0] = 100;
+        w0[1] = 4;
+        w0[33] = 10; // pos x
+        w0[34] = 20; // pos y
+        w0[36] = 100; // scale x
+        w0[49] = 255;
+        // slot 0: fn=10 square wave symmetric [-50, +50] period 200ms -> pos x (target 13)
+        w0[57] = 10;
+        w0[58] = 13;
+        w0[61] = 10;
+        w0[62] = 50;
+        w0[63] = 200;
+        w0[64] = 1; // symmetric -> [-50, +50]
+        // slot 1: fn=11 external[2]=150 -> scale_x mul (target 28 -> 100 * 1.5 = 150)
+        w0[65] = 11;
+        w0[66] = 28;
+        w0[69] = 2;
+        // slot 2: fn=6 with zero step -> safe 0 delta on pos y (target 14)
+        w0[73] = 6;
+        w0[74] = 14;
+        w0[77] = 500;
+        w0[78] = 0;
+
+        let wave_track = Track {
+            name: "Wave".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![w0],
+        };
+        // key_elapsed = 50ms < half period (100ms) -> lo = -50 -> pos.x = 10 - 50 = -40
+        let s1 = sample(&wave_track, 150, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(s1.position, [-40.0, 20.0]);
+        assert_eq!(s1.scale[0], 150.0);
+        // key_elapsed = 150ms >= half period (100ms) -> hi = +50 -> pos.x = 10 + 50 = 60
+        let s2 = sample(&wave_track, 250, &values, &mut rng).unwrap().unwrap();
+        assert_eq!(s2.position, [60.0, 20.0]);
+        assert_eq!(s2.scale[0], 150.0);
+
+        // Native 0x4f2d0c bounds fn=11 external lookup strictly to 0..=15.
+        let mut external_hi = [0.; 32];
+        external_hi[16] = 99.0;
+        let values_hi = Values {
+            external: external_hi,
+            elapsed: 0,
+            size: [82, 82],
+            canvas: [1280, 720],
+        };
+        let mut ext_key = [0i32; 115];
+        ext_key[1] = 4;
+        ext_key[33] = 10;
+        ext_key[57] = 11;
+        ext_key[58] = 13; // pos.x
+        ext_key[61] = 16; // out of native 0..=15 range -> delta 0
+        let ext_track = Track {
+            name: "ExtBounds".into(),
+            enabled: true,
+            channel: 0,
+            frames: vec![ext_key],
+        };
+        let se = sample(&ext_track, 0, &values_hi, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(se.position[0], 10.0);
     }
 }

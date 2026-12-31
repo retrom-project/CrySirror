@@ -691,13 +691,21 @@ fn process_input(
             cancel.check()?;
             spec.apply(&image, other.as_ref().ok_or_else(|| anyhow::anyhow!("channel shift source absent"))?)?
         } else if let ImageEffect::VectorScenePair { nodes } = &effect {
-            let source = other.as_ref().ok_or_else(|| anyhow::anyhow!("vector scene source absent"))?;
-            crysirror_image::vector_scene::draw_onto(
-                &image,
-                nodes,
-                &std::collections::BTreeMap::from([(0, source)]),
-                &|| cancel.check(),
-            )?
+            #[cfg(feature = "full-runtime")]
+            {
+                let source = other.as_ref().ok_or_else(|| anyhow::anyhow!("vector scene source absent"))?;
+                crysirror_image::vector_scene::draw_onto(
+                    &image,
+                    nodes,
+                    &std::collections::BTreeMap::from([(0, source)]),
+                    &|| cancel.check(),
+                )?
+            }
+            #[cfg(not(feature = "full-runtime"))]
+            {
+                let _ = nodes;
+                anyhow::bail!("vector scene rendering disabled in this build")
+            }
         } else if let ImageEffect::PerspectiveCopy { spec } = &effect {
             spec.apply(
                 &image,

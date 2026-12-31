@@ -53,12 +53,16 @@ use crysirror_core::service::{
     MediaRequest, PcmBus,
 };
 fn reindex(o: &mut Object) {
-    o.table = o
-        .lines
-        .iter()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.to_owned()))
-        .collect();
+    // Native Delphi TStringList.Values[] (IndexOfName) returns the first
+    // occurrence when a table/INI file repeats a key (e.g. Default.txt).
+    o.table.clear();
+    for l in &o.lines {
+        if let Some((k, v)) = l.split_once('=') {
+            o.table
+                .entry(k.trim().to_ascii_lowercase())
+                .or_insert_with(|| v.to_owned());
+        }
+    }
 }
 fn set_name_value(o: &mut Object, name: &str, value: &str) {
     // Native fast-table Add ignores an empty name (572EA4); placeholders
@@ -1019,7 +1023,7 @@ impl QlieVm {
                 }
                 // +4B8/+5B8/+7B8 per-voice volume, mute and the third bank.
                 "?cv" | "?cvv" | "?cvm" | "?cvi" | "cvv" | "cvm" | "cvi" => {
-                    let name = s(0).to_lowercase();
+                    let raw_name = s(0);
                     let source = self
                         .text
                         .get("system/voice/voicedata.txt")
@@ -1051,11 +1055,10 @@ impl QlieVm {
                         }
                     }
                     // Native 6EA5F8 scans groups in index order and accepts
-                    // either an exact alias or the group's wildcard entry.
-                    let index = aliases
-                        .iter()
-                        .find(|(_, v)| v.iter().any(|s| s == &name || s == "*"))
-                        .map(|(i, _)| *i);
+                    // either an exact alias or the group's wildcard entry; with
+                    // a text hook active, reverse-map translated speaker names
+                    // so voice volume/mute/replay keeps the original actor.
+                    let index = self.find_voice_actor_index(&aliases, &raw_name);
                     if op == "?cv" {
                         m.result(0, Value::Int(index.map(|i| i as i32).unwrap_or(-1)));
                     } else {
@@ -1121,10 +1124,17 @@ impl QlieVm {
                         "QLIE font slot setting ABI"
                     );
                     let fonts = h.font_library(self.client)?;
-                    let alias = fonts
-                        .resolve_alias(&s(1))?
-                        .or(fonts.resolve_alias("default")?)
-                        .context("QLIE configured font and fallback are unavailable")?;
+                    let alias = if self.text_hook_font_priority() {
+                        match fonts.resolve_alias("default")? {
+                            Some(alias) => Some(alias),
+                            None => fonts.resolve_alias(&s(1))?,
+                        }
+                    } else {
+                        fonts
+                            .resolve_alias(&s(1))?
+                            .or(fonts.resolve_alias("default")?)
+                    }
+                    .context("QLIE configured font and fallback are unavailable")?;
                     let o = self.objects.get_mut(&id).unwrap();
                     o.properties
                         .insert(format!("font_alias/{}", n(0)?), vec![Value::Text(alias)]);
@@ -1252,8 +1262,37 @@ impl QlieVm {
             return Ok(true);
         }
         if matches!(kind.as_str(), "log" | "llog" | "flog") {
+            let translated_log_args = if kind == "log"
+                && self.text_hook.is_some()
+                && matches!(op, "a" | "o" | "s")
+            {
+                let mut mapped = a.clone();
+                match op {
+                    "a" | "o" => {
+                        if let Some(speaker) = mapped.get(0).map(Value::text) {
+                            mapped[0] = Value::Text(self.translate_log_speaker(&speaker));
+                        }
+                        if let Some(body) = mapped.get(1).map(Value::text) {
+                            mapped[1] = Value::Text(self.translate_display_markup(&body));
+                        }
+                    }
+                    "s" => {
+                        if let Some(speaker) = mapped.get(1).map(Value::text) {
+                            mapped[1] = Value::Text(self.translate_log_speaker(&speaker));
+                        }
+                        if let Some(body) = mapped.get(2).map(Value::text) {
+                            mapped[2] = Value::Text(self.translate_display_markup(&body));
+                        }
+                    }
+                    _ => {}
+                }
+                Some(mapped)
+            } else {
+                None
+            };
+            let log_args = translated_log_args.as_deref().unwrap_or(&a);
             let o = self.objects.get_mut(&id).unwrap();
-            if kind == "log" && native_log::method(o, m, op, &a)? {
+            if kind == "log" && native_log::method(o, m, op, log_args)? {
                 return Ok(true);
             }
             match op {
@@ -1270,16 +1309,16 @@ impl QlieVm {
                             // TImoObjectDataLog / 5D39A0 uses a 256-entry ring.
                             // Four strings and four integers are independent
                             // result banks, including omitted argument defaults.
-                            ensure!(a.len() <= 8, "QLIE message log append ABI");
+                            ensure!(log_args.len() <= 8, "QLIE message log append ABI");
                             let mut entry = Vec::with_capacity(8);
                             for i in 0..4 {
                                 entry.push(Value::Text(
-                                    a.get(i).map(Value::text).unwrap_or_default(),
+                                    log_args.get(i).map(Value::text).unwrap_or_default(),
                                 ));
                             }
                             for i in 4..8 {
                                 entry.push(Value::Int(
-                                    a.get(i).map(Value::integer).transpose()?.unwrap_or(0),
+                                    log_args.get(i).map(Value::integer).transpose()?.unwrap_or(0),
                                 ));
                             }
                             if o.lines.len() == 256 {
@@ -1293,7 +1332,7 @@ impl QlieVm {
                     }
                 }
                 "s" if kind == "log" => {
-                    ensure!((1..=9).contains(&a.len()), "QLIE message log replace ABI");
+                    ensure!((1..=9).contains(&log_args.len()), "QLIE message log replace ABI");
                     // 6DF3A8 / 5D3C30: index zero is the newest entry;
                     // an index outside the ring leaves it unchanged.
                     if let Ok(index) = usize::try_from(n(0)?) {
@@ -1301,12 +1340,12 @@ impl QlieVm {
                             let mut entry = Vec::with_capacity(8);
                             for i in 1..5 {
                                 entry.push(Value::Text(
-                                    a.get(i).map(Value::text).unwrap_or_default(),
+                                    log_args.get(i).map(Value::text).unwrap_or_default(),
                                 ));
                             }
                             for i in 5..9 {
                                 entry.push(Value::Int(
-                                    a.get(i).map(Value::integer).transpose()?.unwrap_or(0),
+                                    log_args.get(i).map(Value::integer).transpose()?.unwrap_or(0),
                                 ));
                             }
                             o.lines[index] = serde_json::to_string(&entry)?;
@@ -1815,12 +1854,12 @@ impl QlieVm {
                 // 6D9434: n stores seven save-metadata strings with [...]
                 // tags removed (6D9158); n2,i,s stores one raw (i <= 6).
                 "n" => {
+                    let mut translated = Vec::with_capacity(7);
                     for i in 0..7 {
+                        let raw = a.get(i).map(Value::text).unwrap_or_default();
+                        let mapped = self.translate_display_markup(&raw);
                         let mut depth = 0i32;
-                        let plain: String = a
-                            .get(i)
-                            .map(Value::text)
-                            .unwrap_or_default()
+                        let plain: String = mapped
                             .chars()
                             .filter(|c| match c {
                                 '[' => {
@@ -1834,6 +1873,10 @@ impl QlieVm {
                                 _ => depth == 0,
                             })
                             .collect();
+                        translated.push(plain);
+                    }
+                    let o = self.objects.get_mut(&id).unwrap();
+                    for (i, plain) in translated.into_iter().enumerate() {
                         o.properties
                             .insert(format!("meta/{i}"), vec![Value::Text(plain)]);
                     }
@@ -1842,8 +1885,12 @@ impl QlieVm {
                     ensure!(a.len() == 2, "QLIE save metadata string ABI");
                     if let Ok(index) = u32::try_from(n(0)?) {
                         if index <= 6 {
-                            o.properties
-                                .insert(format!("meta/{index}"), vec![Value::Text(s(1))]);
+                            let mapped = self.translate_display_markup(&s(1));
+                            self.objects
+                                .get_mut(&id)
+                                .unwrap()
+                                .properties
+                                .insert(format!("meta/{index}"), vec![Value::Text(mapped)]);
                         }
                     }
                 }
@@ -1860,6 +1907,9 @@ impl QlieVm {
                 }
                 "lk" | "lkc" | "p" | "tz" => {
                     o.properties.insert(op.into(), a);
+                    if op == "p" && id == Self::builtin("sys", ThreadKind::Game) {
+                        self.native_view_mode = false;
+                    }
                 }
                 // 6D9434: sr stores a raw @@label (6E9000) at system+28;
                 // fcs stores the form-close save filename at system+32.
@@ -2376,19 +2426,25 @@ impl QlieVm {
                         );
                         return Ok(true);
                     }
-                    if !self.objects[&id].preparing {
+                    let resuming_slots = self.objects[&id]
+                        .properties
+                        .keys()
+                        .any(|k| k.starts_with("load/slot/"));
+                    if !self.objects[&id].preparing && !resuming_slots {
                         self.objects
                             .get_mut(&id)
                             .unwrap()
                             .properties
                             .retain(|k, _| {
-                                !k.starts_with("save/replace/") && !k.starts_with("empty_slot/")
+                                !k.starts_with("save/replace/")
+                                    && !k.starts_with("empty_slot/")
+                                    && k != "load/slot-set"
                             });
                     }
                     if super::visual::is_game_thread_image_path(&s(0)) {
                         return self.load_game_thread_image(h, &id, &s(0));
                     }
-                    let path = if kind == "theora" {
+                    let path = if kind == "theora" || super::visual::is_movie_path(&s(0)) {
                         self.resolve_movie(m, &s(0))?
                     } else {
                         self.resolve(m, &s(0))?
@@ -2780,6 +2836,10 @@ impl QlieVm {
                         self.media_ids.insert(value);
                         self.objects.get_mut(&id).unwrap().media = Some(value);
                     }
+                    let looping = a
+                        .first()
+                        .and_then(|v| v.integer().ok())
+                        .is_some_and(|v| v == 1);
                     let o = &self.objects[&id];
                     let asset = o.asset.clone().context("QLIE movie not loaded")?;
                     let layer = o.media.unwrap();
@@ -2788,7 +2848,7 @@ impl QlieVm {
                         MediaRequest::Play {
                             id: layer,
                             asset,
-                            looping: false,
+                            looping,
                             audio: true,
                             gain: o.gain,
                         },
@@ -2797,6 +2857,7 @@ impl QlieVm {
                         "media_image".into(),
                         vec![Value::Text(image.relative().into())],
                     );
+                    self.frame_inputs = None;
                     self.put_parent(h, &id)?;
                 }
                 "?tt" | "tt" if kind == "theora" => {
@@ -3149,32 +3210,47 @@ impl QlieVm {
                     self.put_parent(h, &id)?;
                 }
                 "m" => {
-                    let motion = if let Some(Value::Text(name)) =
-                        a.first().filter(|v| v.integer().is_err())
-                    {
-                        match self.objects[&id].bundle.as_ref().and_then(|b| {
-                            b.animation
-                                .motions
-                                .iter()
-                                .position(|v| v.name.eq_ignore_ascii_case(name))
-                        }) {
-                            Some(index) => index,
-                            None => return Ok(true),
+                    let motion = match a.first() {
+                        Some(Value::Text(name)) => {
+                            if let Some(index) = self.objects[&id].bundle.as_ref().and_then(|b| {
+                                b.animation
+                                    .motions
+                                    .iter()
+                                    .position(|v| v.name.eq_ignore_ascii_case(name))
+                            }) {
+                                index
+                            } else if let Some(requested) = crate::expression::parse_integer(name) {
+                                if requested < 0 {
+                                    return Ok(true);
+                                }
+                                let index = usize::try_from(requested)?;
+                                if self.objects[&id]
+                                    .bundle
+                                    .as_ref()
+                                    .is_some_and(|b| index >= b.animation.motions.len())
+                                {
+                                    return Ok(true);
+                                }
+                                index
+                            } else {
+                                return Ok(true);
+                            }
                         }
-                    } else {
-                        let requested = n(0)?;
-                        if requested < 0 {
-                            return Ok(true);
+                        _ => {
+                            let requested = n(0)?;
+                            if requested < 0 {
+                                return Ok(true);
+                            }
+                            let index = usize::try_from(requested)?;
+                            if self.objects[&id]
+                                .bundle
+                                .as_ref()
+                                .is_some_and(|b| index >= b.animation.motions.len())
+                            {
+                                return Ok(true);
+                            }
+                            index
                         }
-                        let index = usize::try_from(requested)?;
-                        if self.objects[&id]
-                            .bundle
-                            .as_ref()
-                            .is_some_and(|b| index >= b.animation.motions.len())
-                        {
-                            return Ok(true);
-                        }
-                        index
                     };
                     let o = self.objects.get_mut(&id).unwrap();
                     if o.motion == motion && n(1)? == 0 {
@@ -4894,7 +4970,7 @@ mod mix_group_tests {
             assert_eq!(o.ui_visible, Some(true), "{id} ui_visible");
             assert!(o.hit_bounds.is_some(), "{id} hit_bounds lost on return");
             assert!(
-                !o.published_children.is_empty() && !o.published_children[0].is_null(),
+                !o.published_children.is_empty() && o.published_children[0].is_some(),
                 "{id} sprite child layer dropped on return"
             );
         }
@@ -6567,5 +6643,328 @@ mod optional_argument_tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn named_motion_selector_resolves_names_numeric_strings_and_ignores_unknown() {
+        #[derive(Default)]
+        struct DummyHost;
+        impl crysirror_core::service::FileSystem for DummyHost {
+            fn read(
+                &mut self,
+                _: ClientId,
+                _: &crysirror_core::path::VfsPath,
+            ) -> crysirror_core::Result<Vec<u8>> {
+                Err(crysirror_core::Error::NotFound)
+            }
+            fn write_atomic(
+                &mut self,
+                _: ClientId,
+                _: &crysirror_core::path::VfsPath,
+                _: &[u8],
+            ) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for DummyHost {
+            fn now_ms(&self) -> u64 {
+                42
+            }
+            fn submit(
+                &mut self,
+                _: ClientId,
+                _: &[crysirror_core::state::Command],
+            ) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let src = b"@@top\n\t\\m,\"click\"\n\t\\m,\"auto\"\n\t\\m,\"unknown\"\n\t\\m,\"0\"\n\t\\m,2\n";
+        let program = Arc::new(crate::program::Program::parse("startup.s", src).unwrap());
+        let mut machine = Machine::new(
+            BTreeMap::from([("startup.s".into(), program.clone())]),
+            "startup.s",
+        )
+        .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "startup.s".into(),
+                canvas: [800, 600],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        let anim = Arc::new(animation::Animation {
+            size: [64, 64],
+            depth: 0,
+            motions: vec![
+                animation::Motion {
+                    name: "none".into(),
+                    duration_ms: 0,
+                    layers: vec![],
+                },
+                animation::Motion {
+                    name: "Click".into(),
+                    duration_ms: 1000,
+                    layers: vec![],
+                },
+                animation::Motion {
+                    name: "Auto".into(),
+                    duration_ms: 1000,
+                    layers: vec![],
+                },
+            ],
+            capture_both: false,
+            external: [0.; 32],
+            external_scale: [1.; 32],
+            external_aliases: vec![],
+            memo: String::new(),
+        });
+        vm.objects.insert(
+            "cur".into(),
+            Object {
+                kind: "img".into(),
+                bundle: Some(resources::Bundle {
+                    id: 1,
+                    animation: anim,
+                    images: vec![],
+                    sounds: vec![],
+                }),
+                ..Default::default()
+            },
+        );
+        machine.object_types.insert("cur".into(), "img".into());
+        machine.frame.selection = vec!["cur".into()];
+        machine.scope = "cur".into();
+        let mut host = DummyHost;
+
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 1, "\\m,\"click\" must select motion 1");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[1]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "\\m,\"auto\" must select motion 2");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[2]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "unknown motion name must be a no-op");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[3]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 0, "numeric string \"0\" must select motion 0");
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[4]).unwrap());
+        assert_eq!(vm.objects["cur"].motion, 2, "integer 2 must select motion 2");
+    }
+
+    #[test]
+    fn multi_slot_inline_load_preserves_save_replace_across_async_ticks() {
+        // Simulates `\l,"Button.b","slot0.png","slot1.png"` resuming on a later
+        // tick after slot 0 has already installed `save/replace/0` while slot 1
+        // is still pending in `load/slot/1` (and `o.preparing == false`).
+        let program = Arc::new(
+            crate::program::Program::parse(
+                "layout.s",
+                b"@@top\n\t\\l,\"button.b\",\"slot0.png\",\"slot1.png\"\n",
+            )
+            .unwrap(),
+        );
+        let mut machine =
+            Machine::new(BTreeMap::from([("layout.s".into(), program.clone())]), "layout.s")
+                .unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "layout.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::from([
+                    ("button.b".into(), "button.b".into()),
+                    ("slot0.png".into(), "slot0.png".into()),
+                    ("slot1.png".into(), "slot1.png".into()),
+                ]),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        let anim = Arc::new(animation::Animation {
+            size: [64, 32],
+            depth: 0,
+            motions: vec![],
+            capture_both: false,
+            external: [0.; 32],
+            external_scale: [1.; 32],
+            external_aliases: vec![],
+            memo: String::new(),
+        });
+        let cached0 = UploadedImage {
+            path: VfsPath::new(Mount::Asset, "published/slot0.rgba").unwrap(),
+            size: [64, 32],
+            opaque: false,
+        };
+        let cached1 = UploadedImage {
+            path: VfsPath::new(Mount::Asset, "published/slot1.rgba").unwrap(),
+            size: [64, 32],
+            opaque: false,
+        };
+        vm.image_cache.insert(
+            ("slot0.png".into(), usize::MAX),
+            super::visual::CachedImage {
+                uploaded: cached0.clone(),
+                bytes: 64 * 32 * 4,
+            },
+        );
+        vm.image_cache.insert(
+            ("slot1.png".into(), usize::MAX),
+            super::visual::CachedImage {
+                uploaded: cached1,
+                bytes: 64 * 32 * 4,
+            },
+        );
+        let mut obj = Object {
+            kind: "sbtn".into(),
+            asset: Some("button.b".into()),
+            preparing: false,
+            bundle: Some(resources::Bundle {
+                id: 1,
+                animation: anim,
+                images: vec![],
+                sounds: vec![],
+            }),
+            images: vec![Some(cached0)],
+            ..Default::default()
+        };
+        // State midway through multi-tick `\l`: slot 0 already committed, slot 1 pending.
+        obj.properties.insert(
+            "load/slot-set".into(),
+            vec![Value::Text("0:slot0.png\n1:slot1.png".into())],
+        );
+        obj.properties
+            .insert("save/replace/0".into(), vec![Value::Text("slot0.png".into())]);
+        obj.properties
+            .insert("load/slot/1".into(), vec![Value::Text("slot1.png".into())]);
+        vm.objects.insert("sysbtn".into(), obj);
+        machine.object_types.insert("sysbtn".into(), "sbtn".into());
+        machine.frame.selection = vec!["sysbtn".into()];
+        machine.scope = "sysbtn".into();
+        struct NoopHost;
+        impl FileSystem for NoopHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for NoopHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn release_image_resource(&mut self, _: ClientId, _: &str) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        let mut host = NoopHost;
+
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        let props = &vm.objects["sysbtn"].properties;
+        assert_eq!(
+            props.get("save/replace/0"),
+            Some(&vec![Value::Text("slot0.png".into())]),
+            "previously installed slot 0 must survive resuming pending slot 1"
+        );
+        assert_eq!(
+            props.get("save/replace/1"),
+            Some(&vec![Value::Text("slot1.png".into())]),
+            "slot 1 must also be recorded for save/load rebuild"
+        );
+        assert!(!props.keys().any(|k| k.starts_with("load/slot/")));
+
+        // Re-running the exact same `\l` later must also keep both slots intact.
+        assert!(vm.object_method(&mut host, &mut machine, &program.code[0]).unwrap());
+        let props = &vm.objects["sysbtn"].properties;
+        assert_eq!(
+            props.get("save/replace/0"),
+            Some(&vec![Value::Text("slot0.png".into())]),
+        );
+        assert_eq!(
+            props.get("save/replace/1"),
+            Some(&vec![Value::Text("slot1.png".into())]),
+        );
+    }
+
+    #[test]
+    fn theora_play_honors_loop_argument() {
+        use std::sync::Mutex;
+        struct MediaCaptureHost(Mutex<Vec<bool>>);
+        impl FileSystem for MediaCaptureHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(Error::NotFound)
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+        }
+        impl HostServices for MediaCaptureHost {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn submit_engine(&mut self, _: ClientId, _: u32, _: &[u8]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn media_request(
+                &mut self,
+                _: ClientId,
+                request: MediaRequest,
+            ) -> crysirror_core::Result<VfsPath> {
+                if let MediaRequest::Play { looping, .. } = request {
+                    self.0.lock().unwrap().push(looping);
+                }
+                VfsPath::new(Mount::Asset, "media/frame.rgba")
+            }
+        }
+        let program = Arc::new(
+            crate::program::Program::parse("movie.s", b"@@top\n\t\\p,1\n\t\\p,0\n\t\\p\n").unwrap(),
+        );
+        let mut machine =
+            Machine::new(BTreeMap::from([("movie.s".into(), program.clone())]), "movie.s").unwrap();
+        let mut vm = QlieVm::new(
+            ClientId(1),
+            Config {
+                script: "movie.s".into(),
+                canvas: [1280, 720],
+                assets: BTreeMap::new(),
+                parameters: Vec::new(),
+                executable: None,
+                loose_overrides: Vec::new(),
+                pc_system_data_path: None,
+            },
+        )
+        .unwrap();
+        vm.objects.insert(
+            "th".into(),
+            Object {
+                kind: "theora".into(),
+                asset: Some("gamedata/movie/kaleido.ogv".into()),
+                ..Default::default()
+            },
+        );
+        machine.object_types.insert("th".into(), "theora".into());
+        machine.frame.selection = vec!["th".into()];
+        machine.scope = "th".into();
+        let mut host = MediaCaptureHost(Mutex::new(Vec::new()));
+        for ins in &program.code {
+            assert!(vm.object_method(&mut host, &mut machine, ins).unwrap());
+        }
+        assert_eq!(*host.0.lock().unwrap(), vec![true, false, false]);
     }
 }

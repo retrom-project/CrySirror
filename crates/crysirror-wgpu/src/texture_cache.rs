@@ -40,6 +40,7 @@ impl RecentSnapshots {
 impl Renderer {
     pub(super) fn retain_frame_textures(&mut self, used: &BTreeSet<String>) {
         for (key, texture) in self.textures.extract_if(.., |key, _| !used.contains(key)) {
+            self.surface_revisions.remove(&key);
             self.recent_snapshots.park(key, texture);
         }
     }
@@ -97,6 +98,9 @@ impl Renderer {
     pub(super) fn frame_cache_keys(&self, assets: &Assets, frame: &[Primitive]) -> Result<BTreeSet<String>> {
         fn collect(renderer: &Renderer, assets: &Assets, frame: &[Primitive], keys: &mut BTreeSet<String>) -> Result<()> {
             for p in frame {
+                if stored_blend::uses_stored(p) {
+                    keys.insert(BACKDROP_KEY.into());
+                }
                 for target in p.target.iter().chain(p.output.iter()) {
                     keys.insert(Renderer::target_key(assets,target));
                 }
@@ -121,7 +125,9 @@ impl Renderer {
                             color: Color(*color), layout_profile: layout.clone(),
                         })?);
                     }
-                    Paint::GlyphRun { .. } => { glyph_run::cache_keys(assets, p.owner, &p.paint, keys)?; }
+                    Paint::GlyphRun { .. } => {
+                        glyph_run::cache_keys(&renderer.glyph_cells, assets, p.owner, &p.paint, keys)?;
+                    }
                     Paint::Snapshot { size, layers } => {
                         // A completed snapshot owns its immutable pixels. Its
                         // input draws are needed only while a result is missing.

@@ -2,25 +2,37 @@
 //! wgpu backend, independent of winit and native VM instruction sets.
 #![deny(unsafe_code)]
 mod backdrop_mips;
+#[cfg(target_arch = "wasm32")]
+mod browser_readback;
 mod composite;
 mod texture_cache;
 mod clip_sampling;
 mod frame_history;
+#[cfg(feature = "full-renderer")]
 mod embedded;
+#[cfg(feature = "full-renderer")]
 pub use embedded::EmbeddedTarget;
 pub mod geometry;
 mod glyph_run;
+#[cfg(feature = "full-renderer")]
 mod hardware_rt;
+#[cfg(feature = "full-renderer")]
 pub mod lights;
+#[cfg(feature = "full-renderer")]
 pub mod particles;
+#[cfg(feature = "full-renderer")]
 pub mod pbr;
+#[cfg(feature = "full-renderer")]
 pub mod probes;
+#[cfg(feature = "full-renderer")]
 mod nd_title_glow;
+#[cfg(feature = "full-renderer")]
 mod nd_title_transfer;
+#[cfg(feature = "full-renderer")]
 mod program;
 // The synchronous program service requires Send + Sync. Browser WebGPU
 // handles stay on their owning JS thread and the web host uses CPU Canvas.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
 pub mod program_device;
 mod profile;
 mod projected_mesh;
@@ -28,24 +40,37 @@ mod stored_blend;
 mod coverage;
 mod pipeline;
 pub use pipeline::PreparationPending;
+#[cfg(feature = "full-renderer")]
 mod puppet;
 mod quad;
+#[cfg(feature = "full-renderer")]
 mod puppet_backdrop;
+#[cfg(feature = "full-renderer")]
 mod ray_geometry;
+#[cfg(feature = "full-renderer")]
 mod raytrace;
+#[cfg(feature = "full-renderer")]
 mod ray_lite;
+#[cfg(feature = "full-renderer")]
 pub mod rt_capabilities;
+#[cfg(feature = "full-renderer")]
 mod rt_pbr;
 mod sampling;
 pub mod text;
 mod transition;
 mod render_targets;
+#[cfg(feature = "full-renderer")]
 mod layer_program;
 mod rgba_stencil;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_gpu;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_render;
+#[cfg(feature = "full-renderer")]
 pub mod vfx_reduced;
+#[cfg(feature = "full-renderer")]
 pub mod heat_displacement;
+#[cfg(feature = "full-renderer")]
 pub mod vsm;
 use anyhow::{ensure, Context, Result};
 pub use crysirror_core::graphics::{GraphicsCapabilities, RenderingPath};
@@ -79,23 +104,40 @@ fn experimental_ray_query_token() -> wgpu::ExperimentalFeatures {
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 impl Gpu {
+    /// WebGL2 (`Backend::Gl`) does not allow distinct sRGB/non-sRGB view formats on a texture.
+    pub fn supports_distinct_srgb_views(&self) -> bool {
+        self.adapter.get_info().backend != wgpu::Backend::Gl
+    }
     pub fn capabilities(&self) -> GraphicsCapabilities {
-        GraphicsCapabilities {
-            raster: true,
-            // Compute profile, or the lite fragment profile where compute
-            // storage is absent (ray_lite.rs).
-            compute_raytrace: (self
-                .adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-                && self.device.limits().max_storage_buffers_per_shader_stage >= 1
-                && self.device.limits().max_storage_textures_per_shader_stage >= 1
-                && !ray_lite::preferred(self))
-                || ray_lite::supported(self),
-            hardware_raytrace: rt_capabilities::report(&self.adapter, Some(&self.device)).enabled,
+        #[cfg(feature = "full-renderer")]
+        {
+            GraphicsCapabilities {
+                raster: true,
+                // Compute profile, or the lite fragment profile where compute
+                // storage is absent (ray_lite.rs).
+                compute_raytrace: (self
+                    .adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                    && self.device.limits().max_storage_buffers_per_shader_stage >= 1
+                    && self.device.limits().max_storage_textures_per_shader_stage >= 1
+                    && !ray_lite::preferred(self))
+                    || ray_lite::supported(self),
+                hardware_raytrace: rt_capabilities::report(&self.adapter, Some(&self.device))
+                    .enabled,
+            }
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            GraphicsCapabilities {
+                raster: true,
+                compute_raytrace: false,
+                hardware_raytrace: false,
+            }
         }
     }
+    #[cfg(feature = "full-renderer")]
     pub fn hardware_rt_report(&self) -> rt_capabilities::HardwareRtReport {
         rt_capabilities::report(&self.adapter, Some(&self.device))
     }
@@ -113,6 +155,10 @@ impl Gpu {
         path: RenderingPath,
     ) -> Result<Self> {
         let adapter = if path == RenderingPath::HardwareRaytrace {
+            #[cfg(not(feature = "full-renderer"))]
+            anyhow::bail!("hardware ray tracing disabled in this build");
+            #[cfg(feature = "full-renderer")]
+            {
             let all = instance.enumerate_adapters(wgpu::Backends::all()).await;
             let mut diagnostics = Vec::new();
             let mut candidates = Vec::new();
@@ -145,6 +191,7 @@ impl Gpu {
                     diagnostics.join("; ")
                 )
             })?
+            }
         } else {
             instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
@@ -157,8 +204,27 @@ impl Gpu {
                 .context("no suitable GPU adapter")?
         };
         let rt = path == RenderingPath::HardwareRaytrace;
+        #[cfg(feature = "full-renderer")]
         let mut limits = if rt {
             rt_capabilities::negotiate_limits(&adapter.limits())?
+        } else if adapter.get_info().backend == wgpu::Backend::Gl
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+        } else {
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+        };
+        #[cfg(not(feature = "full-renderer"))]
+        let mut limits = if adapter.get_info().backend == wgpu::Backend::Gl
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
         } else {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
@@ -251,6 +317,36 @@ struct FilterGpu {
     g: [f32; 4],
     h: [f32; 4],
     i: [f32; 4],
+}
+/// Deduplicated per-frame filter table. Slot 0 stays reserved as the neutral
+/// sentinel so every active filtered/stored-blend draw gets an index `>= 1`.
+pub(crate) struct FilterRecords {
+    records: Vec<FilterGpu>,
+    dedup: std::collections::HashMap<[u8; std::mem::size_of::<FilterGpu>()], u32>,
+}
+impl FilterRecords {
+    fn new(sentinel: FilterGpu) -> Self {
+        Self {
+            records: vec![sentinel],
+            dedup: std::collections::HashMap::new(),
+        }
+    }
+    pub(crate) fn push(&mut self, record: FilterGpu) -> f32 {
+        let key: [u8; std::mem::size_of::<FilterGpu>()] = bytemuck::cast(record);
+        if let Some(&idx) = self.dedup.get(&key) {
+            return idx as f32;
+        }
+        let idx = self.records.len() as u32;
+        self.records.push(record);
+        self.dedup.insert(key, idx);
+        idx as f32
+    }
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+    fn as_slice(&self) -> &[FilterGpu] {
+        &self.records
+    }
 }
 fn filter_gpu(f: &crysirror_scene::layer::LayerFilter,_viewport:[f32;4]) -> FilterGpu {
     use crysirror_scene::layer::Distortion;
@@ -352,6 +448,7 @@ fn filter_sampling(record:&mut FilterGpu,sampling:crysirror_scene::layer::ImageS
 /// Render targets, uniforms, texture caches and temporal state stay per renderer.
 struct DrawPipelines {
     composite: composite::CompositePipeline,
+    #[cfg(feature = "full-renderer")]
     puppet: Arc<puppet::PuppetPipelines>,
     transition: Arc<transition::TransitionPipelines>,
     camera_layout: wgpu::BindGroupLayout,
@@ -362,6 +459,7 @@ struct DrawPipelines {
     ray_composite_pipeline: wgpu::RenderPipeline,
     coverage_layout: wgpu::BindGroupLayout,
     filter_layout: wgpu::BindGroupLayout,
+    filter_uses_storage: bool,
     texture_layout: wgpu::BindGroupLayout,
     coverage_white: wgpu::BindGroup,
     _coverage_white_texture: wgpu::Texture,
@@ -372,6 +470,7 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
 
 pub struct Renderer {
     draw_pipelines: Arc<DrawPipelines>,
+    #[cfg(feature = "full-renderer")]
     programs: layer_program::Programs,
     /// Consecutive-frame capture (movies): temporal history carries over from
     /// the previous capture, so only the first capture accumulates warm-up passes.
@@ -392,6 +491,9 @@ pub struct Renderer {
     snapshot_plain_images: std::collections::HashMap<(u32, String), blake3::Hash>,
     snapshot_rasterizations: u64,
     filter_buffer: Option<wgpu::Buffer>,
+    /// WebGL2 (`!filter_uses_storage`) Rgba32Float LUT texture holding up to
+    /// `16 * max_texture_dimension_2d` deduplicated `FilterGpu` records.
+    filter_texture: Option<(wgpu::Texture, wgpu::TextureView, u32)>,
     mask_viewport:[f32;4],
     /// (mask key, curve key) → bind group over this frame's filter buffer.
     filter_binds: std::collections::HashMap<(String, String), wgpu::BindGroup>,
@@ -405,6 +507,10 @@ pub struct Renderer {
     /// references more (a scene held 325 textures / 268 MB in the Artemis
     /// 七人 boot, 2026-12-09).
     texture_budget: u64,
+    /// Retained growable 2D vertex buffer reused across frames.
+    quad_buffer: Option<wgpu::Buffer>,
+    /// Last uploaded revision for each in-place dynamic `"surface:"` texture.
+    surface_revisions: std::collections::HashMap<String, u64>,
     textures: BTreeMap<String, Texture>,
     recent_snapshots: texture_cache::RecentSnapshots,
     /// Explicit capture-only generations are bounded even in a headless host
@@ -419,7 +525,7 @@ pub struct Renderer {
     pending_target_outputs: BTreeSet<String>,
     target_readback_serial: u64,
     flushing_target_writes: bool,
-    glyph_cells: BTreeMap<String, glyph_run::GlyphBitmap>,
+    glyph_cells: BTreeMap<glyph_run::GlyphCellKey, glyph_run::GlyphBitmap>,
     camera_buffer: wgpu::Buffer,
     camera_bind: wgpu::BindGroup,
     scene3d: Option<Scene3d>,
@@ -429,15 +535,22 @@ pub struct Renderer {
     /// The frame's layer depth buffer for depth-tested mesh programs.
     layer_depth: Option<Depth>,
     path: RenderingPath,
+    #[cfg(feature = "full-renderer")]
     raytracer: Option<raytrace::RayTracer>,
+    #[cfg(feature = "full-renderer")]
     ray_lite: Option<ray_lite::RayLite>,
+    #[cfg(feature = "full-renderer")]
     hardware_rt: Option<hardware_rt::HardwareRt>,
     /// Physically based path (ADR 0010); created on first use.
+    #[cfg(feature = "full-renderer")]
     pbr: Option<pbr::PbrRenderer>,
     transitions: transition::Transitions,
     transition: Option<crysirror_scene::layer::TransitionFrame>,
     /// Puppet layer targets and pipelines (ADR 0029).
+    #[cfg(feature = "full-renderer")]
     puppets: puppet::PuppetRenderer,
+    #[cfg(target_arch = "wasm32")]
+    browser_readbacks: browser_readback::BrowserReadbackActor,
 }
 impl Renderer {
     /// Raises or lowers the admissible GPU texture bytes.
@@ -567,7 +680,7 @@ fn premultiplied_blend(blend: Blend) -> bool {
 }
 
 impl DrawPipelines {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, present_format: wgpu::TextureFormat) -> Self {
         let timings = crysirror_tasks::profile::Profiler::default();
         let _setup = timings.span(0, "draw_pipelines.setup");
         let d = &gpu.device;
@@ -615,10 +728,42 @@ impl DrawPipelines {
             bind_group_layouts: &[Some(&camera_layout)],
             immediate_size: 0,
         });
+        let filter_uses_storage = d.limits().max_storage_buffers_per_shader_stage > 0;
         let shaders = timings.span(0, "draw_pipelines.shader_modules");
+        let quad_wgsl: std::borrow::Cow<'static, str> = if filter_uses_storage {
+            crysirror_shaders::wgsl::QUAD_V2.into()
+        } else {
+            const FILTER_LUT_DECL: &str = "\
+@group(1) @binding(0) var filters_tex: texture_2d<f32>;
+fn load_filter(index: u32) -> LayerFilter {
+    let dims = textureDimensions(filters_tex, 0);
+    let max_idx = dims.y * 16u - 1u;
+    let clamped = min(index, max_idx);
+    let row = i32(clamped >> 4u);
+    let col = i32((clamped & 15u) * 9u);
+    return LayerFilter(
+        textureLoad(filters_tex, vec2<i32>(col + 0, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 1, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 2, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 3, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 4, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 5, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 6, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 7, row), 0),
+        textureLoad(filters_tex, vec2<i32>(col + 8, row), 0),
+    );
+}";
+            crysirror_shaders::wgsl::QUAD_V2
+                .replace(
+                    "@group(1) @binding(0) var<storage, read> filters: array<LayerFilter>;",
+                    FILTER_LUT_DECL,
+                )
+                .replace("filters[in.filter_index]", "load_filter(in.filter_index)")
+                .into()
+        };
         let quad_shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quad shader"),
-            source: wgpu::ShaderSource::Wgsl(crysirror_shaders::wgsl::QUAD_V2.into()),
+            source: wgpu::ShaderSource::Wgsl(quad_wgsl),
         });
         let mesh_shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh shader"),
@@ -629,17 +774,26 @@ impl DrawPipelines {
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32];
         const LAYER_ATTR: [wgpu::VertexAttribute; 6] =
             wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2,2=>Float32x4,3=>Float32,4=>Float32x4,5=>Float32x4];
+        let filter_binding_ty = if filter_uses_storage {
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            }
+        } else {
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            }
+        };
         let filter_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer filter layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
+                    ty: filter_binding_ty,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -752,6 +906,7 @@ impl DrawPipelines {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
         });
+        #[cfg(feature = "full-renderer")]
         let puppet = Arc::new(puppet::PuppetPipelines::new(
             d,
             &texture_layout,
@@ -761,12 +916,21 @@ impl DrawPipelines {
         ));
         Self {
             composite: composite::CompositePipeline::new(d, format),
+            #[cfg(feature = "full-renderer")]
             puppet,
-            transition: Arc::new(transition::TransitionPipelines::new(d, &gpu.queue, format)),
-            camera_layout, texture_layout, filter_layout, coverage_layout,
+            transition: Arc::new(transition::TransitionPipelines::new(
+                d,
+                &gpu.queue,
+                format,
+                present_format,
+                gpu.supports_distinct_srgb_views(),
+            )),
+            camera_layout, texture_layout, filter_layout, filter_uses_storage, coverage_layout,
             quads: quad::Quads::new(d, format, quad_shader, quad_layout, filtered_layout, timings.clone()),
             timings,
-            mesh_pipeline, ray_composite_pipeline, coverage_white,
+            mesh_pipeline,
+            ray_composite_pipeline,
+            coverage_white,
             _coverage_white_texture: coverage_white_texture,
         }
     }
@@ -774,16 +938,38 @@ impl DrawPipelines {
 
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>, format: wgpu::TextureFormat) -> Self {
-        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format));
+        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format, format));
         Self::with_draw_pipelines(gpu, format, draw_pipelines, false)
     }
 
     /// The destination is a display, so an 8-bit UNORM swapchain needs
     /// explicit sRGB encoding in the final pass. Offscreen draws never opt in.
-    pub fn new_for_surface(gpu: Arc<Gpu>, format: wgpu::TextureFormat) -> Self {
-        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, format));
-        let encode = matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm);
-        Self::with_draw_pipelines(gpu, format, draw_pipelines, encode)
+    /// Keep internal render targets (composed frame, backdrop, snapshots, captures)
+    /// in sRGB whenever the adapter supports sRGB render attachments (including WebGL2
+    /// `SRGB8_ALPHA8`), so screen captures, blurs, blends, and thumbnails never
+    /// suffer linear-vs-sRGB double-gamma darkening.
+    pub fn new_for_surface(gpu: Arc<Gpu>, surface_format: wgpu::TextureFormat) -> Self {
+        let unorm_surface = matches!(
+            surface_format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        );
+        let srgb_candidate = surface_format.add_srgb_suffix();
+        let internal_format = if unorm_surface
+            && gpu
+                .adapter
+                .get_texture_format_features(srgb_candidate)
+                .allowed_usages
+                .contains(
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+        {
+            srgb_candidate
+        } else {
+            surface_format
+        };
+        let draw_pipelines = Arc::new(DrawPipelines::new(&gpu, internal_format, surface_format));
+        let encode = unorm_surface;
+        Self::with_draw_pipelines(gpu, internal_format, draw_pipelines, encode)
     }
 
     fn with_draw_pipelines(gpu: Arc<Gpu>, format: wgpu::TextureFormat, draw_pipelines: Arc<DrawPipelines>, encode: bool) -> Self {
@@ -808,6 +994,7 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        #[cfg(feature = "full-renderer")]
         let puppets = puppet::PuppetRenderer::new(draw_pipelines.puppet.clone());
         let transitions = transition::Transitions::new(draw_pipelines.transition.clone(), encode);
         Self {
@@ -820,8 +1007,10 @@ impl Renderer {
             profile_intermediate_stages: false,
             profiler: Default::default(),
             profile_frame: 0,
+            #[cfg(feature = "full-renderer")]
             puppets,
             format,
+            #[cfg(feature = "full-renderer")]
             programs: layer_program::Programs::new(d, &draw_pipelines.texture_layout),
             compositor: None,
             snapshot_plain_images: std::collections::HashMap::new(),
@@ -830,11 +1019,14 @@ impl Renderer {
             mask_viewport:[1.,1.,0.,0.],
             coverage_planes: BTreeMap::new(),
             filter_buffer: None,
+            filter_texture: None,
             filter_binds: std::collections::HashMap::new(),
             engine_frame: Vec::new(),
             sampler,
             backdrop_mips: None,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            quad_buffer: None,
+            surface_revisions: std::collections::HashMap::new(),
             textures: BTreeMap::new(),
             recent_snapshots: Default::default(),
             snapshot_readbacks: Default::default(),
@@ -854,16 +1046,28 @@ impl Renderer {
             depth: None,
             layer_depth: None,
             path: RenderingPath::Raster,
+            #[cfg(feature = "full-renderer")]
             raytracer: None,
+            #[cfg(feature = "full-renderer")]
             ray_lite: None,
+            #[cfg(feature = "full-renderer")]
             hardware_rt: None,
+            #[cfg(feature = "full-renderer")]
             pbr: None,
             transitions,
             transition: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_readbacks: Default::default(),
             gpu,
         }
     }
+    /// Drive any in-flight asynchronous browser GPU readbacks without blocking.
+    #[cfg(target_arch = "wasm32")]
+    pub fn poll_readbacks(&mut self) {
+        self.browser_readbacks.poll(&self.gpu);
+    }
     /// The PBR renderer once a PBR scene was set (statistics accessors).
+    #[cfg(feature = "full-renderer")]
     pub fn pbr(&self) -> Option<&pbr::PbrRenderer> {
         self.pbr.as_ref()
     }
@@ -900,7 +1104,7 @@ impl Renderer {
         else {
             return Ok(());
         };
-        let key = Self::image_key(assets, owner, &asset)?;
+        let key = Self::dependency_image_key(assets, owner, &asset)?;
         if self.transitions.mask_key() == Some(key.as_str()) {
             return Ok(());
         }
@@ -923,6 +1127,13 @@ impl Renderer {
     }
     /// Select the PBR path with an extracted scene, or the legacy path with `None`.
     pub fn set_pbr_scene(&mut self, scene: Option<crysirror_scene::view::PbrScene>) -> Result<()> {
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            let _ = scene;
+            Ok(())
+        }
+        #[cfg(feature = "full-renderer")]
+        {
         let _span = self
             .profiler
             .span(self.profile_frame, "renderer.scene_pipelines");
@@ -957,13 +1168,22 @@ impl Renderer {
             p.set_scene(scene);
         }
         Ok(())
+        }
     }
     fn pbr_active(&self) -> bool {
-        self.pbr.as_ref().is_some_and(|p| p.active())
+        #[cfg(feature = "full-renderer")]
+        {
+            self.pbr.as_ref().is_some_and(|p| p.active())
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            false
+        }
     }
     pub fn set_profiler(&mut self, profiler: crysirror_tasks::profile::Profiler, frame: u64) {
         self.profiler = profiler;
         self.profile_frame = frame;
+        #[cfg(feature = "full-renderer")]
         if let Some(p) = &mut self.pbr {
             p.set_profiler(self.profiler.clone(), frame);
         }
@@ -981,7 +1201,10 @@ impl Renderer {
                 atlases.extend(puppet.textures.iter().map(|asset| (primitive.owner, asset.as_str())));
             }
         }
+        #[cfg(feature = "full-renderer")]
         let mut puppets = self.puppets.resource_counts();
+        #[cfg(not(feature = "full-renderer"))]
+        let mut puppets = serde_json::json!({});
         puppets["referenced_sources"] = atlases.len().into();
         puppets["output_textures"] = self.textures.keys().filter(|key| key.starts_with("puppet:")).count().into();
         Ok(
@@ -994,30 +1217,44 @@ impl Renderer {
         self.profile_report()
     }
     pub fn hardware_rt_stats(&self) -> Option<serde_json::Value> {
-        if self.pbr_active() {
-            return self.pbr.as_ref()?.hardware_rt_stats();
+        #[cfg(feature = "full-renderer")]
+        {
+            if self.pbr_active() {
+                return self.pbr.as_ref()?.hardware_rt_stats();
+            }
+            let stats = self.hardware_rt.as_ref()?.stats();
+            Some(
+                serde_json::json!({"builds_encoded":stats.builds_encoded,"primary_dispatches":stats.primary_dispatches,"shadow_dispatches":stats.shadow_dispatches,"triangles":stats.triangles,"blas_builds_encoded":stats.blas_builds_encoded,"tlas_builds_encoded":stats.tlas_builds_encoded,"resident_blas":stats.resident_blas,"instances":stats.instances,"cpu_geometry_hits":stats.cpu_geometry_hits,"cpu_geometry_misses":stats.cpu_geometry_misses}),
+            )
         }
-        let stats = self.hardware_rt.as_ref()?.stats();
-        Some(
-            serde_json::json!({"builds_encoded":stats.builds_encoded,"primary_dispatches":stats.primary_dispatches,"shadow_dispatches":stats.shadow_dispatches,"triangles":stats.triangles,"blas_builds_encoded":stats.blas_builds_encoded,"tlas_builds_encoded":stats.tlas_builds_encoded,"resident_blas":stats.resident_blas,"instances":stats.instances,"cpu_geometry_hits":stats.cpu_geometry_hits,"cpu_geometry_misses":stats.cpu_geometry_misses}),
-        )
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            None
+        }
     }
     pub fn set_rendering_path(&mut self, path: RenderingPath) -> Result<()> {
-        self.gpu.capabilities().require(path).map_err(|e| {
-            anyhow::anyhow!(
-                "{e}; {}",
-                self.gpu.hardware_rt_report().reason.unwrap_or_default()
-            )
-        })?;
-        if let Some(p) = &mut self.pbr {
-            p.set_hardware_rt(path == RenderingPath::HardwareRaytrace)?;
-        }
-        if path == RenderingPath::ComputeRaytrace && self.raytracer.is_none() && self.ray_lite.is_none() {
-            if ray_lite::preferred(&self.gpu) {
-                self.ray_lite = Some(ray_lite::RayLite::new(&self.gpu));
-            } else {
-                self.raytracer = Some(raytrace::RayTracer::new(&self.gpu));
+        #[cfg(feature = "full-renderer")]
+        {
+            self.gpu.capabilities().require(path).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}; {}",
+                    self.gpu.hardware_rt_report().reason.unwrap_or_default()
+                )
+            })?;
+            if let Some(p) = &mut self.pbr {
+                p.set_hardware_rt(path == RenderingPath::HardwareRaytrace)?;
             }
+            if path == RenderingPath::ComputeRaytrace && self.raytracer.is_none() && self.ray_lite.is_none() {
+                if ray_lite::preferred(&self.gpu) {
+                    self.ray_lite = Some(ray_lite::RayLite::new(&self.gpu));
+                } else {
+                    self.raytracer = Some(raytrace::RayTracer::new(&self.gpu));
+                }
+            }
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        {
+            self.gpu.capabilities().require(path).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         self.path = path;
         Ok(())
@@ -1025,6 +1262,7 @@ impl Renderer {
     /// Trace `ComputeRaytrace` scenes through the lite fragment profile even
     /// where compute is available: previews the console profile on desktop
     /// (it is chosen automatically on GPUs without compute storage).
+    #[cfg(feature = "full-renderer")]
     pub fn use_lite_rays(&mut self) -> Result<()> {
         ensure!(ray_lite::supported(&self.gpu), "GPU cannot run the lite ray profile");
         self.raytracer = None;
@@ -1055,7 +1293,7 @@ impl Renderer {
     }
     /// Install before VM boot: client-scoped GPU program devices (script
     /// GLSL Canvas programs) on this renderer's device.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
     pub fn program_device_provider(&self) -> Arc<dyn crysirror_core::service::ProgramDeviceProvider> {
         program_device::ProgramDevices::new(self.gpu.clone())
     }
@@ -1158,15 +1396,18 @@ impl Renderer {
         if self.textures.get(BACKDROP_KEY).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && s.width > 1 }) {
             return Ok(());
         }
+        let distinct = self.gpu.supports_distinct_srgb_views() && raw != format;
+        let tex_format = if distinct { raw } else { format };
+        let view_formats: &[wgpu::TextureFormat] = if distinct { &[format] } else { &[] };
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(BACKDROP_KEY),
             size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: raw,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[format],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
         let bind = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1189,11 +1430,14 @@ impl Renderer {
         let max = self.gpu.device.limits().max_texture_dimension_2d;
         let size = [0, 1].map(|i| ((frame[i].max(1) as f32 * scale[i]).ceil() as u32).clamp(1, max));
         let key = backdrop_mips::key(scale);
-        if self.textures.get(&key).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && t.texture.format() == raw }) {
+        let distinct = self.gpu.supports_distinct_srgb_views() && raw != format;
+        let tex_format = if distinct { raw } else { format };
+        let view_formats: &[wgpu::TextureFormat] = if distinct { &[format] } else { &[] };
+        if self.textures.get(&key).is_some_and(|t| { let s = t.texture.size(); [s.width, s.height] == size && t.texture.format() == tex_format }) {
             return Ok(());
         }
-        if self.backdrop_mips.as_ref().is_none_or(|g| g.format() != raw) {
-            self.backdrop_mips = Some(backdrop_mips::Generator::new(&self.gpu.device, raw));
+        if self.backdrop_mips.as_ref().is_none_or(|g| g.format() != tex_format) {
+            self.backdrop_mips = Some(backdrop_mips::Generator::new(&self.gpu.device, tex_format));
         }
         let levels = 32 - size[0].max(size[1]).leading_zeros();
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1202,9 +1446,9 @@ impl Renderer {
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: raw,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[format],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
         let sampler = self.gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1340,9 +1584,13 @@ impl Renderer {
         Ok(())
     }
     fn puppet_size(p: &Primitive) -> [u32; 2] {
+        #[cfg(feature = "full-renderer")]
+        let max_target = puppet::MAX_TARGET;
+        #[cfg(not(feature = "full-renderer"))]
+        let max_target = 4096u32;
         [
-            p.size[0].clamp(1, puppet::MAX_TARGET),
-            p.size[1].clamp(1, puppet::MAX_TARGET),
+            p.size[0].clamp(1, max_target),
+            p.size[1].clamp(1, max_target),
         ]
     }
     /// An empty sRGB texture the GPU renders into (puppet layers).
@@ -1401,8 +1649,22 @@ impl Renderer {
         );
         Ok(())
     }
-    /// Texture-cache key of an image asset (dynamic surfaces carry their revision).
+    /// Texture-cache key of an image asset. Dynamic surfaces keep a stable key
+    /// across revisions so video/canvas frames update the GPU texture in place
+    /// via `write_texture` instead of destroying and recreating textures.
     fn image_key(assets: &Assets, owner: u32, asset: &str) -> Result<String> {
+        Ok(match assets.surface(ClientId(owner), asset) {
+            Some(_) => format!("surface:{}", assets.key(ClientId(owner), asset)?),
+            None => format!(
+                "image:{}@{}",
+                assets.key(ClientId(owner), asset)?,
+                assets.revision(ClientId(owner))
+            ),
+        })
+    }
+    /// Revision-bearing dependency key for transition masks and frame histories
+    /// that cache content by key equality rather than syncing through `ensure_image`.
+    fn dependency_image_key(assets: &Assets, owner: u32, asset: &str) -> Result<String> {
         Ok(match assets.surface(ClientId(owner), asset) {
             Some(s) => format!(
                 "surface:{}@{}",
@@ -1423,15 +1685,54 @@ impl Renderer {
         asset: &str,
         key: &str,
     ) -> Result<bool> {
-        if self.textures.contains_key(key) {
-            return Ok(true);
-        }
         if key.starts_with("surface:") {
             let s = assets
                 .surface(ClientId(owner), asset)
                 .context("surface vanished")?
                 .clone();
+            if let Some(existing) = self.textures.get(key) {
+                if self.surface_revisions.get(key) == Some(&s.revision) {
+                    return Ok(true);
+                }
+                let extent = existing.texture.size();
+                if extent.width == s.width && extent.height == s.height {
+                    let bytes = u64::from(s.width) * u64::from(s.height) * 4;
+                    ensure!(bytes == s.rgba.len() as u64, "invalid RGBA length");
+                    self.gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &existing.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &s.rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(s.width * 4),
+                            rows_per_image: Some(s.height),
+                        },
+                        wgpu::Extent3d {
+                            width: s.width,
+                            height: s.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.surface_revisions.insert(key.to_owned(), s.revision);
+                    return Ok(true);
+                }
+                // Dimensions changed: evict the old GPU texture and any sampler
+                // aliases bound to it before reallocating at the new size.
+                self.textures.remove(key);
+                self.surface_revisions.remove(key);
+                let suffix = format!(":{key}");
+                self.textures
+                    .retain(|k, _| !(k.starts_with("sampled:") && k.ends_with(&suffix)));
+            }
             self.upload(key.to_owned(), s.width, s.height, &s.rgba)?;
+            self.surface_revisions.insert(key.to_owned(), s.revision);
+            return Ok(true);
+        }
+        if self.textures.contains_key(key) {
             return Ok(true);
         }
         let Some(image) = assets.image_for(ClientId(owner), asset)? else {
@@ -1495,55 +1796,60 @@ impl Renderer {
         // Freeze all old pictures before any new layer is drawn, including
         // mutual/cross-layer references. Duplicate extraction of one immutable
         // declaration does not advance history a second time.
+        #[cfg(feature = "full-renderer")]
         let mut history_render = std::collections::BTreeMap::new();
+        #[cfg(feature = "full-renderer")]
         let mut history_dependencies = BTreeMap::new();
-        for p in &frame {
-            if self.histories.registered(ClientId(p.owner), p.id) {
+        #[cfg(feature = "full-renderer")]
+        {
+            for p in &frame {
+                if self.histories.registered(ClientId(p.owner), p.id) {
+                    if let Some(mesh) = &p.puppet {
+                        let size = Self::puppet_size(p);
+                        let key = format!("puppet:{}:{}:{}x{}", p.owner, p.id, size[0], size[1]);
+                        if !self.textures.contains_key(&key) {
+                            self.render_texture(key.clone(), size)?;
+                        }
+                        let dependencies = mesh
+                            .textures
+                            .iter()
+                            .map(|t| {
+                                if crysirror_core::service::frame_history_layer(t).is_some() {
+                                    Ok(t.clone())
+                                } else {
+                                    Self::dependency_image_key(assets, p.owner, t)
+                                }
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let needed = self.histories.begin(
+                            p.owner,
+                            p.id,
+                            size,
+                            mesh,
+                            &self.textures[&key].texture,
+                            &dependencies,
+                        )?;
+                        history_dependencies.insert((p.owner, p.id), dependencies);
+                        history_render.insert((p.owner, p.id), needed);
+                    }
+                }
+            }
+            let mut sources = BTreeSet::new();
+            for p in &frame {
+                if history_render.get(&(p.owner, p.id)) == Some(&false) {
+                    continue;
+                }
                 if let Some(mesh) = &p.puppet {
-                    let size = Self::puppet_size(p);
-                    let key = format!("puppet:{}:{}:{}x{}", p.owner, p.id, size[0], size[1]);
-                    if !self.textures.contains_key(&key) {
-                        self.render_texture(key.clone(), size)?;
-                    }
-                    let dependencies = mesh
-                        .textures
-                        .iter()
-                        .map(|t| {
-                            if crysirror_core::service::frame_history_layer(t).is_some() {
-                                Ok(t.clone())
-                            } else {
-                                Self::image_key(assets, p.owner, t)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let needed = self.histories.begin(
-                        p.owner,
-                        p.id,
-                        size,
-                        mesh,
-                        &self.textures[&key].texture,
-                        &dependencies,
-                    )?;
-                    history_dependencies.insert((p.owner, p.id), dependencies);
-                    history_render.insert((p.owner, p.id), needed);
-                }
-            }
-        }
-        let mut sources = BTreeSet::new();
-        for p in &frame {
-            if history_render.get(&(p.owner, p.id)) == Some(&false) {
-                continue;
-            }
-            if let Some(mesh) = &p.puppet {
-                for texture in &mesh.textures {
-                    if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
-                        sources.insert((p.owner, layer));
+                    for texture in &mesh.textures {
+                        if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
+                            sources.insert((p.owner, layer));
+                        }
                     }
                 }
             }
-        }
-        for (owner, layer) in sources {
-            self.histories.freeze(owner, layer)?;
+            for (owner, layer) in sources {
+                self.histories.freeze(owner, layer)?;
+            }
         }
         let text = |p: &Primitive| -> Option<TextRun> {
             if let Paint::Text {
@@ -1593,7 +1899,7 @@ impl Renderer {
                     Self::sampled_image_key(assets, p.owner, asset, p.sampling)
                 }
                 Paint::Text { .. } => assets.text.for_client(crysirror_core::state::ClientId(p.owner)).key(&text(p).expect("text paint")),
-                Paint::GlyphRun { .. } => glyph_run::key(assets, p.owner, &p.paint),
+                Paint::GlyphRun { .. } => glyph_run::cached_texture_key(&self.glyph_cells, assets, p.owner, &p.paint),
                 Paint::Puppet { .. } | Paint::Mesh { .. } => {
                     let [w, h] = Self::puppet_size(p);
                     Ok(format!("puppet:{}:{}:{w}x{h}", p.owner, p.id))
@@ -1672,6 +1978,7 @@ impl Renderer {
             used.extend(names.iter().cloned());
             puppet_textures.push(names);
         }
+        #[cfg(feature = "full-renderer")]
         self.puppets.retain(
             &keys
                 .iter()
@@ -1685,7 +1992,8 @@ impl Renderer {
         }
         self.preserve_capture_textures(&mut used);
         self.retain_frame_textures(&used);
-        self.glyph_cells.retain(|key, _| used.contains(key));
+        self.glyph_cells
+            .retain(|_, cell| used.contains(&cell.texture_key));
         if filter_keys.iter().any(Option::is_some) {
             if !self.textures.contains_key("solid:white") {
                 self.upload("solid:white".into(), 1, 1, &[255; 4])?;
@@ -1707,7 +2015,7 @@ impl Renderer {
                 if let Some(s)=&f.stencil {self.ensure_image(assets,p.owner,&s.asset,ck)?;}
             }
         }
-        let mut records = vec![FilterGpu {
+        let mut records = FilterRecords::new(FilterGpu {
             a: [0.; 4],
             b: [0.; 4],
             c: [0.; 4],
@@ -1717,7 +2025,7 @@ impl Renderer {
             g: [0.; 4],
             h: [1.; 4],
             i: [0.;4],
-        }];
+        });
         let mut vertices = Vec::with_capacity(frame.len() * 6);
         let mut draws = Vec::new();
         let mut pending_targets = BTreeSet::new();
@@ -1727,6 +2035,7 @@ impl Renderer {
                 if !self.textures.contains_key(&key) { pending_targets.insert(key); }
             }
         }
+        #[cfg(feature = "full-renderer")]
         self.programs.frame.clear();
         let mut coverage_active=BTreeMap::new();
         for (((p, key), fkeys), tex_keys) in
@@ -1798,6 +2107,13 @@ impl Renderer {
                     *tint
                 }
                 Paint::Puppet { tint, .. } | Paint::Mesh { tint, .. } => {
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = tint;
+                        anyhow::bail!("puppet/mesh rendering disabled in this build");
+                    }
+                    #[cfg(feature = "full-renderer")]
+                    {
                     let size = Self::puppet_size(p);
                     if !self.textures.contains_key(&key) {
                         self.render_texture(key.clone(), size)?;
@@ -1888,6 +2204,7 @@ impl Renderer {
                         }
                     }
                     *tint
+                    }
                 }
                 Paint::Text { color, .. } => {
                     if !self.textures.contains_key(&key) {
@@ -1899,9 +2216,10 @@ impl Renderer {
                 }
                 Paint::GlyphRun { color, .. } => {
                     if !self.textures.contains_key(&key) {
+                        let cell_key = glyph_run::cell_key(assets, p.owner, &p.paint)?;
                         let cell = self
                             .glyph_cells
-                            .get(&key)
+                            .get(&cell_key)
                             .context("glyph resource vanished")?;
                         let (width, height, rgba) = (cell.width, cell.height, cell.rgba.clone());
                         self.upload(key.clone(), width, height, &rgba)?;
@@ -1934,32 +2252,39 @@ impl Renderer {
             }
             if p.target.as_ref().is_some_and(|t|t.spec.opaque) || consume || p.filter.is_some() || matches!(p.blend,Blend::StoredByte{..})
                 ||p.sampling.profile==crysirror_scene::layer::ImageSampleProfile::StoredByte128 {
-                let index = records.len() as f32;
                 let mut record=filter_gpu(&p.filter.clone().unwrap_or_default(),if p.output.is_some(){[1.,1.,0.,0.]}else{self.mask_viewport});
                 filter_sampling(&mut record,p.sampling);
                 stored_blend::configure(&mut record,p.blend,if p.output.is_some(){[0.;2]}else{self.blend_origin},p.opacity);
                 if p.target.as_ref().is_some_and(|t|t.spec.opaque) { record.i[3]=(record.i[3] as u32 | 1) as f32; }
                 coverage::configure(&mut record,consume);
-                records.push(record);
+                let index = records.push(record);
                 for v in &mut quad {
                     v.filter = index;
                 }
             }
             let program = match p.filter.as_ref().and_then(|f| f.program.as_ref()) {
                 Some(program) => {
-                    let mut extra_keys = Vec::new();
-                    let mut ready = true;
-                    for asset in &program.images {
-                        let k = Self::image_key(assets, p.owner, asset)?;
-                        ready &= self.ensure_image(assets, p.owner, asset, &k)?;
-                        extra_keys.push(k);
+                    #[cfg(feature = "full-renderer")]
+                    {
+                        let mut extra_keys = Vec::new();
+                        let mut ready = true;
+                        for asset in &program.images {
+                            let k = Self::image_key(assets, p.owner, asset)?;
+                            ready &= self.ensure_image(assets, p.owner, asset, &k)?;
+                            extra_keys.push(k);
+                        }
+                        if !ready {
+                            if let Some((key,_,_)) = &output { pending_targets.insert(key.clone()); }
+                            continue;
+                        }
+                        let extra: Vec<&wgpu::TextureView> = extra_keys.iter().map(|k| &self.textures[k].view).collect();
+                        Some(self.programs.prepare(&self.gpu.device, &self.draw_pipelines, self.format, &self.sampler, program, p.blend, &self.textures[&key].view, &extra)?)
                     }
-                    if !ready {
-                        if let Some((key,_,_)) = &output { pending_targets.insert(key.clone()); }
-                        continue;
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = program;
+                        anyhow::bail!("layer shader programs disabled in this build");
                     }
-                    let extra: Vec<&wgpu::TextureView> = extra_keys.iter().map(|k| &self.textures[k].view).collect();
-                    Some(self.programs.prepare(&self.gpu.device, &self.draw_pipelines, self.format, &self.sampler, program, p.blend, &self.textures[&key].view, &extra)?)
                 }
                 None => None,
             };
@@ -1993,24 +2318,80 @@ impl Renderer {
         }
         draws.retain(|draw|draw.output.as_ref().is_none_or(|(key,_,_)|!pending_targets.contains(key)));
         self.pending_target_outputs = pending_targets;
-        // Upload this frame's filter records and (re)build mask/curve bind groups.
+        // Upload this frame's deduplicated filter records and (re)build mask/curve bind groups.
         self.filter_binds.clear();
-        if records.len() > 1 {
-            let bytes: &[u8] = bytemuck::cast_slice(&records);
-            if self
-                .filter_buffer
-                .as_ref()
-                .map_or(true, |b| b.size() < bytes.len() as u64)
-            {
-                self.filter_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("layer filters"),
-                    size: (bytes.len() as u64).next_power_of_two(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            let buffer = self.filter_buffer.as_ref().unwrap();
-            self.gpu.queue.write_buffer(buffer, 0, bytes);
+        if records.len() > 1 || draws.iter().any(|d| d.filter.is_some()) {
+            let filter_resource: wgpu::BindingResource<'_> = if self.draw_pipelines.filter_uses_storage {
+                let bytes: &[u8] = bytemuck::cast_slice(records.as_slice());
+                let required_size = (bytes.len() as u64).next_power_of_two();
+                if self
+                    .filter_buffer
+                    .as_ref()
+                    .map_or(true, |b| b.size() < required_size)
+                {
+                    self.filter_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("layer filters"),
+                        size: required_size,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                }
+                let buffer = self.filter_buffer.as_ref().unwrap();
+                self.gpu.queue.write_buffer(buffer, 0, bytes);
+                buffer.as_entire_binding()
+            } else {
+                const FILTERS_PER_ROW: usize = 16;
+                const TEXELS_PER_FILTER: u32 = 9;
+                const LUT_WIDTH: u32 = (FILTERS_PER_ROW as u32) * TEXELS_PER_FILTER; // 144 texels -> 2304 B/row
+                let max_rows = self.gpu.device.limits().max_texture_dimension_2d.max(1);
+                let max_filters = (max_rows as usize).saturating_mul(FILTERS_PER_ROW);
+                let slice = records.as_slice();
+                let count = slice.len().min(max_filters);
+                let used_rows = count.div_ceil(FILTERS_PER_ROW).max(1) as u32;
+                let needs_alloc = self
+                    .filter_texture
+                    .as_ref()
+                    .is_none_or(|(_, _, h)| *h < used_rows);
+                if needs_alloc {
+                    let alloc_rows = used_rows.next_power_of_two().min(max_rows);
+                    let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("layer filters lut"),
+                        size: wgpu::Extent3d {
+                            width: LUT_WIDTH,
+                            height: alloc_rows,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    self.filter_texture = Some((tex, view, alloc_rows));
+                }
+                let (tex, view, _) = self.filter_texture.as_ref().unwrap();
+                let padded_len = (used_rows as usize) * FILTERS_PER_ROW;
+                let mut padded = Vec::with_capacity(padded_len);
+                padded.extend_from_slice(&slice[..count]);
+                padded.resize(padded_len, slice[0]);
+                self.gpu.queue.write_texture(
+                    tex.as_image_copy(),
+                    bytemuck::cast_slice(&padded),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(LUT_WIDTH * 16),
+                        rows_per_image: Some(used_rows),
+                    },
+                    wgpu::Extent3d {
+                        width: LUT_WIDTH,
+                        height: used_rows,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                wgpu::BindingResource::TextureView(view)
+            };
             for d in &draws {
                 let Some((mk, ck)) = &d.filter else { continue };
                 if self.filter_binds.contains_key(&(mk.clone(), ck.clone())) {
@@ -2025,7 +2406,7 @@ impl Renderer {
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: buffer.as_entire_binding(),
+                                resource: filter_resource.clone(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
@@ -2112,7 +2493,20 @@ impl Renderer {
         self.blend_origin=[blend_viewport.x.max(0.).floor(),blend_viewport.y.max(0.).floor()];
         // A layer program over a Backdrop paint binds the capture texture
         // while preparing, so it is admitted at its size before too.
-        if self.engine_frame.iter().any(|p| stored_blend::uses_stored(p) || matches!(p.paint, Paint::Backdrop { .. })) {
+        let pbr_active = !self.flushing_target_writes && self.pbr_active();
+        let frame_alpha_always_opaque = !self.flushing_target_writes
+            && background[3] == 255
+            && !pbr_active
+            && self.path == RenderingPath::Raster
+            && self.engine_frame.iter().all(primitive_preserves_opaque_alpha);
+        if self.engine_frame.iter().any(|p| {
+            matches!(p.paint, Paint::Backdrop { .. })
+                || stored_blend::needs_backdrop_capture(
+                    p,
+                    self.flushing_target_writes,
+                    frame_alpha_always_opaque,
+                )
+        }) {
             let vp=Viewport::with_mode(canvas,target.size,self.presentation_scale);
             let size=[vp.width.ceil() as u32,vp.height.ceil() as u32];
             self.ensure_backdrop(size)?;
@@ -2122,6 +2516,11 @@ impl Renderer {
         let owners=self.engine_frame.iter().filter(|p|p.coverage!=crysirror_scene::layer::coverage::Operation::None).map(|p|p.owner).collect();
         self.ensure_coverage(&owners,target.size)?;
         let (vertices, draws) = self.prepare(scene, assets, canvas)?;
+        let draws = coalesce_draws(
+            draws,
+            self.flushing_target_writes,
+            frame_alpha_always_opaque,
+        );
         let world_target = if !self.flushing_target_writes && draws.iter().any(|d| d.key == WORLD_VIEW_KEY) {
             let vp = Viewport::with_mode(canvas, target.size, self.presentation_scale);
             let size = [vp.width.ceil() as u32, vp.height.ceil() as u32];
@@ -2153,19 +2552,22 @@ impl Renderer {
                 bytemuck::bytes_of(&geometry::camera(s, canvas)),
             );
         }
-        let quad_buffer = if vertices.is_empty() {
-            None
-        } else {
-            Some(
-                self.gpu
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("2D frame"),
-                        contents: bytemuck::cast_slice(&vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
+        let has_quads = !vertices.is_empty();
+        if has_quads {
+            let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+            let required = (bytes.len() as u64).next_power_of_two().max(4096);
+            if self.quad_buffer.as_ref().is_none_or(|b| b.size() < required) {
+                self.quad_buffer = Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("2D frame"),
+                    size: required,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            self.gpu
+                .queue
+                .write_buffer(self.quad_buffer.as_ref().unwrap(), 0, bytes);
+        }
         self.gpu_timings.poll(&self.gpu)?;
         let _profile_span = self
             .profiler
@@ -2180,26 +2582,61 @@ impl Renderer {
             });
         // Each render owns a fresh encoder and submits internally on success.
         // Any tokens left by a prior error belong to an abandoned encoder.
+        #[cfg(feature = "full-renderer")]
         if !self.flushing_target_writes {
             if let Some(p) = &mut self.pbr { p.cancel_unsubmitted_vfx()?; }
         }
         let gpu_sample =
             self.gpu_timings
                 .begin(&mut encoder, self.profiler.clone(), self.profile_frame, "frame");
-        let pbr_active = !self.flushing_target_writes && self.pbr_active();
         // Compose into a retained frame; `transitions.finish` presents it.
-        if !self.flushing_target_writes { self.transitions.begin(&self.gpu.device, target.size); }
-        let backdrop_source = if draws.iter().any(|draw| draw.key == BACKDROP_KEY || backdrop_mips::is_key(&draw.key) || matches!(draw.blend,Blend::StoredByte{..})) {
+        let flushing_target_writes = self.flushing_target_writes;
+        if !flushing_target_writes { self.transitions.begin(&self.gpu.device, target.size); }
+        let draw_uses_gamma_hw = |draw: &Draw, alpha_opaque: bool| -> Option<stored_blend::GammaHwBlend> {
+            if flushing_target_writes
+                || draw.output.is_some()
+                || draw.coverage != crysirror_scene::layer::coverage::Operation::None
+                || draw.depth.is_some()
+                || draw.program.is_some()
+                || draw.rgba_contribution
+            {
+                return None;
+            }
+            stored_blend::gamma_hw_blend(draw.blend, alpha_opaque)
+        };
+        let needs_backdrop_source = draws.iter().any(|draw| {
+            draw.key == BACKDROP_KEY
+                || backdrop_mips::is_key(&draw.key)
+                || (matches!(draw.blend, Blend::StoredByte { .. })
+                    && draw_uses_gamma_hw(draw, frame_alpha_always_opaque).is_none())
+        });
+        let backdrop_source = if needs_backdrop_source {
             self.ensure_backdrop([vp.width.ceil() as u32, vp.height.ceil() as u32])?;
             self.transitions.composing()
         } else {
             None
         };
-        let frame_view = if self.flushing_target_writes {target.view} else {self.transitions.begin(&self.gpu.device, target.size)};
+        let needs_gamma_buf = !flushing_target_writes
+            && self.transitions.needs_gamma_compose_buffer();
+        if needs_gamma_buf
+            && draws
+                .iter()
+                .any(|draw| draw_uses_gamma_hw(draw, frame_alpha_always_opaque).is_some())
+        {
+            let _ = self.transitions.ensure_gamma_compose(&self.gpu.device, target.size);
+        }
+        let frame_view = if flushing_target_writes {
+            target.view
+        } else {
+            self.transitions
+                .composing_render_view()
+                .context("composing render view")?
+        };
         ensure!(
             !(pbr_active && self.path == RenderingPath::ComputeRaytrace),
             "the PBR scene renders on the raster path only; compute ray tracing of PBR materials is not implemented"
         );
+        #[cfg(feature = "full-renderer")]
         let ray_texture = if !self.flushing_target_writes && self.path == RenderingPath::HardwareRaytrace && !pbr_active {
             let scene = self
                 .scene3d
@@ -2250,6 +2687,7 @@ impl Renderer {
         } else {
             None
         };
+        let mut frame_has_srgb_content = false;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 multiview_mask: None,
@@ -2284,6 +2722,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| !self.flushing_target_writes && self.path == RenderingPath::Raster && !pbr_active)
             {
+                frame_has_srgb_content = true;
                 pass.set_viewport(vp.x, vp.y, vp.width, vp.height, 0., 1.);
                 pass.set_pipeline(&self.draw_pipelines.mesh_pipeline);
                 pass.set_bind_group(0, &self.camera_bind, &[]);
@@ -2308,6 +2747,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            #[cfg(feature = "full-renderer")]
             if pbr_active {
                 let pbr = self.pbr.as_mut().unwrap();
                 pbr.photo_alpha = true;
@@ -2315,7 +2755,11 @@ impl Renderer {
                 pbr.photo_alpha = false;
                 encoded?;
             }
+            #[cfg(not(feature = "full-renderer"))]
+            let _ = size;
         } else if pbr_active {
+            frame_has_srgb_content = true;
+            #[cfg(feature = "full-renderer")]
             self.pbr.as_mut().unwrap().encode(
                 assets,
                 &mut encoder,
@@ -2324,7 +2768,9 @@ impl Renderer {
                 [vp.x, vp.y, vp.width, vp.height],
             )?;
         }
+        #[cfg(feature = "full-renderer")]
         if let Some(texture) = ray_texture {
+            frame_has_srgb_content = true;
             let view = texture.create_view(&Default::default());
             let bind = self
                 .gpu
@@ -2383,86 +2829,48 @@ impl Renderer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..1);
         }
-        if let Some(buffer) = &quad_buffer {
+        let quad_buffer = has_quads.then(|| self.quad_buffer.as_ref().unwrap());
+        if let Some(buffer) = quad_buffer {
             use crysirror_scene::layer::coverage::Operation as C;
-            let mut active=BTreeSet::new();
+            #[derive(Clone, PartialEq, Eq)]
+            enum PassTarget {
+                FrameSrgb,
+                FrameGamma,
+                Coverage(u32),
+                Output(String),
+            }
+            #[derive(Clone, PartialEq, Eq)]
+            enum BackdropOwner {
+                Frame,
+                Coverage(u32),
+                Output(String),
+            }
+            let mut active = BTreeSet::new();
             // Consecutive draws into the same attachment share one render
             // pass. A pass per draw reloads/stores the whole target each time,
             // which on tile-based GPUs costs full-frame bandwidth per sprite.
             // Passes end only at ordering fences: coverage clears, backdrop
-            // copies and attachment changes. Target key: None = frame view,
-            // Some(owner) = that owner's coverage plane.
-            let mut open:Option<((Option<String>,bool),wgpu::RenderPass<'static>)>=None;
+            // copies and attachment changes.
+            let mut open: Option<((PassTarget, bool), wgpu::RenderPass<'static>)> = None;
             // The layer depth buffer is cleared by its first pass of the frame.
-            let mut depth_cleared=false;
-            for draw in &draws {
-                let writing=draw.coverage==C::Write;
-                if let C::Reset{value}=draw.coverage {
-                    open=None;
-                    if value==255 {active.remove(&draw.owner);} else {
-                        let view=&self.coverage_planes[&draw.owner].view;
-                        let shade=geometry::tint([value,value,value,255]);
-                        let _clear=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("uniform ordered coverage"),multiview_mask:None,
-                            color_attachments:&[Some(wgpu::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color{r:shade[0]as f64,g:shade[1]as f64,b:shade[2]as f64,a:1.}),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
-                        active.insert(draw.owner);
-                    }
-                    continue;
-                }
-                if writing&&active.insert(draw.owner) {
-                    open=None;
-                    //A newly admitted coverage writer starts on zero. Later
-                    //writers blend over the same plane until an ordered reset.
-                    let _clear=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("initial ordered coverage"),multiview_mask:None,
-                        color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&self.coverage_planes[&draw.owner].view,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
-                }
-                if draw.range.is_empty(){continue;}
-                if let Some(source) = &draw.feedback_source {
-                    open = None;
-                    let source = &self.textures[source].texture;
-                    let destination = &self.textures[&draw.key].texture;
-                    encoder.copy_texture_to_texture(source.as_image_copy(), destination.as_image_copy(), source.size());
-                }
-                let draw_canvas = draw.output.as_ref().map_or(canvas, |(_,size,_)| *size);
-                let draw_size = draw.output.as_ref().map_or(target.size, |(_,size,_)| *size);
-                let draw_vp = if draw.output.is_some() { Viewport::with_mode(draw_canvas, draw_size, crysirror_core::service::PresentationScale::default()) } else { vp };
-                let capture=|encoder:&mut wgpu::CommandEncoder|->Result<()> {
-                    let source=if writing {Some(self.coverage_planes[&draw.owner].texture.clone())}
-                        else if let Some((key,_,_)) = &draw.output {Some(self.textures[key].texture.clone())}
-                        else {backdrop_source.as_ref().map(|(source,_,_)|source.clone())};
-                    if let Some(source)=source {
-                        let destination=&self.textures.get(BACKDROP_KEY).context("backdrop texture")?.texture;
-                        let extent=destination.size();let origin=[draw_vp.x.max(0.)as u32,draw_vp.y.max(0.)as u32];
-                        let copy=wgpu::Extent3d{width:extent.width.min(source.width().saturating_sub(origin[0])),height:extent.height.min(source.height().saturating_sub(origin[1])),depth_or_array_layers:1};
-                        encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo{texture:&source,mip_level:0,origin:wgpu::Origin3d{x:origin[0],y:origin[1],z:0},aspect:wgpu::TextureAspect::All},wgpu::TexelCopyTextureInfo{texture:destination,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},copy);
-                        // A mipmapped backdrop: the capture at its canvas
-                        // origin (the rest stays transparent), then levels.
-                        if backdrop_mips::is_key(&draw.key) {
-                            let mips=&self.textures.get(&draw.key).context("mipmapped backdrop texture")?.texture;
-                            let size=mips.size();
-                            let copy=wgpu::Extent3d{width:copy.width.min(size.width),height:copy.height.min(size.height),depth_or_array_layers:1};
-                            encoder.copy_texture_to_texture(destination.as_image_copy(),mips.as_image_copy(),copy);
-                            self.backdrop_mips.as_ref().context("backdrop mip generator")?.generate(&self.gpu.device,encoder,mips);
-                        }
-                    }Ok(())
-                };
-                let backdrop=draw.key==BACKDROP_KEY||backdrop_mips::is_key(&draw.key);
-                if backdrop&&!draw.capture_after||matches!(draw.blend,Blend::StoredByte{..}){open=None;capture(&mut encoder)?;}
-                let target_key=(if writing {Some(format!("coverage:{}",draw.owner))}else{draw.output.as_ref().map(|(key,_,_)|key.clone())},draw.depth.is_some());
-                if open.as_ref().is_none_or(|(key,_)|*key!=target_key) {
-                    open=None;
-                    let view=if writing{&self.coverage_planes[&draw.owner].view}else if let Some((key,_,_))=&draw.output{&self.textures[key].view}else{frame_view};
-                    let depth_attachment=if target_key.1 {
-                        let load=if depth_cleared {wgpu::LoadOp::Load} else {wgpu::LoadOp::Clear(1.)};
-                        depth_cleared=true;
-                        Some(wgpu::RenderPassDepthStencilAttachment{view:layer_depth.as_ref().context("layer depth buffer")?,depth_ops:Some(wgpu::Operations{load,store:wgpu::StoreOp::Store}),stencil_ops:None})
-                    } else {None};
-                    let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("ordered 2D draws"),multiview_mask:None,
-                        color_attachments:&[Some(wgpu::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:depth_attachment,timestamp_writes:None,occlusion_query_set:None}).forget_lifetime();
-                    pass.set_viewport(draw_vp.x,draw_vp.y,draw_vp.width,draw_vp.height,0.,1.);
-                    pass.set_vertex_buffer(0,buffer.slice(..));
-                    open=Some((target_key,pass));
-                }
-                let pass=&mut open.as_mut().context("ordered 2D pass")?.1;
+            let mut depth_cleared = false;
+            // WebGL2 retained UNORM gamma-compose synchronization state.
+            let raw_clear = wgpu::Color {
+                r: f64::from(background[0]) / 255.0,
+                g: f64::from(background[1]) / 255.0,
+                b: f64::from(background[2]) / 255.0,
+                a: f64::from(background[3]) / 255.0,
+            };
+            let mut gamma_initialized = false;
+            let mut gamma_dirty = false;
+            let mut srgb_dirty = frame_has_srgb_content;
+            // Fallback `fs_stored` backdrop dirty-bbox / disjoint coalescing state.
+            // Invariant: for every pixel in `backdrop_covered \ backdrop_dirty`,
+            // `BACKDROP_KEY` matches `backdrop_owner`.
+            let mut backdrop_owner: Option<BackdropOwner> = None;
+            let mut backdrop_covered: Option<[u32; 4]> = None;
+            let mut backdrop_dirty: Option<[u32; 4]> = None;
+            let draw_scissor = |draw: &Draw, draw_canvas: [u32; 2], draw_size: [u32; 2], draw_vp: Viewport| -> [u32; 4] {
                 let c = draw
                     .clip
                     .unwrap_or([0., 0., draw_canvas[0] as f32, draw_canvas[1] as f32]);
@@ -2478,37 +2886,521 @@ impl Renderer {
                 let bottom = (draw_vp.y + (c[1] + c[3]) * draw_vp.height / draw_canvas[1] as f32)
                     .ceil()
                     .clamp(0., draw_size[1] as f32) as u32;
-                if right <= x || bottom <= y {
-                    continue;
+                [x, y, right, bottom]
+            };
+            let draw_owner = |draw: &Draw| -> BackdropOwner {
+                if draw.coverage == C::Write {
+                    BackdropOwner::Coverage(draw.owner)
+                } else if let Some((key, _, _)) = &draw.output {
+                    BackdropOwner::Output(key.clone())
+                } else {
+                    BackdropOwner::Frame
                 }
-                pass.set_scissor_rect(x, y, right - x, bottom - y);
-                if let Some(index) = draw.program {
-                    let (pipeline, image, params, varyings) = self.programs.pipeline(index).context("layer program draw")?;
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, image, &[]);
-                    pass.set_bind_group(1, &self.programs.empty, &[]);
-                    pass.set_bind_group(2, &self.programs.empty, &[]);
-                    pass.set_bind_group(3, params, &[]);
-                    if let Some(varyings) = varyings {
-                        // The varyings buffer starts at this draw's first vertex.
-                        let stride = std::mem::size_of::<clip_sampling::LayerVertex>() as u64;
-                        pass.set_vertex_buffer(0, buffer.slice(u64::from(draw.range.start) * stride..));
-                        pass.set_vertex_buffer(1, varyings.slice(..));
-                        pass.draw(0..draw.range.len() as u32, 0..1);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
+            };
+            for (draw_idx, draw) in draws.iter().enumerate() {
+                let writing = draw.coverage == C::Write;
+                if let C::Reset { value } = draw.coverage {
+                    open = None;
+                    if backdrop_owner == Some(BackdropOwner::Coverage(draw.owner)) {
+                        backdrop_owner = None;
+                        backdrop_covered = None;
+                        backdrop_dirty = None;
+                    }
+                    if value == 255 {
+                        active.remove(&draw.owner);
                     } else {
-                        pass.draw(draw.range.clone(), 0..1);
+                        let view = &self.coverage_planes[&draw.owner].view;
+                        let shade = geometry::tint([value, value, value, 255]);
+                        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("uniform ordered coverage"),
+                            multiview_mask: None,
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: shade[0] as f64,
+                                        g: shade[1] as f64,
+                                        b: shade[2] as f64,
+                                        a: 1.,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        active.insert(draw.owner);
                     }
                     continue;
                 }
-                let filtered = draw.filter.is_some() || draw.rgba_contribution
+                if writing && active.insert(draw.owner) {
+                    open = None;
+                    if backdrop_owner == Some(BackdropOwner::Coverage(draw.owner)) {
+                        backdrop_owner = None;
+                        backdrop_covered = None;
+                        backdrop_dirty = None;
+                    }
+                    //A newly admitted coverage writer starts on zero. Later
+                    //writers blend over the same plane until an ordered reset.
+                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("initial ordered coverage"),
+                        multiview_mask: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.coverage_planes[&draw.owner].view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+                if draw.range.is_empty() {
+                    continue;
+                }
+                if let Some(source) = &draw.feedback_source {
+                    open = None;
+                    let source = &self.textures[source].texture;
+                    let destination = &self.textures[&draw.key].texture;
+                    encoder.copy_texture_to_texture(
+                        source.as_image_copy(),
+                        destination.as_image_copy(),
+                        source.size(),
+                    );
+                }
+                let draw_canvas = draw.output.as_ref().map_or(canvas, |(_, size, _)| *size);
+                let draw_size = draw.output.as_ref().map_or(target.size, |(_, size, _)| *size);
+                let draw_vp = if draw.output.is_some() {
+                    Viewport::with_mode(
+                        draw_canvas,
+                        draw_size,
+                        crysirror_core::service::PresentationScale::default(),
+                    )
+                } else {
+                    vp
+                };
+                let [x, y, right, bottom] = draw_scissor(draw, draw_canvas, draw_size, draw_vp);
+                let cur_owner = draw_owner(draw);
+                let gamma_hw_mode = draw_uses_gamma_hw(draw, frame_alpha_always_opaque);
+                let fallback_stored =
+                    matches!(draw.blend, Blend::StoredByte { .. }) && gamma_hw_mode.is_none();
+                let backdrop = draw.key == BACKDROP_KEY || backdrop_mips::is_key(&draw.key);
+                let copy_source = || -> Option<wgpu::Texture> {
+                    if writing {
+                        Some(self.coverage_planes[&draw.owner].texture.clone())
+                    } else if let Some((key, _, _)) = &draw.output {
+                        Some(self.textures[key].texture.clone())
+                    } else {
+                        backdrop_source.as_ref().map(|(source, _, _)| source.clone())
+                    }
+                };
+                let copy_bounds = |source: &wgpu::Texture, destination: &wgpu::Texture| -> ([u32; 2], [u32; 2]) {
+                    let extent = destination.size();
+                    let origin = [draw_vp.x.max(0.) as u32, draw_vp.y.max(0.) as u32];
+                    let w = extent.width.min(source.width().saturating_sub(origin[0]));
+                    let h = extent.height.min(source.height().saturating_sub(origin[1]));
+                    (origin, [w, h])
+                };
+                let capture_full = |encoder: &mut wgpu::CommandEncoder,
+                                        gamma_dirty: &mut bool,
+                                        backdrop_owner: &mut Option<BackdropOwner>,
+                                        backdrop_covered: &mut Option<[u32; 4]>,
+                                        backdrop_dirty: &mut Option<[u32; 4]>|
+                 -> Result<()> {
+                    if cur_owner == BackdropOwner::Frame && *gamma_dirty {
+                        self.transitions.sync_gamma_to_srgb(encoder);
+                        *gamma_dirty = false;
+                    }
+                    if let Some(source) = copy_source() {
+                        let destination = &self
+                            .textures
+                            .get(BACKDROP_KEY)
+                            .context("backdrop texture")?
+                            .texture;
+                        let (origin, [w, h]) = copy_bounds(&source, destination);
+                        if w > 0 && h > 0 {
+                            let copy = wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            };
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &source,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: origin[0],
+                                        y: origin[1],
+                                        z: 0,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: destination,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                copy,
+                            );
+                            *backdrop_owner = Some(cur_owner.clone());
+                            *backdrop_covered = Some([0, 0, w, h]);
+                            *backdrop_dirty = None;
+                            // A mipmapped backdrop: the capture at its canvas
+                            // origin (the rest stays transparent), then levels.
+                            if backdrop_mips::is_key(&draw.key) {
+                                let mips = &self
+                                    .textures
+                                    .get(&draw.key)
+                                    .context("mipmapped backdrop texture")?
+                                    .texture;
+                                let size = mips.size();
+                                let mip_copy = wgpu::Extent3d {
+                                    width: copy.width.min(size.width),
+                                    height: copy.height.min(size.height),
+                                    depth_or_array_layers: 1,
+                                };
+                                encoder.copy_texture_to_texture(
+                                    destination.as_image_copy(),
+                                    mips.as_image_copy(),
+                                    mip_copy,
+                                );
+                                self.backdrop_mips
+                                    .as_ref()
+                                    .context("backdrop mip generator")?
+                                    .generate(&self.gpu.device, encoder, mips);
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                if right <= x || bottom <= y {
+                    if backdrop && !draw.capture_after {
+                        open = None;
+                        capture_full(
+                            &mut encoder,
+                            &mut gamma_dirty,
+                            &mut backdrop_owner,
+                            &mut backdrop_covered,
+                            &mut backdrop_dirty,
+                        )?;
+                    } else if backdrop && draw.capture_after {
+                        open = None;
+                        capture_full(
+                            &mut encoder,
+                            &mut gamma_dirty,
+                            &mut backdrop_owner,
+                            &mut backdrop_covered,
+                            &mut backdrop_dirty,
+                        )?;
+                    }
+                    continue;
+                }
+                let draw_rect = if backdrop_source.is_some() || writing || draw.output.is_some() {
+                    if let (Some(source), Some(dest)) =
+                        (copy_source(), self.textures.get(BACKDROP_KEY))
+                    {
+                        let (origin, extent) = copy_bounds(&source, &dest.texture);
+                        draw_backdrop_rect(
+                            &vertices,
+                            draw.range.clone(),
+                            draw_vp,
+                            [x, y, right, bottom],
+                            origin,
+                            extent,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if backdrop && !draw.capture_after {
+                    open = None;
+                    capture_full(
+                        &mut encoder,
+                        &mut gamma_dirty,
+                        &mut backdrop_owner,
+                        &mut backdrop_covered,
+                        &mut backdrop_dirty,
+                    )?;
+                } else if fallback_stored {
+                    if let Some(rect) = draw_rect {
+                        let needs_copy = backdrop_owner.as_ref() != Some(&cur_owner)
+                            || backdrop_covered.is_none_or(|c| !rect_contains(c, rect))
+                            || backdrop_dirty.is_some_and(|d| rect_intersects(d, rect));
+                        if needs_copy {
+                            open = None;
+                            if cur_owner == BackdropOwner::Frame && gamma_dirty {
+                                self.transitions.sync_gamma_to_srgb(&mut encoder);
+                                gamma_dirty = false;
+                            }
+                            if let Some(source) = copy_source() {
+                                let destination = &self
+                                    .textures
+                                    .get(BACKDROP_KEY)
+                                    .context("backdrop texture")?
+                                    .texture;
+                                let (origin, extent) = copy_bounds(&source, destination);
+                                // Look ahead across consecutive disjoint fallback `fs_stored`
+                                // draws on the same target so they share one scoped copy
+                                // and one render pass.
+                                let mut copy_rect = rect;
+                                for next_draw in &draws[draw_idx + 1..] {
+                                    if next_draw.range.is_empty()
+                                        || next_draw.feedback_source.is_some()
+                                        || matches!(next_draw.coverage, C::Reset { .. })
+                                        || next_draw.key == BACKDROP_KEY
+                                        || backdrop_mips::is_key(&next_draw.key)
+                                        || draw_owner(next_draw) != cur_owner
+                                    {
+                                        break;
+                                    }
+                                    let next_fallback =
+                                        matches!(next_draw.blend, Blend::StoredByte { .. })
+                                            && draw_uses_gamma_hw(
+                                                next_draw,
+                                                frame_alpha_always_opaque,
+                                            )
+                                            .is_none();
+                                    if !next_fallback {
+                                        break;
+                                    }
+                                    let next_scissor =
+                                        draw_scissor(next_draw, draw_canvas, draw_size, draw_vp);
+                                    if next_scissor[2] <= next_scissor[0]
+                                        || next_scissor[3] <= next_scissor[1]
+                                    {
+                                        continue;
+                                    }
+                                    let Some(next_rect) = draw_backdrop_rect(
+                                        &vertices,
+                                        next_draw.range.clone(),
+                                        draw_vp,
+                                        next_scissor,
+                                        origin,
+                                        extent,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if rect_intersects(copy_rect, next_rect) {
+                                        break;
+                                    }
+                                    copy_rect = rect_union(copy_rect, next_rect);
+                                }
+                                let cw = copy_rect[2] - copy_rect[0];
+                                let ch = copy_rect[3] - copy_rect[1];
+                                if cw > 0 && ch > 0 {
+                                    encoder.copy_texture_to_texture(
+                                        wgpu::TexelCopyTextureInfo {
+                                            texture: &source,
+                                            mip_level: 0,
+                                            origin: wgpu::Origin3d {
+                                                x: origin[0] + copy_rect[0],
+                                                y: origin[1] + copy_rect[1],
+                                                z: 0,
+                                            },
+                                            aspect: wgpu::TextureAspect::All,
+                                        },
+                                        wgpu::TexelCopyTextureInfo {
+                                            texture: destination,
+                                            mip_level: 0,
+                                            origin: wgpu::Origin3d {
+                                                x: copy_rect[0],
+                                                y: copy_rect[1],
+                                                z: 0,
+                                            },
+                                            aspect: wgpu::TextureAspect::All,
+                                        },
+                                        wgpu::Extent3d {
+                                            width: cw,
+                                            height: ch,
+                                            depth_or_array_layers: 1,
+                                        },
+                                    );
+                                    if backdrop_owner.as_ref() == Some(&cur_owner)
+                                        && backdrop_covered
+                                            .is_some_and(|c| rect_contains(c, copy_rect))
+                                        && backdrop_dirty
+                                            .is_none_or(|d| rect_contains(copy_rect, d))
+                                    {
+                                        backdrop_dirty = None;
+                                    } else {
+                                        backdrop_owner = Some(cur_owner.clone());
+                                        backdrop_covered = Some(copy_rect);
+                                        backdrop_dirty = None;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Draw lies completely outside the viewport/backdrop region.
+                        continue;
+                    }
+                }
+                let pass_target = if writing {
+                    PassTarget::Coverage(draw.owner)
+                } else if let Some((key, _, _)) = &draw.output {
+                    PassTarget::Output(key.clone())
+                } else if gamma_hw_mode.is_some() {
+                    PassTarget::FrameGamma
+                } else {
+                    PassTarget::FrameSrgb
+                };
+                let target_key = (pass_target.clone(), draw.depth.is_some());
+                if open.as_ref().is_none_or(|(key, _)| *key != target_key) {
+                    drop(open.take());
+                    let (view, color_load) = match &pass_target {
+                        PassTarget::Coverage(owner) => {
+                            (&self.coverage_planes[owner].view, wgpu::LoadOp::Load)
+                        }
+                        PassTarget::Output(key) => {
+                            (&self.textures[key].view, wgpu::LoadOp::Load)
+                        }
+                        PassTarget::FrameGamma => {
+                            if needs_gamma_buf {
+                                let load = if srgb_dirty {
+                                    self.transitions.sync_srgb_to_gamma(&mut encoder);
+                                    srgb_dirty = false;
+                                    gamma_initialized = true;
+                                    wgpu::LoadOp::Load
+                                } else if !gamma_initialized {
+                                    gamma_initialized = true;
+                                    wgpu::LoadOp::Clear(raw_clear)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                };
+                                (
+                                    self.transitions
+                                        .gamma_compose_view()
+                                        .context("gamma compose view")?,
+                                    load,
+                                )
+                            } else {
+                                (
+                                    self.transitions
+                                        .composing_raw_view()
+                                        .context("composing raw view")?,
+                                    wgpu::LoadOp::Load,
+                                )
+                            }
+                        }
+                        PassTarget::FrameSrgb => {
+                            if gamma_dirty {
+                                self.transitions.sync_gamma_to_srgb(&mut encoder);
+                                gamma_dirty = false;
+                            }
+                            (frame_view, wgpu::LoadOp::Load)
+                        }
+                    };
+                    let depth_attachment = if target_key.1 {
+                        let load = if depth_cleared {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(1.)
+                        };
+                        depth_cleared = true;
+                        Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: layer_depth.as_ref().context("layer depth buffer")?,
+                            depth_ops: Some(wgpu::Operations {
+                                load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut pass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ordered 2D draws"),
+                            multiview_mask: None,
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: color_load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: depth_attachment,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        })
+                        .forget_lifetime();
+                    pass.set_viewport(draw_vp.x, draw_vp.y, draw_vp.width, draw_vp.height, 0., 1.);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    open = Some((target_key, pass));
+                }
+                let pass = &mut open.as_mut().context("ordered 2D pass")?.1;
+                pass.set_scissor_rect(x, y, right - x, bottom - y);
+                if let Some(index) = draw.program {
+                    #[cfg(feature = "full-renderer")]
+                    {
+                        let (pipeline, image, params, varyings) =
+                            self.programs.pipeline(index).context("layer program draw")?;
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, image, &[]);
+                        pass.set_bind_group(1, &self.programs.empty, &[]);
+                        pass.set_bind_group(2, &self.programs.empty, &[]);
+                        pass.set_bind_group(3, params, &[]);
+                        if let Some(varyings) = varyings {
+                            // The varyings buffer starts at this draw's first vertex.
+                            let stride = std::mem::size_of::<clip_sampling::LayerVertex>() as u64;
+                            pass.set_vertex_buffer(
+                                0,
+                                buffer.slice(u64::from(draw.range.start) * stride..),
+                            );
+                            pass.set_vertex_buffer(1, varyings.slice(..));
+                            pass.draw(0..draw.range.len() as u32, 0..1);
+                            pass.set_vertex_buffer(0, buffer.slice(..));
+                        } else {
+                            pass.draw(draw.range.clone(), 0..1);
+                        }
+                        if pass_target == PassTarget::FrameSrgb && needs_gamma_buf {
+                            srgb_dirty = true;
+                        }
+                        if backdrop_owner.as_ref() == Some(&cur_owner) {
+                            backdrop_dirty = match (backdrop_dirty, draw_rect) {
+                                (Some(d), Some(r)) => Some(rect_union(d, r)),
+                                (None, Some(r)) => Some(r),
+                                (_, None) => backdrop_covered,
+                            };
+                        }
+                        continue;
+                    }
+                    #[cfg(not(feature = "full-renderer"))]
+                    {
+                        let _ = index;
+                        anyhow::bail!("layer shader programs disabled in this build");
+                    }
+                }
+                let filtered = draw.filter.is_some()
+                    || draw.rgba_contribution
                     || matches!(draw.blend, Blend::StoredByte { .. });
-                pass.set_pipeline(self.draw_pipelines.quads.get(
-                    draw.blend, filtered, draw.rgba_contribution,
-                ));
+                let pipeline = if let Some(hw_mode) = gamma_hw_mode {
+                    self.draw_pipelines.quads.get_stored_gamma(hw_mode)
+                } else {
+                    self.draw_pipelines
+                        .quads
+                        .get(draw.blend, filtered, draw.rgba_contribution)
+                };
+                pass.set_pipeline(pipeline);
                 if filtered {
                     let key = draw.filter.as_ref().context("missing layer filter record")?;
-                    pass.set_bind_group(1, self.filter_binds.get(key).context("filter bind group")?, &[]);
+                    pass.set_bind_group(
+                        1,
+                        self.filter_binds.get(key).context("filter bind group")?,
+                        &[],
+                    );
                 }
                 pass.set_bind_group(
                     0,
@@ -2520,14 +3412,45 @@ impl Renderer {
                     &[],
                 );
                 if filtered {
-                    let coverage=if !writing&&active.contains(&draw.owner){&self.coverage_planes[&draw.owner].bind}else{&self.draw_pipelines.coverage_white};
-                    pass.set_bind_group(2,coverage,&[]);
+                    let coverage = if !writing && active.contains(&draw.owner) {
+                        &self.coverage_planes[&draw.owner].bind
+                    } else {
+                        &self.draw_pipelines.coverage_white
+                    };
+                    pass.set_bind_group(2, coverage, &[]);
                 }
                 pass.draw(draw.range.clone(), 0..1);
+                if needs_gamma_buf {
+                    match pass_target {
+                        PassTarget::FrameGamma => gamma_dirty = true,
+                        PassTarget::FrameSrgb => srgb_dirty = true,
+                        _ => {}
+                    }
+                }
+                if backdrop_owner.as_ref() == Some(&cur_owner) {
+                    if let Some(r) = draw_rect {
+                        backdrop_dirty = Some(match backdrop_dirty {
+                            Some(d) => rect_union(d, r),
+                            None => r,
+                        });
+                    }
+                }
 
-                if backdrop&&draw.capture_after{open=None;capture(&mut encoder)?;}
+                if backdrop && draw.capture_after {
+                    open = None;
+                    capture_full(
+                        &mut encoder,
+                        &mut gamma_dirty,
+                        &mut backdrop_owner,
+                        &mut backdrop_covered,
+                        &mut backdrop_dirty,
+                    )?;
+                }
             }
             drop(open);
+            if gamma_dirty {
+                self.transitions.sync_gamma_to_srgb(&mut encoder);
+            }
         }
         if !self.flushing_target_writes { self.transitions.finish(
             &self.gpu.device,
@@ -2542,11 +3465,13 @@ impl Renderer {
             if let Some((key,_,revision)) = &draw.output { self.target_write_revisions.insert(key.clone(),*revision); }
         }
         self.gpu_timings.submitted(&self.gpu, gpu_sample);
+        #[cfg(feature = "full-renderer")]
         if !self.flushing_target_writes && self.path == RenderingPath::HardwareRaytrace && !pbr_active {
             if let Some(rt) = &mut self.hardware_rt {
                 rt.mark_submitted();
             }
         }
+        #[cfg(feature = "full-renderer")]
         if pbr_active {
             if let Some(p) = &mut self.pbr {
                 p.after_submit()?;
@@ -2608,6 +3533,7 @@ impl Renderer {
         });
         let view = texture.create_view(&Default::default());
         // TAA needs history: a still capture accumulates jittered frames.
+        #[cfg(feature = "full-renderer")]
         let passes = if self.movie_capture && self.movie_warmed {
             1
         } else {
@@ -2616,7 +3542,12 @@ impl Renderer {
                 .filter(|p| p.active())
                 .map_or(1, |p| p.warmup_frames())
         };
-        self.movie_warmed = self.pbr.as_ref().is_some_and(|p| p.active());
+        #[cfg(feature = "full-renderer")]
+        {
+            self.movie_warmed = self.pbr.as_ref().is_some_and(|p| p.active());
+        }
+        #[cfg(not(feature = "full-renderer"))]
+        let passes = 1usize;
         for _ in 0..passes {
             self.render(
                 scene,
@@ -2633,7 +3564,7 @@ impl Renderer {
     }
     /// Render an isolated World view. Its color/depth and animation history are independent
     /// of the main camera. The returned reader holds the GPU target until its worker fence.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "full-renderer", not(target_arch = "wasm32")))]
     pub fn world_photo(
         &self,
         scene: crysirror_scene::view::PbrScene,
@@ -2705,6 +3636,7 @@ impl Renderer {
     }
 }
 
+#[cfg(feature = "full-renderer")]
 pub mod effect;
 
 
@@ -2735,6 +3667,332 @@ fn fit_raster_canvas(canvas: [u32;2], limit: [u32;2]) -> [u32;2] {
     }
 }
 
+/// Conservative check whether a blend mode preserves opaque (`alpha == 1.0`)
+/// destination pixels when composited onto an already-opaque target.
+fn blend_preserves_opaque_alpha(blend: Blend) -> bool {
+    use crysirror_image::rgb_lut::ConstantByteBlend as M;
+    match blend {
+        Blend::Normal
+        | Blend::Add
+        | Blend::Subtract
+        | Blend::Multiply
+        | Blend::Screen
+        | Blend::Atop
+        | Blend::AtopMultiply
+        | Blend::AtopScreen
+        | Blend::AtopCopy
+        | Blend::SourceOver
+        | Blend::Opaque => true,
+        Blend::StoredByte {
+            force_output_opaque: true,
+            ..
+        } => true,
+        Blend::StoredByte {
+            mode: M::Scalar256 | M::Table { alpha_channel: false, .. },
+            force_output_opaque: false,
+            ..
+        } => false,
+        Blend::StoredByte { .. } => true,
+        Blend::Modulate
+        | Blend::InverseDestination
+        | Blend::ModulateAdd
+        | Blend::DestinationIn
+        | Blend::DestinationOut => false,
+    }
+}
+
+fn primitive_preserves_opaque_alpha(p: &Primitive) -> bool {
+    if p.output.is_some() || p.coverage != crysirror_scene::layer::coverage::Operation::None {
+        return true;
+    }
+    if p.filter.as_ref().is_some_and(|f| {
+        f.program.is_some() || f.stencil.as_ref().is_some_and(|s| s.rgba)
+    }) {
+        return false;
+    }
+    if let Paint::ProjectedMesh { frame, .. } = &p.paint {
+        return frame.parts.iter().all(|part| {
+            part.program.is_none() && blend_preserves_opaque_alpha(part.blend.unwrap_or(p.blend))
+        });
+    }
+    blend_preserves_opaque_alpha(p.blend)
+}
+
+#[inline]
+fn rect_contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
+    outer[0] <= inner[0]
+        && outer[1] <= inner[1]
+        && outer[2] >= inner[2]
+        && outer[3] >= inner[3]
+}
+
+#[inline]
+fn rect_intersects(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+#[inline]
+fn rect_union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Screen-space bounding box of `vertices[range]` in backdrop-local pixel
+/// coordinates (`[x0, y0, x1, y1]`), intersected with `scissor` and clamped to
+/// `[0..extent[0], 0..extent[1]]`. Returns `None` if empty.
+fn draw_backdrop_rect(
+    vertices: &[clip_sampling::LayerVertex],
+    range: Range<u32>,
+    draw_vp: Viewport,
+    scissor: [u32; 4],
+    origin: [u32; 2],
+    extent: [u32; 2],
+) -> Option<[u32; 4]> {
+    if extent[0] == 0 || extent[1] == 0 || scissor[2] <= scissor[0] || scissor[3] <= scissor[1] {
+        return None;
+    }
+    let slice = vertices.get(range.start as usize..range.end as usize)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut conservative = false;
+    for v in slice {
+        let w = v.position[3];
+        if !w.is_finite() || w <= 1e-6 {
+            conservative = true;
+            break;
+        }
+        let ndc_x = v.position[0] / w;
+        let ndc_y = v.position[1] / w;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            conservative = true;
+            break;
+        }
+        let px = draw_vp.x + (ndc_x * 0.5 + 0.5) * draw_vp.width;
+        let py = draw_vp.y + (0.5 - ndc_y * 0.5) * draw_vp.height;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let (sx0, sy0, sx1, sy1) = if conservative {
+        (scissor[0], scissor[1], scissor[2], scissor[3])
+    } else {
+        let vx0 = (min_x.floor() - 1.0).max(0.0) as u32;
+        let vy0 = (min_y.floor() - 1.0).max(0.0) as u32;
+        let vx1 = (max_x.ceil() + 1.0).max(0.0) as u32;
+        let vy1 = (max_y.ceil() + 1.0).max(0.0) as u32;
+        (
+            vx0.max(scissor[0]),
+            vy0.max(scissor[1]),
+            vx1.min(scissor[2]),
+            vy1.min(scissor[3]),
+        )
+    };
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    let bx0 = sx0.saturating_sub(origin[0]).min(extent[0]);
+    let by0 = sy0.saturating_sub(origin[1]).min(extent[1]);
+    let bx1 = sx1.saturating_sub(origin[0]).min(extent[0]);
+    let by1 = sy1.saturating_sub(origin[1]).min(extent[1]);
+    (bx1 > bx0 && by1 > by0).then_some([bx0, by0, bx1, by1])
+}
+
+/// Merge adjacent draws with identical pipeline/bindings/scissor/target into
+/// one `draw()` call whenever they do not require an intermediate backdrop
+/// readback (either ordinary fixed-function blends or hardware gamma `StoredByte`).
+fn coalesce_draws(
+    draws: Vec<Draw>,
+    flushing_target_writes: bool,
+    frame_alpha_always_opaque: bool,
+) -> Vec<Draw> {
+    use crysirror_scene::layer::coverage::Operation as C;
+    let can_batch = |d: &Draw| -> bool {
+        if d.range.is_empty()
+            || d.feedback_source.is_some()
+            || d.program.is_some()
+            || d.capture_after
+            || matches!(d.coverage, C::Reset { .. })
+            || d.key == BACKDROP_KEY
+            || backdrop_mips::is_key(&d.key)
+        {
+            return false;
+        }
+        if matches!(d.blend, Blend::StoredByte { .. }) {
+            !flushing_target_writes
+                && d.output.is_none()
+                && d.coverage == C::None
+                && d.depth.is_none()
+                && !d.rgba_contribution
+                && stored_blend::gamma_hw_blend(d.blend, frame_alpha_always_opaque).is_some()
+        } else {
+            true
+        }
+    };
+    let mut merged: Vec<Draw> = Vec::with_capacity(draws.len());
+    for draw in draws {
+        if let Some(prev) = merged.last_mut() {
+            if can_batch(prev)
+                && can_batch(&draw)
+                && prev.range.end == draw.range.start
+                && prev.output == draw.output
+                && prev.owner == draw.owner
+                && prev.coverage == draw.coverage
+                && prev.depth == draw.depth
+                && prev.rgba_contribution == draw.rgba_contribution
+                && prev.key == draw.key
+                && prev.blend == draw.blend
+                && prev.filter == draw.filter
+                && prev.clip == draw.clip
+            {
+                prev.range.end = draw.range.end;
+                continue;
+            }
+        }
+        merged.push(draw);
+    }
+    merged
+}
+
+#[cfg(test)]
+#[test]
+fn gamma_hw_blend_selects_hardware_modes_and_falls_back_on_exotic_or_transparent_opaque_targets() {
+    use crysirror_image::rgb_lut::ConstantByteBlend as M;
+    use stored_blend::{GammaHwBlend as G, gamma_hw_blend};
+    for (mode, expected) in [
+        (M::Normal, G::Normal),
+        (M::Screen, G::Screen),
+        (M::Multiply, G::Multiply),
+        (M::Lighten, G::Lighten),
+        (M::Darken, G::Darken),
+        (M::Add, G::Add),
+        (M::Subtract, G::Subtract),
+        (M::LinearBurn, G::LinearBurn),
+    ] {
+        assert_eq!(
+            gamma_hw_blend(
+                Blend::StoredByte {
+                    mode,
+                    force_source_opaque: false,
+                    force_output_opaque: true,
+                },
+                true,
+            ),
+            Some(expected)
+        );
+        // Transparent target with `force_output_opaque: true` must fall back to
+        // `fs_stored` so alpha is forced to 1.0 (e.g. Paint::Snapshot).
+        assert_eq!(
+            gamma_hw_blend(
+                Blend::StoredByte {
+                    mode,
+                    force_source_opaque: false,
+                    force_output_opaque: true,
+                },
+                false,
+            ),
+            None
+        );
+    }
+    // Exotic modes always fall back to `fs_stored`.
+    for mode in [
+        M::Overlay,
+        M::HardLight,
+        M::Difference,
+        M::Exclusion,
+        M::LinearLight,
+        M::PinLight,
+        M::Scalar256,
+        M::AlphaOver255,
+    ] {
+        assert_eq!(
+            gamma_hw_blend(
+                Blend::StoredByte {
+                    mode,
+                    force_source_opaque: false,
+                    force_output_opaque: false,
+                },
+                true,
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn coalesce_draws_batches_hardware_stored_byte_but_preserves_exotic_boundaries() {
+    use crysirror_image::rgb_lut::ConstantByteBlend as M;
+    use crysirror_scene::layer::coverage::Operation as C;
+    let make = |range: Range<u32>, mode: M| Draw {
+        rgba_contribution: false,
+        output: None,
+        feedback_source: None,
+        owner: 1,
+        coverage: C::None,
+        key: "image:snow".into(),
+        range,
+        clip: None,
+        blend: Blend::StoredByte {
+            mode,
+            force_source_opaque: false,
+            force_output_opaque: true,
+        },
+        capture_after: false,
+        filter: Some(("solid:white".into(), "curve:identity".into())),
+        program: None,
+        depth: None,
+    };
+    let merged = coalesce_draws(
+        vec![
+            make(0..6, M::Normal),
+            make(6..12, M::Normal),
+            make(12..18, M::Normal),
+            make(18..24, M::Overlay),
+            make(24..30, M::Overlay),
+        ],
+        false,
+        true,
+    );
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].range, 0..18);
+    assert_eq!(merged[1].range, 18..24);
+    assert_eq!(merged[2].range, 24..30);
+    // When target alpha is not opaque (`Paint::Snapshot`), `force_output_opaque`
+    // draws fall back to `fs_stored` and are not coalesced.
+    let unmerged = coalesce_draws(vec![make(0..6, M::Normal), make(6..12, M::Normal)], false, false);
+    assert_eq!(unmerged.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn draw_backdrop_rect_clips_disjoint_quads_accurately() {
+    let vp = Viewport::with_mode(
+        [1280, 720],
+        [1280, 720],
+        crysirror_core::service::PresentationScale::default(),
+    );
+    let left_prim = rectangle(1, 1, 0, [10.0, 20.0, 100.0, 50.0], Paint::Solid { color: [255; 4] }, None, [0, 0]);
+    let right_prim = rectangle(1, 2, 0, [500.0, 400.0, 80.0, 60.0], Paint::Solid { color: [255; 4] }, None, [0, 0]);
+    let mut verts = Vec::new();
+    verts.extend_from_slice(&clip_sampling::quad(&left_prim, [1280, 720], [255; 4]));
+    verts.extend_from_slice(&clip_sampling::quad(&right_prim, [1280, 720], [255; 4]));
+    let a = draw_backdrop_rect(&verts, 0..6, vp, [0, 0, 1280, 720], [0, 0], [1280, 720]).unwrap();
+    let b = draw_backdrop_rect(&verts, 6..12, vp, [0, 0, 1280, 720], [0, 0], [1280, 720]).unwrap();
+    assert!(!rect_intersects(a, b));
+    assert!(rect_contains(a, [10, 20, 110, 70]));
+    assert!(rect_contains(b, [500, 400, 580, 460]));
+}
+
 #[cfg(test)]
 #[test]
 fn low_memory_internal_raster_preserves_aspect_and_does_not_upscale() {
@@ -2742,4 +4000,49 @@ fn low_memory_internal_raster_preserves_aspect_and_does_not_upscale() {
     assert_eq!(fit_raster_canvas([1600,1200],[1280,720]),[960,720]);
     assert_eq!(fit_raster_canvas([1080,1920],[1280,720]),[405,720]);
     assert_eq!(fit_raster_canvas([640,480],[1280,720]),[640,480]);
+}
+
+#[cfg(test)]
+#[test]
+fn filter_records_deduplicate_identical_entries_while_preserving_slot_zero() {
+    let sentinel = FilterGpu {
+        a: [0.; 4],
+        b: [0.; 4],
+        c: [0.; 4],
+        d: [0.; 4],
+        e: [0.; 4],
+        f: [0.2989, 0.5886, 0.1145, 0.],
+        g: [0.; 4],
+        h: [1.; 4],
+        i: [0.; 4],
+    };
+    let mut table = FilterRecords::new(sentinel);
+    let mut normal_stored = sentinel;
+    normal_stored.i[0] = 1.0;
+    let mut screen_stored = sentinel;
+    screen_stored.i[0] = 2.0;
+
+    // 250 identical particle draws collapse to 1 unique slot, leaving room for Screen.
+    let first = table.push(normal_stored);
+    assert_eq!(first, 1.0);
+    for _ in 0..250 {
+        assert_eq!(table.push(normal_stored), 1.0);
+    }
+    assert_eq!(table.push(screen_stored), 2.0);
+    assert_eq!(table.len(), 3);
+    // Neutral sentinel is not deduplicated against slot 0 so active draws stay >= 1.
+    assert_eq!(table.push(sentinel), 3.0);
+    assert_eq!(table.push(sentinel), 3.0);
+}
+
+#[cfg(test)]
+#[test]
+fn gamma_hw_blend_all_covers_every_slot_uniquely() {
+    let mut seen = [false; stored_blend::GammaHwBlend::COUNT];
+    for mode in stored_blend::GammaHwBlend::ALL {
+        let idx = mode.index();
+        assert!(!seen[idx], "duplicate GammaHwBlend index {idx}");
+        seen[idx] = true;
+    }
+    assert!(seen.into_iter().all(|v| v));
 }

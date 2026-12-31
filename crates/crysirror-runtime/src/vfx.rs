@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Owner publication of worker-owned VFX simulation and bounded GPU timelines.
 //! No window/device pointers, renderer callbacks or VM-specific algorithms.
+#[cfg(feature = "vfx")]
+mod imp {
 use anyhow::{ensure, Context, Result};
 use crysirror_core::state::ClientId;
 use crysirror_scene::{
@@ -1001,3 +1003,105 @@ mod desktop_admission {
         }
     }
 }
+}
+
+#[cfg(feature = "vfx")]
+pub use imp::*;
+
+#[cfg(not(feature = "vfx"))]
+mod stub {
+    use anyhow::Result;
+    use crysirror_scene::{components::EmitterSpec, world::World};
+    use crysirror_tasks::TaskPool;
+    use crysirror_vfx::{FrameSnapshot, ParticleEvent, SystemSpec};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+
+    pub fn lower_legacy(_s: &EmitterSpec) -> Result<SystemSpec> {
+        anyhow::bail!("VFX simulation is disabled in this slim build")
+    }
+
+    #[derive(Default)]
+    pub struct VfxRuntime {
+        epoch: u64,
+        empty: Arc<FrameSnapshot>,
+        visible: Arc<BTreeSet<u64>>,
+    }
+
+    impl VfxRuntime {
+        pub(crate) fn visit_image_dependencies(
+            &self,
+            _visitor: &mut dyn FnMut(crysirror_core::state::ClientId, &str),
+        ) {
+        }
+
+        pub fn sequence_receipts(
+            &self,
+            _world: &World,
+        ) -> Result<BTreeMap<(u32, u32), serde_json::Value>> {
+            Ok(BTreeMap::new())
+        }
+
+        pub fn has_sequence_state(&self, _world: &World) -> bool {
+            false
+        }
+
+        pub fn has_screen_state(&self, _world: &World) -> bool {
+            false
+        }
+
+        pub fn publish_screen(
+            &mut self,
+            _layers: &mut crysirror_scene::layer::LayerSystem,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        pub fn epoch(&self) -> u64 {
+            self.epoch
+        }
+
+        pub fn reset(&mut self, _now_ms: u64) {
+            self.epoch = self.epoch.saturating_add(1);
+        }
+
+        pub fn set_offline_cpu_fences(&mut self, _enabled: bool) {}
+
+        pub fn update(&mut self, _world: &World, _now_ms: u64, _pool: &TaskPool) -> Result<()> {
+            Ok(())
+        }
+
+        pub fn finish_offline(
+            &mut self,
+            _world: &World,
+            _now_ms: u64,
+            _pool: &TaskPool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        pub fn frame(&self) -> Arc<FrameSnapshot> {
+            self.empty.clone()
+        }
+
+        pub fn visible_systems(&self) -> Arc<BTreeSet<u64>> {
+            self.visible.clone()
+        }
+
+        pub fn inspect(&self, _client: Option<u32>) -> serde_json::Value {
+            serde_json::json!({
+                "epoch": self.epoch,
+                "disabled": true,
+            })
+        }
+
+        pub fn drain_events(&mut self, _client: u32) -> Vec<ParticleEvent> {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(feature = "vfx"))]
+pub use stub::*;

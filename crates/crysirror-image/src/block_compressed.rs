@@ -74,6 +74,7 @@ fn decode_bc2(data: &[u8], w: usize, h: usize, out: &mut [u32]) {
 
 /// Decode straight into the output rows. Adjacent tiles in an atlas often share
 /// all sixteen encoded bytes. Only an all-zero RGBA tile can skip the row writes.
+#[cfg(feature = "full-image")]
 fn decode_bc3_rgba(width: usize, height: usize, data: &[u8]) -> Vec<u8> {
     let stride = width * 4;
     let blocks_per_row = width.div_ceil(4);
@@ -116,19 +117,30 @@ pub fn decode(kind: Block, width: u32, height: u32, data: &[u8]) -> Result<Image
     let (w, h) = (width as usize, height as usize);
     let data = &data[..need];
     let decode_bgra: fn(&[u8], usize, usize, &mut [u32]) -> Result<(), &'static str> = match kind {
-        Block::Bc1 => texture2ddecoder::decode_bc1,
         Block::Bc2 => |data, w, h, out| {
             decode_bc2(data, w, h, out);
             Ok(())
         },
+        #[cfg(feature = "full-image")]
         Block::Bc3 => return Ok(ImageSurface { width, height, rgba: decode_bc3_rgba(w, h, data) }),
+        #[cfg(feature = "full-image")]
+        Block::Bc1 => texture2ddecoder::decode_bc1,
+        #[cfg(feature = "full-image")]
         Block::Bc4 => texture2ddecoder::decode_bc4,
+        #[cfg(feature = "full-image")]
         Block::Bc5 => texture2ddecoder::decode_bc5,
+        #[cfg(feature = "full-image")]
         Block::Bc6hUnsigned => texture2ddecoder::decode_bc6_unsigned,
+        #[cfg(feature = "full-image")]
         Block::Bc7 => texture2ddecoder::decode_bc7,
+        #[cfg(feature = "full-image")]
         Block::Pvrtc2 => texture2ddecoder::decode_pvrtc_2bpp,
+        #[cfg(feature = "full-image")]
         Block::Pvrtc4 => texture2ddecoder::decode_pvrtc_4bpp,
+        #[cfg(feature = "full-image")]
         Block::Etc1 => texture2ddecoder::decode_etc1,
+        #[cfg(not(feature = "full-image"))]
+        _ => anyhow::bail!("{kind:?} block-compressed decode is disabled in this build"),
     };
     let mut out = vec![0u32; pixels];
     decode_bgra(data, w, h, &mut out).map_err(|e| anyhow::anyhow!("{kind:?} decode: {e}"))?;

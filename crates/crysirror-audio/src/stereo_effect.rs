@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Streaming portable chorus/late reverb; bounded history, no song buffering.
 use anyhow::Result;
-use crysirror_acoustics::reverb::{LateReverb, ReverbSpec};
+use crate::acoustics::reverb::{LateReverb, ReverbSpec};
 use crysirror_core::service::StereoEffectSpec;
 
 pub(crate) enum Effect {

@@ -1,4 +1,14 @@
 //! Incremental ASF/WMV services over caller-owned readers. No VM, path or device.
+pub struct AudioChunk {
+    pub pts_ms: i64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+#[cfg(feature = "wmv")]
+mod imp {
+use super::AudioChunk;
 use crate::mpeg::{DecodeStats, VideoFrame};
 use anyhow::{Context, Result, ensure};
 use std::io::{Read, Seek, SeekFrom};
@@ -107,12 +117,6 @@ pub fn decode_video_with_metadata<R: Read + Seek>(
     Ok(stats)
 }
 
-pub struct AudioChunk {
-    pub pts_ms: i64,
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub samples: Vec<f32>,
-}
 pub fn decode_audio<R: Read + Seek>(
     mut reader: R,
     mut cancelled: impl FnMut() -> bool,
@@ -173,3 +177,6 @@ pub fn decode_audio<R: Read + Seek>(
     }
     Ok(stats)
 }
+}
+#[cfg(feature = "wmv")]
+pub use imp::*;

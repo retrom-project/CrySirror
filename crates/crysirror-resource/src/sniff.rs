@@ -12,15 +12,14 @@
 
 use anyhow::{Context, Result, ensure};
 use crysirror_core::service::AssetReader;
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita"))))]
 use pure_magic::MagicDb;
-#[cfg(any(target_os = "horizon", target_os = "vita"))]
-/// Console targets cannot link the embedded rule database; a reduced
-/// built-in signature table identifies the common container/media types
-/// that detection records as evidence.
+#[cfg(not(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita")))))]
+/// Targets without the embedded rule database use a reduced built-in signature
+/// table identifying common container/media types that detection records as evidence.
 #[derive(Debug)]
 pub struct MagicDb;
-#[cfg(any(target_os = "horizon", target_os = "vita"))]
+#[cfg(not(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita")))))]
 const CONSOLE_SIGNATURES: &[(&[u8], usize, &str, &str)] = &[
     (b"\x89PNG\r\n\x1a\n", 0, "image/png", "PNG image data"),
     (b"\xff\xd8\xff", 0, "image/jpeg", "JPEG image data"),
@@ -87,12 +86,12 @@ impl std::fmt::Debug for FileDetector {
 // mutable singleton. No asset, VM, file or task handles enter this global cache.
 static DATABASE: OnceLock<std::result::Result<Arc<MagicDb>, String>> = OnceLock::new();
 
-#[cfg(any(target_os = "horizon", target_os = "vita"))]
+#[cfg(not(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita")))))]
 fn load_database() -> Result<Arc<MagicDb>> {
     Ok(Arc::new(MagicDb))
 }
 
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita"))))]
 fn load_database() -> Result<Arc<MagicDb>> {
     let mut db = magic_db::load().context("load embedded Rust magic database")?;
     db.verify().context("verify embedded Rust magic rules")?;
@@ -122,9 +121,9 @@ impl FileDetector {
 
     /// Number of loaded top-level rules (not a count of supported file formats).
     pub fn rule_count(&self) -> usize {
-        #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+        #[cfg(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita"))))]
         return self.db.rules().len();
-        #[cfg(any(target_os = "horizon", target_os = "vita"))]
+        #[cfg(not(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita")))))]
         return CONSOLE_SIGNATURES.len();
     }
 
@@ -162,7 +161,7 @@ impl FileDetector {
         if bytes.is_empty() {
             return Ok(None);
         }
-        #[cfg(any(target_os = "horizon", target_os = "vita"))]
+        #[cfg(not(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita")))))]
         {
             let _ = &self.db;
             for (magic, at, mime, description) in CONSOLE_SIGNATURES {
@@ -179,7 +178,7 @@ impl FileDetector {
             }
             Ok(None)
         }
-        #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+        #[cfg(all(feature = "magic-detect", not(any(target_os = "horizon", target_os = "vita"))))]
         {
             let identity = self
                 .db

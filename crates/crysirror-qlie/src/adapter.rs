@@ -61,6 +61,7 @@ mod sound_filters;
 mod sys_native;
 mod native_system_data;
 mod system_data;
+mod text_hook;
 mod theora_native;
 mod thread;
 mod visual;
@@ -118,7 +119,7 @@ struct Object {
     started: u64,
     offset: u64,
     children: Vec<u32>,
-    published_children: Vec<serde_json::Value>,
+    published_children: Vec<Option<crysirror_scene::layer::LayerSpec>>,
     ui_rect: Option<[f32; 4]>,
     channel: u32,
     gain: f32,
@@ -143,7 +144,7 @@ struct Object {
     hit_mask_bounds: Option<[f32; 4]>,
     /// Last layer spec the owning bar submitted for this part. `put` cancels
     /// motions, so an unchanged part must not be re-published every frame.
-    part_spec: Option<serde_json::Value>,
+    part_spec: Option<crysirror_scene::layer::LayerSpec>,
     /// Restored ABMP embedded-media clocks per image slot: (native sample
     /// ms, decoder clock ms). Consumed by the next decoder open so playback
     /// resumes the saved clock instead of restarting at zero.
@@ -155,6 +156,9 @@ struct Object {
     hit_mask_rebuild: Vec<String>,
     draw_images: BTreeMap<(usize, usize, usize), render::DrawImage>,
     button_state: (bool, bool, u32),
+    /// Last applied `(effective_locked, effective_checked)` flags for `btn`/`sbtn`
+    /// motion selection (`*OnLock` / `*OnCheck`) across `sys \lk`/`\lkc`/`\ckc`/`\p`.
+    button_flags: Option<(bool, bool)>,
     ui_registered: bool,
     layer_visible: Option<bool>,
     ui_visible: Option<bool>,
@@ -219,6 +223,8 @@ pub struct QlieVm {
     pool: TaskPool,
     boot: Option<Task<resources::Prepared>>,
     translation: crysirror_translation::qlie::Patch,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    text_hook_hits: u64,
     machine: Option<Machine>,
     text: BTreeMap<String, String>,
     objects: BTreeMap<String, Object>,
@@ -352,6 +358,8 @@ pub struct QlieVm {
     mosaic: Option<i32>,
     rule_preparation: rule_prepare::RulePreparation,
     colour_flash: bool,
+    /// Active when a label-less `"view"` host action toggled GameThread `sys \p` to `1`.
+    native_view_mode: bool,
 }
 fn valid_asset_catalog_mapping(logical: &str, actual: &str) -> Result<bool> {
     let canonical_actual = crate::program::canonical(actual)?;
@@ -410,6 +418,8 @@ impl QlieVm {
             pool: TaskPool::new("qlie-resource", 4, 32)?,
             boot: None,
             translation: Default::default(),
+            text_hook: None,
+            text_hook_hits: 0,
             machine: None,
             text: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -513,10 +523,29 @@ impl QlieVm {
             mosaic: None,
             rule_preparation: Default::default(),
             colour_flash: false,
+            native_view_mode: false,
         })
+    }
+    pub fn with_text_hook(
+        mut self,
+        text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    ) -> Self {
+        self.text_hook = text_hook;
+        self
     }
     fn submit(&mut self, h: &mut dyn HostServices, batch: serde_json::Value) -> Result<()> {
         h.submit_engine(self.client, 1, &serde_json::to_vec(&batch)?)?;
+        self.api_calls += 1;
+        Ok(())
+    }
+    fn submit_batch(
+        &mut self,
+        h: &mut dyn HostServices,
+        batch: crysirror_scene::ServiceBatch,
+    ) -> Result<()> {
+        if !h.submit_engine_typed(self.client, 1, &batch)? {
+            h.submit_engine(self.client, 1, &serde_json::to_vec(&batch)?)?;
+        }
         self.api_calls += 1;
         Ok(())
     }
@@ -671,6 +700,17 @@ impl QlieVm {
         Ok(true)
     }
     fn run(&mut self, h: &mut dyn HostServices, budget: u32) -> Result<VmYield> {
+        #[cfg(target_arch = "wasm32")]
+        let step_start = web_time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let browser_pump_budget = if self.boot.is_some()
+            || self.rebuild.is_some()
+            || self.frame_counter < 4
+        {
+            std::time::Duration::from_millis(12)
+        } else {
+            std::time::Duration::from_millis(6)
+        };
         if self.random.is_none() {
             use crysirror_core::service::{SessionSeedSource, SessionSeedState};
             if self.random_seed.is_none() {
@@ -750,7 +790,16 @@ impl QlieVm {
             // original `dat\l` instruction. Drive the rebuild queue here before
             // dispatching events or executing the resumed continuation.
             if self.rebuild.is_some() && m.thread_kind() == ThreadKind::Game {
-                if !self.poll_load_rebuild(h, &mut m)? {
+                loop {
+                    if self.poll_load_rebuild(h, &mut m)? {
+                        break;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if step_start.elapsed() < browser_pump_budget
+                        && crysirror_tasks::pump_browser_one()
+                    {
+                        continue;
+                    }
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
                 self.update_visuals(h)?;
@@ -765,6 +814,32 @@ impl QlieVm {
             if m.executed >= self.next_object_collection && m.object_types.len() > 256 {
                 self.collect_objects(h, &mut m)?;
                 self.next_object_collection = m.executed.saturating_add(16384);
+            }
+            // Native Delphi 6D52B0..6D5370: while label-less "view" mode holds
+            // GameThread `sys \p == 1`, hide z>=1000 UI objects and suppress
+            // script/dialogue progression until the next click or key exits view.
+            if self.native_view_mode
+                && self.host_thread == ThreadKind::Game
+                && self.sys_int(&Self::builtin("sys", ThreadKind::Game), "p", 0) == 1
+            {
+                use crysirror_core::service::buttons as B;
+                const EXIT_VIEW: u64 = B::MOUSE_LEFT
+                    | B::MOUSE_RIGHT
+                    | B::SPACE
+                    | B::ENTER
+                    | B::ESCAPE
+                    | B::ALT;
+                if self.input.buttons_pressed & EXIT_VIEW != 0 {
+                    if let Some(sys) =
+                        self.objects.get_mut(&Self::builtin("sys", ThreadKind::Game))
+                    {
+                        sys.properties.insert("p".into(), vec![Value::Int(0)]);
+                    }
+                    self.native_view_mode = false;
+                    self.block_input(h.now_ms(), 500);
+                    self.update_visuals(h)?;
+                }
+                return Ok(VmYield::WaitUntil(h.now_ms() + 1));
             }
             let system_button_pending = self.pending_system_button();
             let system_request_pending = self.system_request.is_some();
@@ -820,18 +895,29 @@ impl QlieVm {
                                     .map(Value::text)
                                     .unwrap_or_default()
                             });
+                        let action = strings
+                            .first()
+                            .map(Value::text)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let custom_lock_mask = if action == "custom" {
+                            o.properties
+                                .get("ui")
+                                .and_then(|v| v.first())
+                                .and_then(|v| v.integer().ok())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         Some(thread::Callback {
-                            action: strings
-                                .first()
-                                .map(Value::text)
-                                .unwrap_or_default()
-                                .to_ascii_lowercase(),
+                            action,
                             label,
                             file,
                             same_reader: strings
                                 .get(2)
                                 .map(Value::text)
                                 .is_some_and(|v| v.eq_ignore_ascii_case("self")),
+                            custom_lock_mask,
                         })
                     } else {
                         None
@@ -854,6 +940,7 @@ impl QlieVm {
                             label: event.first().map(Value::text).unwrap_or_default(),
                             file: event.get(1).map(Value::text).unwrap_or_default(),
                             same_reader: true,
+                            custom_lock_mask: 0,
                         })
                 };
                 if let Some(callback) = callback.filter(thread::Callback::has_entry) {
@@ -925,6 +1012,27 @@ impl QlieVm {
                     .native(h, &mut m, &ins)
                     .with_context(|| context.clone())?;
                 if !done {
+                    // On single-threaded cooperative wasm32, sequential asset
+                    // loads (`\l`, `\li`, `\flt`, rule/slot batches) otherwise
+                    // stall 2–3 rAF frames per file (2.5–4.5s for 50–98 loads on
+                    // config/save screens). Drain `self.pool` cooperatively
+                    // within an 8ms per-frame slice so screens open in ~100ms
+                    // without starving rAF or input.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let pool_wait = self.load.is_some()
+                            || self.image_job.is_some()
+                            || !self.image_batch.is_empty()
+                            || !self.slot_override_batch.is_empty()
+                            || self.filter_job.is_some()
+                            || self.rule_preparation.is_pending();
+                        if pool_wait
+                            && step_start.elapsed() < browser_pump_budget
+                            && crysirror_tasks::pump_browser_one()
+                        {
+                            continue;
+                        }
+                    }
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
                 if m.frame.path == before.0 && m.frame.pc == before.1 {
@@ -1077,6 +1185,7 @@ impl QlieVm {
             label,
             file,
             same_reader: true,
+            custom_lock_mask: 0,
         })
     }
     fn key_callback(&self, m: &Machine) -> Result<Option<thread::Callback>> {
@@ -1105,19 +1214,7 @@ impl QlieVm {
                 .map(Value::text)
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let lock = match action.as_str() {
-                "save" => 4,
-                "load" => 8,
-                "config" => 16,
-                "log" => 32,
-                "view" => 64,
-                "auto" => 128,
-                "skip" => 256,
-                "jump" => 512,
-                "menu" => 1024,
-                "reset" => 2048,
-                _ => 0,
-            };
+            let lock = thread::Callback::lock_mask_for(&action);
             if locks & lock != 0 {
                 continue;
             }
@@ -1149,6 +1246,7 @@ impl QlieVm {
                 label,
                 file,
                 same_reader,
+                custom_lock_mask: 0,
             };
             if callback.has_entry() {
                 return Ok(Some(callback));
@@ -1595,8 +1693,10 @@ impl QlieVm {
                 m.result_text(0, character.to_string());
             }
             "trim" => {
+                // Delphi SysUtils.Trim only strips ASCII control/space <= 0x20,
+                // preserving full-width ideographic spaces (U+3000) used for narration indents.
                 let text = m.eval(a.first().context("QLIE trim argument")?)?.text();
-                m.result_text(0, text.trim());
+                m.result_text(0, text.trim_matches(|c: char| c <= '\u{20}'));
             }
             "swap" => {
                 ensure!(a.len() == 2, "QLIE swap ABI");
@@ -1843,17 +1943,19 @@ impl VmAdapter for QlieVm {
                 "images":o.bundle.as_ref().map(|b|b.images.iter().map(|i|json!({
                     "slot":i.slot,"name":i.name,"native_name":i.metadata["native_name"]})).collect::<Vec<_>>())}))
             .collect::<Vec<_>>();
-        serde_json::to_vec(&json!({"vm":"qlie","thread":self.machine.as_ref().map(|m|m.thread_kind().native_name()),"source_thread":self.machine.as_ref().map(|m|m.source_thread_kind().native_name()),"game_paused":self.suspended_host.is_some(),"module":self.machine.as_ref().map(|m|&m.frame.path),"pc":self.machine.as_ref().map(|m|m.frame.pc),"line":self.machine.as_ref().and_then(|m|m.current().ok().flatten().map(|i|i.line)),"instructions":self.machine.as_ref().map(|m|m.executed),"call_depth":self.machine.as_ref().map(|m|m.stack.len()),"callers":self.machine.as_ref().map(|m|m.stack.iter().map(|f|json!({"module":f.path,"pc":f.pc,"line":m.programs.get(&f.path).and_then(|p|p.code.get(f.pc)).map(|i|i.line)})).collect::<Vec<_>>()),"objects":self.objects.len(),"visual_objects":messages,"unavailable_capabilities":self.unavailable,"engine_api_calls":self.api_calls,"interactive_objects":self.objects.iter().filter(|(_,o)|o.ui_registered&&o.visible).map(|(id,o)|json!({"id":id,"layer":o.layer,"asset":o.asset,"variables":self.machine.as_ref().map(|m|m.global_bindings().filter(|(_,v)|v.text()==*id).map(|(k,_)|k.clone()).collect::<Vec<_>>())})).collect::<Vec<_>>(),"error":self.error})).unwrap_or_default()
+        serde_json::to_vec(&json!({"vm":"qlie","thread":self.machine.as_ref().map(|m|m.thread_kind().native_name()),"source_thread":self.machine.as_ref().map(|m|m.source_thread_kind().native_name()),"game_paused":self.suspended_host.is_some(),"module":self.machine.as_ref().map(|m|&m.frame.path),"pc":self.machine.as_ref().map(|m|m.frame.pc),"line":self.machine.as_ref().and_then(|m|m.current().ok().flatten().map(|i|i.line)),"instructions":self.machine.as_ref().map(|m|m.executed),"call_depth":self.machine.as_ref().map(|m|m.stack.len()),"callers":self.machine.as_ref().map(|m|m.stack.iter().map(|f|json!({"module":f.path,"pc":f.pc,"line":m.programs.get(&f.path).and_then(|p|p.code.get(f.pc)).map(|i|i.line)})).collect::<Vec<_>>()),"objects":self.objects.len(),"visual_objects":messages,"unavailable_capabilities":self.unavailable,"engine_api_calls":self.api_calls,"interactive_objects":self.objects.iter().filter(|(_,o)|o.ui_registered&&o.visible).map(|(id,o)|json!({"id":id,"layer":o.layer,"asset":o.asset,"variables":self.machine.as_ref().map(|m|m.global_bindings().filter(|(_,v)|v.text()==*id).map(|(k,_)|k.clone()).collect::<Vec<_>>())})).collect::<Vec<_>>(),"text_hook_loaded":self.text_hook.is_some(),"text_hook_active":self.text_hook.as_ref().is_some_and(|h|h.is_active()),"text_hook_hits":self.text_hook_hits,"text_hook_font_priority":self.text_hook_font_priority(),"text_hook_ext_cjk":self.text_hook.as_ref().is_some_and(|h|h.needs_ext_cjk()),"error":self.error})).unwrap_or_default()
     }
 }
-struct Factory;
+struct Factory {
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+}
 impl VmFactory for Factory {
     fn create(&self, client: ClientId, spec: &ClientSpec) -> Result<Box<dyn VmAdapter>> {
         ensure!(spec.program.is_empty(), "QLIE requires original scripts");
-        Ok(Box::new(QlieVm::new(
-            client,
-            serde_json::from_value(spec.config.clone())?,
-        )?))
+        Ok(Box::new(
+            QlieVm::new(client, serde_json::from_value(spec.config.clone())?)?
+                .with_text_hook(self.text_hook.clone()),
+        ))
     }
 }
 const FMT_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -2085,7 +2187,13 @@ fn dispatch_slot_open(button_due: bool, frame_event_ran_this_ms: bool) -> bool {
     button_due || !frame_event_ran_this_ms
 }
 pub fn register(registry: &mut AdapterRegistry) -> Result<()> {
-    registry.register("qlie", Arc::new(Factory))
+    register_with_text_hook(registry, None)
+}
+pub fn register_with_text_hook(
+    registry: &mut AdapterRegistry,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+) -> Result<()> {
+    registry.register("qlie", Arc::new(Factory { text_hook }))
 }
 
 /// Visual clock after restore: animation time resumes from the saved instant

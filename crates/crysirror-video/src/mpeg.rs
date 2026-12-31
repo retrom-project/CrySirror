@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Incremental MPEG CPU services. Callers own readers, cancellation, queues,
 //! playback clocks and native policy. No VM, filesystem path or device is held.
+#[cfg(feature = "mpeg")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "mpeg")]
 use na_mpeg2_decoder::{Ac3AudioDecoder, Demuxer, MpaAudioDecoder, StreamType};
+#[cfg(feature = "mpeg")]
 use std::io::{Read, Seek, SeekFrom};
 pub const CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -26,6 +29,9 @@ pub struct DecodeStats {
     pub outputs: u64,
     pub cancelled: bool,
 }
+#[cfg(feature = "mpeg")]
+mod imp {
+use super::*;
 /// Sequence metadata read through the caller's seekable capability. Cursor
 /// position is restored; absence of a header is distinct from a read failure.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -367,3 +373,6 @@ mod tests {
         assert!(lpcm(&bytes, 0).is_err());
     }
 }
+}
+#[cfg(feature = "mpeg")]
+pub use imp::*;

@@ -26,8 +26,16 @@ pub(crate) fn begin(
         .spawn(move |cancel| {
             let _scratch = scratch;
             cancel.check()?;
-            let image = crysirror_image::vector_scene::render(&spec, &|| cancel.check())?;
-            resource_from_surface(owner, image, output, &|| cancel.check())
+            #[cfg(feature = "full-runtime")]
+            {
+                let image = crysirror_image::vector_scene::render(&spec, &|| cancel.check())?;
+                resource_from_surface(owner, image, output, &|| cancel.check())
+            }
+            #[cfg(not(feature = "full-runtime"))]
+            {
+                let _ = (owner, spec, output);
+                anyhow::bail!("vector scene rendering disabled in this build")
+            }
         })
         .map_err(|e| Error::Io(e.to_string()))?;
     Ok(Box::new(Job {

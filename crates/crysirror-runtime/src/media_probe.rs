@@ -12,7 +12,16 @@ use crysirror_core::{
     Error,
 };
 use crysirror_tasks::{Cancellation, Task, TaskPool};
-use crysirror_video::{amv, asf, avi, cmv, flv, imoavi, mgv, isobmff, mpeg, theora, webm};
+#[cfg(feature = "video-extra")]
+use crysirror_video::{amv, avi, cmv, flv, isobmff, webm};
+#[cfg(feature = "video-wmv")]
+use crysirror_video::asf;
+#[cfg(feature = "video-imoavi")]
+use crysirror_video::imoavi;
+#[cfg(feature = "video-theora")]
+use crysirror_video::{mgv, theora};
+#[cfg(feature = "video-mpeg")]
+use crysirror_video::mpeg;
 use std::{
     cell::Cell,
     io::{Read, Seek, SeekFrom},
@@ -86,7 +95,7 @@ impl MediaProbe for Job {
 /// The validated header of the media in `reader`: container, decoder,
 /// size, frame duration and audio presence.
 fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation) -> anyhow::Result<MediaProbeInfo> {
-    let mut input = super::AssetCursor::new(reader)?;
+    let mut input = super::AssetCursor::new(reader.clone())?;
     let mut head = [0; 8];
     input.read_exact(&mut head)?;
     input.seek(SeekFrom::Start(0))?;
@@ -101,21 +110,30 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         duration_ms: None,
         frame_ms: None,
     };
-    if isobmff::is_mp4(&head) {
-        let decoder = isobmff::Mp4Stream::new(input)?;
+    let mut handled = false;
+    #[cfg(feature = "video-extra")]
+    if !handled && isobmff::is_mp4(&head) {
+        handled = true;
+        let decoder = isobmff::Mp4Stream::new(super::AssetCursor::new(reader.clone())?)?;
         result.size = [decoder.info().width, decoder.info().height];
         result.container = "mp4".into();
         result.video_decoder = decoder.codec().into();
         result.has_audio = Some(decoder.has_audio());
         result.frame_ms = decoder.info().fps.map(|fps| 1000. / fps);
-    } else if flv::is_input(&mut input)? {
-        let stream = flv::FlvStream::new(input, || cancel.is_cancelled())?;
+    }
+    #[cfg(feature = "video-extra")]
+    if !handled && flv::is_input(&mut input)? {
+        handled = true;
+        let stream = flv::FlvStream::new(super::AssetCursor::new(reader.clone())?, || cancel.is_cancelled())?;
         result.size = stream.metadata().size;
         result.container = "flv".into();
         result.video_decoder = "sorenson-spark".into();
         result.has_audio = Some(stream.has_audio());
-    } else if webm::is_input(&mut input)? {
-        let demux = webm::Demuxer::new(input)?;
+    }
+    #[cfg(feature = "video-extra")]
+    if !handled && webm::is_input(&mut input)? {
+        handled = true;
+        let demux = webm::Demuxer::new(super::AssetCursor::new(reader.clone())?)?;
         let info = &demux.info;
         result.size = [info.width, info.height];
         result.container = if demux.mvt().is_some() { "mvt" } else { "webm" }.into();
@@ -123,7 +141,10 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.has_audio = Some(info.has_audio);
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;
-    } else if mgv::is_input(&mut input)? {
+    }
+    #[cfg(feature = "video-theora")]
+    if !handled && mgv::is_input(&mut input)? {
+        handled = true;
         let layout = mgv::Layout::read(&mut input)?;
         result.size = layout.size;
         result.container = "mgv".into();
@@ -131,7 +152,10 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.duration_ms = Some(layout.duration_ms());
         result.frame_ms = Some(layout.frame_ms());
         result.has_audio = Some(layout.audio.is_some());
-    } else if cmv::is_input(&mut input)? {
+    }
+    #[cfg(feature = "video-extra")]
+    if !handled && cmv::is_input(&mut input)? {
+        handled = true;
         let index = cmv::Index::read(&mut input)?;
         result.size = index.metadata.size;
         result.container = "cmv".into();
@@ -139,8 +163,11 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.duration_ms = index.metadata.duration_ms;
         result.frame_ms = index.metadata.frame_ms;
         result.has_audio = Some(index.audio.is_some());
-    } else if imoavi::is_input(&mut input)? {
-        let movie = imoavi::Movie::open(input, ||cancel.is_cancelled())?;
+    }
+    #[cfg(feature = "video-imoavi")]
+    if !handled && imoavi::is_input(&mut input)? {
+        handled = true;
+        let movie = imoavi::Movie::open(&mut input, ||cancel.is_cancelled())?;
         let info = movie.info();
         result.size = [info.width, info.height];
         result.container = "imoavi".into();
@@ -148,8 +175,11 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.duration_ms = Some(info.duration_ms);
         result.frame_ms = Some(info.frame_ms);
         result.has_audio = Some(info.has_audio);
-    } else if avi::stream::is_input(&mut input)? {
-        let movie = avi::stream::Movie::open(input)?;
+    }
+    #[cfg(feature = "video-extra")]
+    if !handled && avi::stream::is_input(&mut input)? {
+        handled = true;
+        let movie = avi::stream::Movie::open(&mut input)?;
         let info = movie.metadata();
         result.size = info.size;
         result.container = "avi".into();
@@ -158,11 +188,14 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;
         result.has_audio = Some(movie.has_audio());
-    } else if asf::is_asf(&mut input)? {
+    }
+    #[cfg(feature = "video-wmv")]
+    if !handled && asf::is_asf(&mut input)? {
+        handled = true;
         let done = Cell::new(false);
         let mut metadata = None;
         asf::decode_video_with_metadata(
-            input,
+            &mut input,
             || cancel.is_cancelled() || done.get(),
             |info| {
                 metadata = Some(info);
@@ -177,11 +210,14 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.video_decoder = "wmv/vc1".into();
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;
-    } else if theora::is_input(&mut input)? {
+    }
+    #[cfg(feature = "video-theora")]
+    if !handled && theora::is_input(&mut input)? {
+        handled = true;
         let done = Cell::new(false);
         let mut metadata = None;
         theora::decode_video_with_metadata(
-            input,
+            &mut input,
             || cancel.is_cancelled() || done.get(),
             |info| {
                 metadata = Some(info);
@@ -196,11 +232,16 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.video_decoder = "theora".into();
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;
-    } else if amv::is_input(&mut input)? {
+    }
+    #[cfg(feature = "video-extra")]
+    if !handled && amv::is_input(&mut input)? {
         // The AMV path has no header-only decoder-constructor hook yet.
         // Do not promote a signature into verified codec readiness.
         anyhow::bail!("AlphaMovie header-only decoder preparation is not implemented");
-    } else {
+    }
+    #[cfg(feature = "video-mpeg")]
+    if !handled {
+        handled = true;
         let info = mpeg::sequence_info(&mut input)?
             .context("unrecognized video or MPEG sequence header")?;
         // Same validated sequence/size/rate used to prepare the shared MPEG
@@ -209,6 +250,9 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.frame_ms = Some(info.frame_ms);
         result.container = "mpeg".into();
         result.video_decoder = "mpeg1/mpeg2".into();
+    }
+    if !handled {
+        anyhow::bail!("unrecognized or disabled video container");
     }
     ensure!(
         result.size.iter().all(|v| *v > 0 && *v <= 8192)
@@ -276,10 +320,18 @@ pub(crate) fn begin(
 }
 
 pub fn avi_audio_streams(source: Arc<dyn AssetReader>) -> anyhow::Result<usize> {
-    let len = source.len()?;
-    ensure!((12..=crysirror_video::MAX_VIDEO_BYTES as u64).contains(&len), "AVI probe input length");
-    let reader = Arc::new(Reader {
-        source, len, left: AtomicUsize::new(MAX_HEADER_BYTES), cancel: Cancellation::default(),
-    });
-    Ok(avi::stream::Movie::open(super::AssetCursor::new(reader)?)?.audio_streams())
+    #[cfg(feature = "video-extra")]
+    {
+        let len = source.len()?;
+        ensure!((12..=crysirror_video::MAX_VIDEO_BYTES as u64).contains(&len), "AVI probe input length");
+        let reader = Arc::new(Reader {
+            source, len, left: AtomicUsize::new(MAX_HEADER_BYTES), cancel: Cancellation::default(),
+        });
+        Ok(avi::stream::Movie::open(super::AssetCursor::new(reader)?)?.audio_streams())
+    }
+    #[cfg(not(feature = "video-extra"))]
+    {
+        let _ = source;
+        anyhow::bail!("AVI probing is disabled in this build")
+    }
 }

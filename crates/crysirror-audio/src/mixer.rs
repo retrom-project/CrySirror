@@ -588,10 +588,10 @@ struct Voice {
     pause_after_fade: bool,
     resume_after: Option<ScheduledResume>,
     lowpass: StereoFrame,
-    acoustic: Option<crysirror_acoustics::spectrum::BandFilter>,
-    binaural: Option<crysirror_acoustics::binaural::BinauralVoice>,
+    acoustic: Option<crate::acoustics::spectrum::BandFilter>,
+    binaural: Option<crate::acoustics::binaural::BinauralVoice>,
     binaural_pending: bool,
-    reflections: Option<crysirror_acoustics::reflection_dsp::EarlyReflections>,
+    reflections: Option<crate::acoustics::reflection_dsp::EarlyReflections>,
     reflection_pending: bool,
     source_ended: bool,
     tail_left: usize,
@@ -1746,8 +1746,8 @@ impl Mixer {
         &mut self,
         client: u32,
         h: VoiceHandle,
-        effect: Option<crysirror_acoustics::reflection_dsp::EarlyReflections>,
-    ) -> Result<Option<crysirror_acoustics::reflection_dsp::EarlyReflections>> {
+        effect: Option<crate::acoustics::reflection_dsp::EarlyReflections>,
+    ) -> Result<Option<crate::acoustics::reflection_dsp::EarlyReflections>> {
         let rate = self.sample_rate();
         let listener = self.listener(client);
         let v = self.voice(client, h)?;
@@ -1803,9 +1803,9 @@ impl Mixer {
         &mut self,
         client: u32,
         h: VoiceHandle,
-        plan: crysirror_acoustics::reflection_dsp::ReflectionPlan,
+        plan: crate::acoustics::reflection_dsp::ReflectionPlan,
         crossfade_ms: u32,
-    ) -> Result<Option<crysirror_acoustics::reflection_dsp::ReflectionPlan>> {
+    ) -> Result<Option<crate::acoustics::reflection_dsp::ReflectionPlan>> {
         ensure!(
             self.direct_latency_frames(client, h)? == plan.direct_latency_frames(),
             "reflection reference latency changed"
@@ -1828,7 +1828,7 @@ impl Mixer {
         &mut self,
         client: u32,
         h: VoiceHandle,
-    ) -> Result<Option<crysirror_acoustics::reflection_dsp::ReflectionPlan>> {
+    ) -> Result<Option<crate::acoustics::reflection_dsp::ReflectionPlan>> {
         let v = self.voice(client, h)?;
         let old = v.reflections.as_mut().and_then(|r| r.retire_plan());
         constrain_tail(v);
@@ -1838,7 +1838,7 @@ impl Mixer {
         &self,
         client: u32,
         h: VoiceHandle,
-    ) -> Result<Option<&crysirror_acoustics::reflections::ReflectionPaths>> {
+    ) -> Result<Option<&crate::acoustics::reflections::ReflectionPaths>> {
         self.idle()?;
         self.spec(client, h)?;
         Ok(self.voices[h.slot as usize]
@@ -1866,7 +1866,7 @@ impl Mixer {
             if let Some(filter) = &mut voice.acoustic {
                 filter.set_gains(gains)?;
             } else {
-                voice.acoustic = Some(crysirror_acoustics::spectrum::BandFilter::with_gains(
+                voice.acoustic = Some(crate::acoustics::spectrum::BandFilter::with_gains(
                     rate, gains,
                 )?);
             }
@@ -1892,7 +1892,7 @@ impl Mixer {
         &mut self,
         client: u32,
         h: VoiceHandle,
-        voice: Option<crysirror_acoustics::binaural::BinauralVoice>,
+        voice: Option<crate::acoustics::binaural::BinauralVoice>,
     ) -> Result<()> {
         let rate = self.config.sample_rate;
         let v = self.voice(client, h)?;

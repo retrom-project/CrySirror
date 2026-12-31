@@ -197,6 +197,44 @@ pub struct SharedHost {
     pub(crate) vfx_sequences: BTreeMap<(u32, u32), serde_json::Value>,
 }
 impl SharedHost {
+    fn apply_engine_batch(
+        &mut self,
+        client: ClientId,
+        batch: &crysirror_scene::ServiceBatch,
+    ) -> crysirror_core::Result<()> {
+        // Font preparation joins the same atomic UI publication. Ordinary
+        // batches retain the existing fast path without cloning the UI.
+        let prepared = if batch
+            .ui
+            .iter()
+            .any(|op| matches!(op, crysirror_scene::ui::UiCommand::PutTooltip { .. }))
+        {
+            let mut ui = self.engine.ui.clone();
+            let text = self.text.for_client(client);
+            for op in &batch.ui {
+                if let crysirror_scene::ui::UiCommand::PutTooltip { tooltip } = op {
+                    ui.tooltips
+                        .prepare(client.0, tooltip, &text)
+                        .map_err(|e| Error::Io(format!("tooltip preparation: {e:#}")))?;
+                }
+            }
+            Some(ui)
+        } else {
+            None
+        };
+        let prior = prepared.map(|ui| std::mem::replace(&mut self.engine.ui, ui));
+        let result = self
+            .engine
+            .submit(client, batch)
+            .map_err(|e| Error::Io(format!("{e:#}")));
+        if result.is_err() {
+            if let Some(ui) = prior {
+                self.engine.ui = ui;
+            }
+        }
+        result
+    }
+
     /// Physical output for this frame. Clients can release their own request
     /// without cancelling another client's stronger motor.
     pub fn controller_rumble(&self) -> BTreeMap<u32, [u16; 2]> {
@@ -239,11 +277,11 @@ impl SharedHost {
                 },
                 pcm16_gain, pacing,
             )
-            .map_err(|error| Error::Io(error.to_string()))?;
+            .map_err(|error| Error::Io(format!("{error:#}")))?;
         for audio in self.media.take_audio() {
             self.channel_audio
                 .submit(audio.client.0, audio.request)
-                .map_err(|error| Error::Io(error.to_string()))?;
+                .map_err(|error| Error::Io(format!("{error:#}")))?;
         }
         let slot = 0x7100_0000 + id;
         self.surfaces.push((client, slot, Some((1, 1, vec![0, 0, 0, 255]))));
@@ -1422,6 +1460,7 @@ impl HostServices for SharedHost {
             ),
             Q::UiWidget(id) => serde_json::to_value(self.engine.ui.get(client.0, id)),
             Q::UiInteraction(id) => serde_json::to_value(self.engine.ui.interaction(client.0, id)),
+            Q::UiRevision => serde_json::to_value(self.engine.ui.revision()),
             Q::UiTextAction(id) => serde_json::to_value(self.engine.ui.text_action(client.0, id)),
             Q::UiInputEligible(id) => serde_json::to_value(
                 self.engine
@@ -1626,7 +1665,7 @@ impl HostServices for SharedHost {
             return Err(Error::NotFound);
         }
         self.engine.ui.window_requests.set_icon(client.0, size, rgba)
-            .map_err(|error| Error::Io(error.to_string()))
+            .map_err(|error| Error::Io(format!("{error:#}")))
     }
     fn window_focused(&self, client: ClientId) -> crysirror_core::Result<Option<bool>> {
         if !self.clients.contains(&client) {
@@ -2059,37 +2098,25 @@ impl HostServices for SharedHost {
         }
         let batch: crysirror_scene::ServiceBatch =
             serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
-        // Font preparation joins the same atomic UI publication. Ordinary
-        // batches retain the existing fast path without cloning the UI.
-        let prepared = if batch
-            .ui
-            .iter()
-            .any(|op| matches!(op, crysirror_scene::ui::UiCommand::PutTooltip { .. }))
-        {
-            let mut ui = self.engine.ui.clone();
-            let text = self.text.for_client(client);
-            for op in &batch.ui {
-                if let crysirror_scene::ui::UiCommand::PutTooltip { tooltip } = op {
-                    ui.tooltips
-                        .prepare(client.0, tooltip, &text)
-                        .map_err(|e| Error::Io(format!("tooltip preparation: {e:#}")))?;
-                }
-            }
-            Some(ui)
-        } else {
-            None
-        };
-        let prior = prepared.map(|ui| std::mem::replace(&mut self.engine.ui, ui));
-        let result = self
-            .engine
-            .submit(client, &batch)
-            .map_err(|e| Error::Io(format!("{e:#}")));
-        if result.is_err() {
-            if let Some(ui) = prior {
-                self.engine.ui = ui;
-            }
+        self.apply_engine_batch(client, &batch)
+    }
+    fn submit_engine_typed(
+        &mut self,
+        client: ClientId,
+        schema: u32,
+        batch: &dyn core::any::Any,
+    ) -> crysirror_core::Result<bool> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
         }
-        result
+        if schema != 1 {
+            return Err(Error::Unsupported("engine batch schema"));
+        }
+        let Some(batch) = batch.downcast_ref::<crysirror_scene::ServiceBatch>() else {
+            return Ok(false);
+        };
+        self.apply_engine_batch(client, batch)?;
+        Ok(true)
     }
     fn publish_image_resource(
         &mut self,
@@ -2171,6 +2198,13 @@ impl HostServices for SharedHost {
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
     }
     fn upload_hdr(&mut self, client: ClientId, id: u32, width: u32, height: u32, rgb: &[[f32; 3]]) -> crysirror_core::Result<VfsPath> {
+        #[cfg(not(feature = "full-runtime"))]
+        {
+            let _ = (client, id, width, height, rgb);
+            return Err(Error::Unsupported("HDR environment upload disabled in this build"));
+        }
+        #[cfg(feature = "full-runtime")]
+        {
         if !self.clients.contains(&client) {
             return Err(Error::NotFound);
         }
@@ -2186,6 +2220,7 @@ impl HostServices for SharedHost {
         self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), bytes));
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
+        }
     }
     fn release_model(&mut self, client: ClientId, path: &VfsPath) -> crysirror_core::Result<()> {
         if !self.clients.contains(&client) {
@@ -2329,35 +2364,42 @@ impl HostServices for SharedHost {
     }
     fn present_puppet_frame(
         &mut self,
-        client: ClientId,
-        layer: u32,
-        data: &[u8],
+        #[allow(unused_variables)] client: ClientId,
+        #[allow(unused_variables)] layer: u32,
+        #[allow(unused_variables)] data: &[u8],
     ) -> crysirror_core::Result<()> {
-        if !self.clients.contains(&client) {
-            return Err(Error::NotFound);
+        #[cfg(not(feature = "puppet"))]
+        {
+            return Err(Error::Unsupported("puppet runtime disabled"));
         }
-        if data.len() > 64 * 1024 * 1024 {
-            return Err(Error::Limit("puppet frame payload"));
-        }
-        let frame: crysirror_puppet::PuppetFrame =
-            serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
-        frame.validate().map_err(|e| Error::Io(e.to_string()))?;
-        for texture in &frame.textures {
-            VfsPath::new(crysirror_core::path::Mount::Asset, texture)?;
-            if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
-                if !self
-                    .mesh_frame_history
-                    .as_ref()
-                    .is_some_and(|p| p.registered(client, layer))
-                {
-                    return Err(Error::Unsupported("unreserved mesh frame-history resource"));
+        #[cfg(feature = "puppet")]
+        {
+            if !self.clients.contains(&client) {
+                return Err(Error::NotFound);
+            }
+            if data.len() > 64 * 1024 * 1024 {
+                return Err(Error::Limit("puppet frame payload"));
+            }
+            let frame: crysirror_puppet::PuppetFrame =
+                serde_json::from_slice(data).map_err(|e| Error::Io(e.to_string()))?;
+            frame.validate().map_err(|e| Error::Io(e.to_string()))?;
+            for texture in &frame.textures {
+                VfsPath::new(crysirror_core::path::Mount::Asset, texture)?;
+                if let Some(layer) = crysirror_core::service::frame_history_layer(texture) {
+                    if !self
+                        .mesh_frame_history
+                        .as_ref()
+                        .is_some_and(|p| p.registered(client, layer))
+                    {
+                        return Err(Error::Unsupported("unreserved mesh frame-history resource"));
+                    }
                 }
             }
+            self.engine
+                .layers
+                .set_dynamic_puppet(client.0, layer, Arc::new(frame))
+                .map_err(|e| Error::Io(e.to_string()))
         }
-        self.engine
-            .layers
-            .set_dynamic_puppet(client.0, layer, Arc::new(frame))
-            .map_err(|e| Error::Io(e.to_string()))
     }
     fn present_surface(
         &mut self,
@@ -2588,6 +2630,7 @@ pub struct Runtime {
     /// Serial of the transition whose generated mask is in its surface slot.
     transition_mask: Option<u64>,
     /// Loaded puppet rigs by (client, rig asset) (ADR 0029).
+    #[cfg(feature = "puppet")]
     puppet_rigs: std::collections::HashMap<(u32, String), Arc<crysirror_puppet::PuppetRig>>,
     /// Active generated-model leases held by queued/presented render snapshots.
     pub(crate) model_leases: crate::frame::ModelLeases,
@@ -2967,6 +3010,7 @@ impl Runtime {
             videos: Default::default(),
             world_video_notices: Default::default(),
             transition_mask: None,
+            #[cfg(feature = "puppet")]
             puppet_rigs: Default::default(),
             model_leases: Default::default(),
         })
@@ -3036,10 +3080,17 @@ impl Runtime {
                 // asset cache budget (Uncharted 2's 352 MB movies).
                 let opening = (|| -> Result<_> {
                     let stream = if mpeg_reader {
-                        let path = VfsPath::new(crysirror_core::path::Mount::Asset, &spec.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
-                        let storage = core(self.host.fs.storage(ClientId(client)))?;
-                        let source = core(storage.open_asset(&path))?;
-                        crysirror_video::open_mpeg_seekable(crysirror_resource::AssetIo::new(source)?)
+                        #[cfg(feature = "video-mpeg")]
+                        {
+                            let path = VfsPath::new(crysirror_core::path::Mount::Asset, &spec.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let storage = core(self.host.fs.storage(ClientId(client)))?;
+                            let source = core(storage.open_asset(&path))?;
+                            crysirror_video::open_mpeg_seekable(crysirror_resource::AssetIo::new(source)?)
+                        }
+                        #[cfg(not(feature = "video-mpeg"))]
+                        {
+                            Err(anyhow::anyhow!("MPEG playback is disabled in this build"))
+                        }
                     } else {
                         let bytes = self.assets.read_uncached_for(ClientId(client), &spec.asset)?;
                         crysirror_video::open(bytes.to_vec())
@@ -3142,7 +3193,7 @@ impl Runtime {
         self.audio_nonblocking = Some(enabled);
         self.host
             .channel_audio
-            .configure_preparation(self.assets.io_tasks(), enabled);
+            .configure_preparation(self.assets.audio_tasks(), enabled);
     }
     /// Bind a table to the unique client whose adapter and resource fingerprint match.
     pub fn mount_translation(&mut self, table: crate::translation::Table) -> Result<()> {
@@ -3361,7 +3412,7 @@ impl Runtime {
         self.host.decoders = self.assets.decoders.clone();
         self.host
             .channel_audio
-            .configure_preparation(self.assets.io_tasks(), self.audio_is_nonblocking());
+            .configure_preparation(self.assets.audio_tasks(), self.audio_is_nonblocking());
         self.host.channel_audio.poll_preparations()?;
         let vm_span = self.profiler.span(profile_frame, "vm.step");
         self.host.vfx_image_dependencies.clear();
@@ -3479,6 +3530,7 @@ impl Runtime {
         Ok(())
     }
     /// Loads a puppet rig from the client's assets (cached).
+    #[cfg(feature = "puppet")]
     pub fn puppet_rig(
         &mut self,
         client: ClientId,
@@ -3512,52 +3564,59 @@ impl Runtime {
         Ok(())
     }
 
-    fn tick_puppets(&mut self, delta_ms: u64) -> Result<()> {
-        for (client, id, asset) in self.host.engine.layers.puppet_layers() {
-            let rig = self.puppet_rig(ClientId(client), &asset)?;
-            let slot = self
-                .host
-                .engine
-                .layers
-                .puppet_slot(client, id)
-                .context("puppet slot")?
-                .clone();
-            let mut p = match slot.state {
-                Some(s) => crysirror_puppet::Puppet::with_state(rig.clone(), s)?,
-                None => crysirror_puppet::Puppet::new(rig.clone())?,
-            };
-            for c in &slot.pending {
-                use crysirror_scene::layer::PuppetCommand as C;
-                match c {
-                    C::SetParameter {
-                        parameter,
-                        value,
-                        duration_ms,
-                    } => p.set_parameter(parameter, *value, *duration_ms),
-                    C::ReleaseParameter { parameter } => p.release_parameter(parameter),
-                    C::Play {
-                        motion,
-                        looping,
-                        weight,
-                    } => p.play(motion, *looping, *weight),
-                    C::Stop { motion } => p.stop(motion),
-                }
-                .with_context(|| format!("puppet layer {id} ({asset})"))?;
-            }
-            p.advance(delta_ms as f32)?;
-            let mut frame = p.frame();
-            let dir = asset.rsplit_once('/').map_or("", |(d, _)| d);
-            for t in &mut frame.textures {
-                if !dir.is_empty() {
-                    *t = format!("{dir}/{t}");
-                }
-            }
-            self.host
-                .engine
-                .layers
-                .set_puppet(client, id, p.state().clone(), Arc::new(frame))?;
+    fn tick_puppets(&mut self, #[allow(unused_variables)] delta_ms: u64) -> Result<()> {
+        #[cfg(not(feature = "puppet"))]
+        {
+            Ok(())
         }
-        Ok(())
+        #[cfg(feature = "puppet")]
+        {
+            for (client, id, asset) in self.host.engine.layers.puppet_layers() {
+                let rig = self.puppet_rig(ClientId(client), &asset)?;
+                let slot = self
+                    .host
+                    .engine
+                    .layers
+                    .puppet_slot(client, id)
+                    .context("puppet slot")?
+                    .clone();
+                let mut p = match slot.state {
+                    Some(s) => crysirror_puppet::Puppet::with_state(rig.clone(), s)?,
+                    None => crysirror_puppet::Puppet::new(rig.clone())?,
+                };
+                for c in &slot.pending {
+                    use crysirror_scene::layer::PuppetCommand as C;
+                    match c {
+                        C::SetParameter {
+                            parameter,
+                            value,
+                            duration_ms,
+                        } => p.set_parameter(parameter, *value, *duration_ms),
+                        C::ReleaseParameter { parameter } => p.release_parameter(parameter),
+                        C::Play {
+                            motion,
+                            looping,
+                            weight,
+                        } => p.play(motion, *looping, *weight),
+                        C::Stop { motion } => p.stop(motion),
+                    }
+                    .with_context(|| format!("puppet layer {id} ({asset})"))?;
+                }
+                p.advance(delta_ms as f32)?;
+                let mut frame = p.frame();
+                let dir = asset.rsplit_once('/').map_or("", |(d, _)| d);
+                for t in &mut frame.textures {
+                    if !dir.is_empty() {
+                        *t = format!("{dir}/{t}");
+                    }
+                }
+                self.host
+                    .engine
+                    .layers
+                    .set_puppet(client, id, p.state().clone(), Arc::new(frame))?;
+            }
+            Ok(())
+        }
     }
     /// Resolve a project client name to its scoped id.
     pub fn client_id(&self, name: &str) -> Result<ClientId> {
@@ -3648,6 +3707,9 @@ impl Runtime {
     }
     pub fn now_ms(&self) -> u64 {
         self.host.clock_ms
+    }
+    pub fn session_native_diagnostics(&self) -> Option<Vec<u8>> {
+        self.sessions.first().map(|s| s.vm.diagnostics())
     }
     pub fn inspect(&self) -> serde_json::Value {
         serde_json::json!({"name":self.project.name,"frame":self.host.scene.frame(),"time_ms":self.host.clock_ms,
@@ -5465,7 +5527,7 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
             let requested = name == asset;
             match result {
                 Ok(Some(facts)) => self.cache_facts(name, facts)?,
-                Err(error) if requested => return Err(Error::Io(error.to_string())),
+                Err(error) if requested => return Err(Error::Io(format!("{error:#}"))),
                 _ => {}
             }
             if requested { return Ok(true); }
@@ -5475,7 +5537,7 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         let permit = match self.tasks.reserve() {
             Ok(permit) => permit,
             Err(error) if error.is::<crysirror_tasks::CapacityExceeded>() => return Ok(false),
-            Err(error) => return Err(Error::Io(error.to_string())),
+            Err(error) => return Err(Error::Io(format!("{error:#}"))),
         };
         let job = permit.spawn(move |cancel| {
             cancel.check()?;

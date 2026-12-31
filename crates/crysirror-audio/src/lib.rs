@@ -21,6 +21,7 @@ mod channel_exchange;
 pub mod decoder;
 pub mod pcm_levels;
 pub mod adx;
+#[cfg(feature = "full-audio")]
 pub mod fsb5;
 pub mod xvag;
 pub mod onset;
@@ -44,6 +45,7 @@ mod envelope;
 mod gain_envelope;
 mod mix_groups;
 pub mod native;
+#[cfg(feature = "full-audio")]
 pub mod circus;
 mod nwa;
 pub mod pcm;
@@ -68,6 +70,150 @@ pub mod pcm_output;
 mod cpal_output;
 #[cfg(feature = "rodio-output")]
 pub mod rodio_device;
+
+#[cfg(feature = "full-audio")]
+pub(crate) use crysirror_acoustics as acoustics;
+
+#[cfg(not(feature = "full-audio"))]
+pub(crate) mod acoustics {
+    use anyhow::{Result, bail};
+    use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
+
+    pub mod reverb {
+        use super::*;
+        #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct ReverbSpec {
+            pub room_size_metres: f64,
+            pub decay_seconds: f64,
+            pub damping: f64,
+        }
+        impl ReverbSpec {
+            pub fn validate(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        pub struct LateReverb {
+            _private: (),
+        }
+        impl LateReverb {
+            pub fn prepare(_rate: u32, _spec: ReverbSpec) -> Result<Self> {
+                bail!("acoustics reverb disabled in this build")
+            }
+            pub fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            pub fn retain_storage(&mut self, _receipt: Arc<dyn Send + Sync>) {}
+            pub fn process_frame(&mut self, input: [f32; 2]) -> Result<[f32; 2]> {
+                Ok(input)
+            }
+        }
+    }
+
+    pub mod spectrum {
+        use super::*;
+        pub struct BandFilter {
+            _private: (),
+        }
+        impl BandFilter {
+            pub fn with_gains(_rate: u32, _gains: [f32; 3]) -> Result<Self> {
+                bail!("acoustics band filter disabled in this build")
+            }
+            pub fn set_gains(&mut self, _gains: [f32; 3]) -> Result<()> {
+                bail!("acoustics band filter disabled in this build")
+            }
+            pub fn reset_history(&mut self) {}
+            pub fn process(&mut self, mono: f32) -> f32 {
+                mono
+            }
+        }
+    }
+
+    pub mod binaural {
+        use super::*;
+        pub struct BinauralVoice {
+            _private: (),
+        }
+        impl BinauralVoice {
+            pub fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            pub fn latency_frames(&self) -> usize {
+                0
+            }
+            pub fn tail_frames(&self) -> usize {
+                0
+            }
+            pub fn reset(&mut self) {}
+            pub fn process(&mut self, mono: f32) -> Result<[f32; 2]> {
+                Ok([mono, mono])
+            }
+        }
+    }
+
+    pub mod reflections {
+        pub struct ReflectionQuery {
+            pub source: [f32; 3],
+            pub listener: [f32; 3],
+            pub listener_forward: [f32; 3],
+            pub listener_up: [f32; 3],
+        }
+        pub struct ReflectionPaths {
+            pub query: ReflectionQuery,
+        }
+    }
+
+    pub mod reflection_dsp {
+        use super::*;
+        pub struct ReflectionPlan {
+            _private: (),
+        }
+        impl ReflectionPlan {
+            pub fn direct_latency_frames(&self) -> usize {
+                0
+            }
+        }
+        pub struct EarlyReflections {
+            paths: reflections::ReflectionPaths,
+        }
+        impl EarlyReflections {
+            pub fn paths(&self) -> &reflections::ReflectionPaths {
+                &self.paths
+            }
+            pub fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            pub fn direct_latency_frames(&self) -> usize {
+                0
+            }
+            pub fn is_tracked(&self) -> bool {
+                false
+            }
+            pub fn tail_frames(&self) -> usize {
+                0
+            }
+            pub fn can_publish_plan(&self) -> bool {
+                false
+            }
+            pub fn publish_plan(
+                &mut self,
+                _plan: ReflectionPlan,
+                _crossfade_ms: u32,
+            ) -> Result<Option<ReflectionPlan>> {
+                bail!("acoustics reflections disabled in this build")
+            }
+            pub fn set_audible(&mut self, _audible: bool) {}
+            pub fn retire_plan(&mut self) -> Option<ReflectionPlan> {
+                None
+            }
+            pub fn reset(&mut self) {}
+            pub fn process_frame(&mut self, _mono: f32) -> Result<[f32; 2]> {
+                Ok([0., 0.])
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AudioBus {
