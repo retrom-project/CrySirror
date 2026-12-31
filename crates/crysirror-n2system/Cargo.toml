@@ -8,7 +8,15 @@ rust-version.workspace = true
 publish = false
 
 [features]
-default = ["runtime"]
+default = ["full-deps", "runtime"]
+full-deps = [
+    "crysirror-resource/full-resource",
+    "crysirror-translation/full-resource",
+    "crysirror-runtime?/full-runtime",
+    "crysirror-text/full-deps",
+    "crysirror-image/full-image",
+    "crysirror-scene/full-scene",
+]
 runtime = ["dep:crysirror-runtime"]
 
 [dependencies]
@@ -19,13 +27,13 @@ serde_json.workspace = true
 encoding_rs = "0.8"
 glam.workspace = true
 crysirror-core.workspace = true
-crysirror-resource.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false }
 crysirror-tasks.workspace = true
-crysirror-text.workspace = true
-crysirror-scene.workspace = true
-crysirror-image.workspace = true
+crysirror-text = { path = "../crysirror-text", default-features = false }
+crysirror-scene = { path = "../crysirror-scene", default-features = false }
+crysirror-image = { path = "../crysirror-image", default-features = false }
 crysirror-translation = { path = "../crysirror-translation", default-features = false }
-crysirror-runtime = { workspace = true, optional = true }
+crysirror-runtime = { path = "../crysirror-runtime", default-features = false, optional = true }
 
 [dev-dependencies]
 crysirror-formats-arc.workspace = true
