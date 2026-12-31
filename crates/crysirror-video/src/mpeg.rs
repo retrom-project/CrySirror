@@ -108,6 +108,91 @@ fn video_frame(
         rgba,
     })
 }
+fn video_frame_packed_alpha(
+    f: &na_mpeg2_decoder::Frame,
+    crop: Option<(u32, u32)>,
+    index: u64,
+    per_frame: f64,
+) -> Result<VideoFrame> {
+    ensure!(
+        f.width > 0
+            && f.height > 0
+            && f.width <= 8192
+            && f.height <= 8192
+            && f.width * f.height * 4 <= MAX_FRAME_BYTES,
+        "MPEG decoded frame budget"
+    );
+    let (w, h) = (f.width as u32, f.height as u32);
+    let (width, height) = crop.filter(|&(cw, ch)| cw < w || ch < h).unwrap_or((w, h));
+    ensure!(
+        width > 0 && height > 0 && width <= w && height <= h,
+        "MPEG sequence crop exceeds decoded frame"
+    );
+    ensure!(
+        height >= 2 && height % 2 == 0,
+        "packed-alpha video height must be positive and even"
+    );
+    let out_w = width as usize;
+    let half_h = (height / 2) as usize;
+    let (cx, cy) = f.chroma_shifts();
+    let w_uv = f.width >> cx;
+    let mut rgba = vec![0u8; out_w * half_h * 4];
+    for y in 0..half_h {
+        let y_row = &f.data_y[y * f.linesize_y..][..out_w];
+        let uv_y = y >> cy;
+        let u_row = &f.data_u[uv_y * f.linesize_u..][..w_uv];
+        let v_row = &f.data_v[uv_y * f.linesize_v..][..w_uv];
+
+        let ay = half_h + y;
+        let ay_row = &f.data_y[ay * f.linesize_y..][..out_w];
+        let auv_y = ay >> cy;
+        let au_row = &f.data_u[auv_y * f.linesize_u..][..w_uv];
+        let av_row = &f.data_v[auv_y * f.linesize_v..][..w_uv];
+
+        let out_row = &mut rgba[y * out_w * 4..(y + 1) * out_w * 4];
+        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+            let uv_x = x >> cx;
+            // Top half: BT.601 limited-range RGB (exact match to
+            // `na_mpeg2_decoder::frame_to_rgba_bt601_limited`).
+            let c = (y_row[x] as i32 - 16).max(0);
+            let d = u_row[uv_x] as i32 - 128;
+            let e = v_row[uv_x] as i32 - 128;
+            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+            // Bottom half: BT.601 limited-range green channel supplies alpha.
+            let ac = (ay_row[x] as i32 - 16).max(0);
+            let ad = au_row[uv_x] as i32 - 128;
+            let ae = av_row[uv_x] as i32 - 128;
+            let a = ((298 * ac - 100 * ad - 208 * ae + 128) >> 8).clamp(0, 255) as u8;
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = a;
+        }
+    }
+    Ok(VideoFrame {
+        pts_ms: f
+            .pts_90k
+            .map_or((index as f64 * per_frame) as i64, |pts| pts / 90),
+        width,
+        height: half_h as u32,
+        rgba,
+    })
+}
+fn decode_video_frame(
+    f: &na_mpeg2_decoder::Frame,
+    crop: Option<(u32, u32)>,
+    index: u64,
+    per_frame: f64,
+    packed_alpha: bool,
+) -> Result<VideoFrame> {
+    if packed_alpha {
+        video_frame_packed_alpha(f, crop, index, per_frame)
+    } else {
+        video_frame(f, crop, index, per_frame)
+    }
+}
 /// Callback true continues, false stops intentionally. Read/decode/callback
 /// errors are errors, never an EOF. Sequence crop, BT601 and PTS truncation
 /// match the pinned RealLive movie helper; delayed frames flush at true EOF.
@@ -324,18 +409,24 @@ pub fn decode_audio<R: Read>(
 }
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const DECODE_SLICE_BYTES: usize = 4 * 1024;
 const AUDIO_PROBE_BYTES: u64 = 1024 * 1024;
 
 /// Incremental single-frame MPEG-1/2 decoder for cooperative single-threaded
 /// hosts (e.g. wasm32). Matches `decode_video` sequence crop, BT.601 conversion,
-/// and PTS semantics while decoding in bounded 64 KiB steps.
+/// and PTS semantics while buffering 64 KiB reads and feeding 4 KiB decode
+/// slices so each `next_frame()` call decodes ~1 picture instead of a multi-frame
+/// burst.
 pub struct FrameDecoder<R: Read + Seek> {
     reader: R,
     pipe: na_mpeg2_decoder::MpegVideoPipeline,
     crop: Option<(u32, u32)>,
     per_frame: f64,
+    packed_alpha: bool,
     metadata: Option<crate::VideoMetadata>,
     chunk: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
     queue: std::collections::VecDeque<VideoFrame>,
     outputs: u64,
     encoded_bytes: u64,
@@ -343,7 +434,11 @@ pub struct FrameDecoder<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> FrameDecoder<R> {
-    pub fn open(mut reader: R) -> Result<Self> {
+    pub fn open(reader: R) -> Result<Self> {
+        Self::open_with_packed_alpha(reader, false)
+    }
+
+    pub fn open_with_packed_alpha(mut reader: R, packed_alpha: bool) -> Result<Self> {
         let header = sequence_info(&mut reader)?;
         let per_frame = header.map_or(1000. / 29.97, |h| h.frame_ms);
         let crop = header.map(|h| (h.width, h.height));
@@ -357,8 +452,11 @@ impl<R: Read + Seek> FrameDecoder<R> {
             pipe: na_mpeg2_decoder::MpegVideoPipeline::new(),
             crop,
             per_frame,
+            packed_alpha,
             metadata,
             chunk: vec![0u8; STREAM_CHUNK_BYTES],
+            buf_pos: 0,
+            buf_len: 0,
             queue: std::collections::VecDeque::new(),
             outputs: 0,
             encoded_bytes: 0,
@@ -375,37 +473,47 @@ impl<R: Read + Seek> FrameDecoder<R> {
             if self.flushed {
                 return Ok(None);
             }
-            let n = self.reader.read(&mut self.chunk).context("MPEG video read")?;
             let crop = self.crop;
             let per_frame = self.per_frame;
-            let mut callback_error = None;
-            if n == 0 {
-                self.flushed = true;
-                let result = self.pipe.flush_with(|f| {
-                    if callback_error.is_none() {
-                        match video_frame(&f, crop, self.outputs, per_frame) {
-                            Ok(frame) => {
-                                self.outputs += 1;
-                                self.queue.push_back(frame);
+            let packed_alpha = self.packed_alpha;
+            if self.buf_pos >= self.buf_len {
+                let n = self.reader.read(&mut self.chunk).context("MPEG video read")?;
+                self.buf_pos = 0;
+                self.buf_len = n;
+                if n == 0 {
+                    self.flushed = true;
+                    let mut callback_error = None;
+                    let result = self.pipe.flush_with(|f| {
+                        if callback_error.is_none() {
+                            match decode_video_frame(&f, crop, self.outputs, per_frame, packed_alpha)
+                            {
+                                Ok(frame) => {
+                                    self.outputs += 1;
+                                    self.queue.push_back(frame);
+                                }
+                                Err(e) => callback_error = Some(e),
                             }
-                            Err(e) => callback_error = Some(e),
                         }
+                    });
+                    if let Some(e) = callback_error {
+                        return Err(e);
                     }
-                });
-                if let Some(e) = callback_error {
-                    return Err(e);
+                    result.map_err(|e| anyhow::anyhow!("MPEG video flush: {e}"))?;
+                    ensure!(self.outputs > 0, "MPEG stream produced no video frames");
+                    break;
                 }
-                result.map_err(|e| anyhow::anyhow!("MPEG video flush: {e}"))?;
-                ensure!(self.outputs > 0, "MPEG stream produced no video frames");
-                break;
+                self.encoded_bytes = self
+                    .encoded_bytes
+                    .checked_add(n as u64)
+                    .context("MPEG input counter overflow")?;
             }
-            self.encoded_bytes = self
-                .encoded_bytes
-                .checked_add(n as u64)
-                .context("MPEG input counter overflow")?;
-            let result = self.pipe.push_with(&self.chunk[..n], None, |f| {
+            let start = self.buf_pos;
+            let end = (start + DECODE_SLICE_BYTES).min(self.buf_len);
+            self.buf_pos = end;
+            let mut callback_error = None;
+            let result = self.pipe.push_with(&self.chunk[start..end], None, |f| {
                 if callback_error.is_none() {
-                    match video_frame(&f, crop, self.outputs, per_frame) {
+                    match decode_video_frame(&f, crop, self.outputs, per_frame, packed_alpha) {
                         Ok(frame) => {
                             self.outputs += 1;
                             self.queue.push_back(frame);
@@ -722,6 +830,41 @@ mod tests {
             total_samples += chunk.samples.len();
         }
         assert!(total_samples > 0, "media_av.mpg must yield audio samples");
+    }
+    #[test]
+    fn incremental_packed_alpha_matches_full_bt601_decode_and_unpack() {
+        let bytes = include_bytes!("../tests/fixtures/red_blue.mpg");
+        let mut expected = Vec::new();
+        decode_video(std::io::Cursor::new(bytes.as_slice()), || false, |mut f| {
+            assert!(f.height >= 2 && f.height % 2 == 0);
+            let pixels = f.width as usize * f.height as usize;
+            let half = pixels / 2;
+            for at in 0..half {
+                f.rgba[at * 4 + 3] = f.rgba[(half + at) * 4 + 1];
+            }
+            f.rgba.truncate(half * 4);
+            f.height /= 2;
+            expected.push(f);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!expected.is_empty());
+
+        let mut dec =
+            FrameDecoder::open_with_packed_alpha(std::io::Cursor::new(bytes.as_slice()), true)
+                .unwrap();
+        // Container metadata retains full source dimensions; display_size halves height.
+        let meta = dec.metadata().expect("MPEG fixture sequence header");
+        assert_eq!(meta.size, [expected[0].width, expected[0].height * 2]);
+        let mut actual = Vec::new();
+        while let Some(frame) = dec.next_frame().unwrap() {
+            actual.push(frame);
+        }
+        assert_eq!(actual, expected);
+
+        // Odd cropped height must fail cleanly for packed_alpha.
+        let frame = na_mpeg2_decoder::Frame::new(16, 16, na_mpeg2_decoder::PixelFormat::Yuv420p);
+        assert!(video_frame_packed_alpha(&frame, Some((10, 9)), 0, 40.).is_err());
     }
 }
 }

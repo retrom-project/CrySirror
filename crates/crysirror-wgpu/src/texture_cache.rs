@@ -4,8 +4,9 @@
 use super::*;
 use std::collections::VecDeque;
 
-/// Optional residency for small immutable bitmap cells across isolate passes.
-/// Active frame entries are moved here, so an output is allocated only once.
+/// Optional residency for small immutable bitmap cells across isolate passes
+/// and recently hidden revision-keyed `image:*` UI/hover textures so rapidly
+/// oscillating `MouseOver` layers hit the GPU cache with zero reallocations.
 #[derive(Default)]
 pub(super) struct RecentSnapshots {
     entries: VecDeque<(String, Texture)>,
@@ -13,15 +14,33 @@ pub(super) struct RecentSnapshots {
 }
 
 impl RecentSnapshots {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 128;
+
+    fn can_park(key: &str, width: u32, height: u32, bytes: u64) -> bool {
+        if key.starts_with("snapshot:") {
+            width <= 96 && height <= 96 && bytes <= Self::MAX_BYTES
+        } else if key.starts_with("image:") {
+            bytes > 0 && bytes <= Self::MAX_IMAGE_BYTES
+        } else {
+            false
+        }
+    }
+
     fn park(&mut self, key: String, texture: Texture) {
-        const MAX_BYTES: u64 = 2 * 1024 * 1024;
-        const MAX_ENTRIES: usize = 128;
-        if !key.starts_with("snapshot:") || texture.texture.width() > 96
-            || texture.texture.height() > 96
-        {
+        if !Self::can_park(
+            &key,
+            texture.texture.width(),
+            texture.texture.height(),
+            texture.bytes,
+        ) {
             return;
         }
-        while self.entries.len() >= MAX_ENTRIES || self.bytes + texture.bytes > MAX_BYTES {
+        let _ = self.take(&key);
+        while self.entries.len() >= Self::MAX_ENTRIES
+            || self.bytes + texture.bytes > Self::MAX_BYTES
+        {
             let Some((_, evicted)) = self.entries.pop_front() else { return };
             self.bytes -= evicted.bytes;
         }
@@ -209,4 +228,16 @@ impl Renderer {
         self.target_write_revisions.retain(|key,_|used.contains(key));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recent_snapshots_parks_small_snapshots_and_bounded_immutable_images_only() {
+    assert!(RecentSnapshots::can_park("snapshot:glyph:1", 64, 64, 64 * 64 * 4));
+    assert!(!RecentSnapshots::can_park("snapshot:big:1", 128, 64, 128 * 64 * 4));
+    assert!(RecentSnapshots::can_park("image:1:hover.png@3", 1280, 720, 1280 * 720 * 4));
+    assert!(!RecentSnapshots::can_park("image:1:huge.png@3", 2048, 2048, 2048 * 2048 * 4));
+    assert!(!RecentSnapshots::can_park("image:1:empty.png@3", 0, 0, 0));
+    assert!(!RecentSnapshots::can_park("surface:1:__crysirror_surface/0", 64, 64, 64 * 64 * 4));
+    assert!(!RecentSnapshots::can_park("backdrop", 1280, 720, 1280 * 720 * 4));
 }

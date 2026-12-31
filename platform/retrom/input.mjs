@@ -236,18 +236,23 @@ export class InputLatch {
 }
 
 export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onTextCommit, onTextPreedit, onEditorKey, onUserGesture }) {
-  const win = canvas.ownerDocument?.defaultView ?? globalThis;
+  const doc = canvas.ownerDocument ?? null;
+  const win = doc?.defaultView ?? globalThis;
   let downLo = 0;
   let downHi = 0;
   let pointerX = 0;
   let pointerY = 0;
+  let lastSentX = null;
+  let lastSentY = null;
+  let pendingMove = null;
+  let moveRafId = null;
   let imeActive = false;
   let composing = false;
 
   // Hidden in-canvas IME input scoped strictly to canvas.parentElement.
   let imeInput = null;
-  if (canvas.parentElement && canvas.ownerDocument) {
-    imeInput = canvas.ownerDocument.createElement("input");
+  if (canvas.parentElement && doc) {
+    imeInput = doc.createElement("input");
     imeInput.type = "text";
     imeInput.autocomplete = "off";
     imeInput.autocapitalize = "off";
@@ -269,6 +274,8 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   }
 
   const emit = (pressedLo = 0, pressedHi = 0, pointerMoved = false) => {
+    lastSentX = pointerX;
+    lastSentY = pointerY;
     onState({
       downLo: downLo >>> 0,
       downHi: downHi >>> 0,
@@ -280,7 +287,38 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     });
   };
 
-  const setBitDown = (bit, isDown) => {
+  const MODIFIER_BITS = new Set([
+    BUTTON_BITS.CTRL,
+    BUTTON_BITS.SHIFT,
+    BUTTON_BITS.ALT,
+  ]);
+
+  const clearBitIfDown = (bit) => {
+    const [lo, hi] = bitToPair(bit);
+    if ((downLo & lo) !== 0 || (downHi & hi) !== 0) {
+      downLo = (downLo & ~lo) >>> 0;
+      downHi = (downHi & ~hi) >>> 0;
+      return true;
+    }
+    return false;
+  };
+
+  const reconcileModifiers = (event, ignoreBit = null) => {
+    if (!event) return false;
+    let changed = false;
+    if (ignoreBit !== BUTTON_BITS.CTRL && event.ctrlKey === false) {
+      if (clearBitIfDown(BUTTON_BITS.CTRL)) changed = true;
+    }
+    if (ignoreBit !== BUTTON_BITS.SHIFT && event.shiftKey === false) {
+      if (clearBitIfDown(BUTTON_BITS.SHIFT)) changed = true;
+    }
+    if (ignoreBit !== BUTTON_BITS.ALT && event.altKey === false) {
+      if (clearBitIfDown(BUTTON_BITS.ALT)) changed = true;
+    }
+    return changed;
+  };
+
+  const setBitDown = (bit, isDown, pointerMoved = false) => {
     const [lo, hi] = bitToPair(bit);
     let pressedLo = 0;
     let pressedHi = 0;
@@ -295,24 +333,59 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       downLo = (downLo & ~lo) >>> 0;
       downHi = (downHi & ~hi) >>> 0;
     }
-    emit(pressedLo, pressedHi, false);
+    emit(pressedLo, pressedHi, pointerMoved);
   };
 
-  const updatePointer = (event) => {
+  const updatePointerCoords = (clientX, clientY) => {
     const rect = canvas.getBoundingClientRect();
     const logical = getLogicalSize();
     if (rect.width > 0 && rect.height > 0) {
-      const nx = (event.clientX - rect.left) / rect.width;
-      const ny = (event.clientY - rect.top) / rect.height;
+      const nx = (clientX - rect.left) / rect.width;
+      const ny = (clientY - rect.top) / rect.height;
       pointerX = Math.max(0, Math.min(logical.width - 1, Math.round(nx * logical.width)));
       pointerY = Math.max(0, Math.min(logical.height - 1, Math.round(ny * logical.height)));
     }
   };
 
+  const updatePointer = (event) => {
+    updatePointerCoords(event.clientX, event.clientY);
+  };
+
+  const cancelPendingMove = () => {
+    if (moveRafId !== null && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(moveRafId);
+    }
+    moveRafId = null;
+    pendingMove = null;
+  };
+
+  const flushPendingMove = () => {
+    moveRafId = null;
+    const move = pendingMove;
+    pendingMove = null;
+    if (!move || isDialogOpen?.()) return;
+    updatePointerCoords(move.clientX, move.clientY);
+    if (pointerX !== lastSentX || pointerY !== lastSentY) {
+      emit(0, 0, true);
+    }
+  };
+
   const onPointerMove = (event) => {
     if (isDialogOpen?.()) return;
-    updatePointer(event);
-    emit(0, 0, true);
+    const modCleared = reconcileModifiers(event);
+    if (modCleared || typeof win.requestAnimationFrame !== "function") {
+      cancelPendingMove();
+      updatePointer(event);
+      const moved = pointerX !== lastSentX || pointerY !== lastSentY;
+      if (modCleared || moved) {
+        emit(0, 0, moved);
+      }
+      return;
+    }
+    pendingMove = { clientX: event.clientX, clientY: event.clientY };
+    if (moveRafId === null) {
+      moveRafId = win.requestAnimationFrame(flushPendingMove);
+    }
   };
 
   const mouseBit = (button) => {
@@ -359,7 +432,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       imeActive &&
       !isDialogOpen?.() &&
       imeInput &&
-      canvas.ownerDocument?.activeElement !== imeInput
+      doc?.activeElement !== imeInput
     ) {
       imeInput.focus({ preventScroll: true });
     }
@@ -372,28 +445,40 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   const onPointerDown = (event) => {
     if (isDialogOpen?.()) return;
     onUserGesture?.();
+    const hadPendingMove = pendingMove !== null;
+    cancelPendingMove();
+    const modCleared = reconcileModifiers(event);
     updatePointer(event);
+    const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
     const bit = mouseBit(event.button);
     if (bit !== null) {
       event.preventDefault();
       try {
         canvas.setPointerCapture?.(event.pointerId);
       } catch {}
-      setBitDown(bit, true);
+      setBitDown(bit, true, moved);
+    } else if (modCleared || moved) {
+      emit(0, 0, moved);
     }
     ensureImeFocus();
   };
 
   const onPointerUp = (event) => {
+    const hadPendingMove = pendingMove !== null;
+    cancelPendingMove();
+    const modCleared = reconcileModifiers(event);
     const bit = mouseBit(event.button);
     if (bit !== null) {
       updatePointer(event);
+      const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
       try {
         if (canvas.hasPointerCapture?.(event.pointerId)) {
           canvas.releasePointerCapture(event.pointerId);
         }
       } catch {}
-      setBitDown(bit, false);
+      setBitDown(bit, false, moved);
+    } else if (modCleared) {
+      emit(0, 0, false);
     }
   };
 
@@ -402,10 +487,14 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return;
     event.preventDefault();
     onUserGesture?.();
+    const hadPendingMove = pendingMove !== null;
+    cancelPendingMove();
+    reconcileModifiers(event);
     updatePointer(event);
+    const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
     const bit = event.deltaY < 0 ? BUTTON_BITS.WHEEL_UP : BUTTON_BITS.WHEEL_DOWN;
     const [lo, hi] = bitToPair(bit);
-    emit(lo, hi, false);
+    emit(lo, hi, moved);
   };
 
   const onContextMenu = (event) => {
@@ -439,13 +528,21 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
 
   const onKeyDown = (event) => {
     if (isDialogOpen?.()) return;
-    if (composing || event.isComposing || event.keyCode === 229) return;
-    onUserGesture?.();
     const bit = mapKeyCodeToBit(event.code);
+    const modCleared = reconcileModifiers(event, bit);
+    if (composing || event.isComposing || event.keyCode === 229) {
+      if (modCleared) emit(0, 0, false);
+      return;
+    }
+    onUserGesture?.();
+    if (pendingMove !== null) {
+      flushPendingMove();
+    }
     if (imeActive && imeInput && event.target === imeInput) {
       const isSelectAll = (event.ctrlKey || event.metaKey) && bit === BUTTON_BITS.KEY_A;
       if (bit !== null && (EDITOR_ONLY_BITS.has(bit) || isSelectAll)) {
         event.preventDefault();
+        if (modCleared) emit(0, 0, false);
         const [klo, khi] = bitToPair(bit);
         const [mlo, mhi] = modifierMask(event);
         onEditorKey?.(klo, khi, mlo, mhi);
@@ -456,6 +553,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
         setBitDown(bit, true);
         return;
       }
+      if (modCleared) emit(0, 0, false);
       // Leave printable keys, Space, and Ctrl+V paste untouched for native
       // `imeInput` insertion (`input` -> `onTextCommit`).
       return;
@@ -465,25 +563,39 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
         event.preventDefault();
       }
       setBitDown(bit, true);
+    } else if (modCleared) {
+      emit(0, 0, false);
     }
   };
 
   const onKeyUp = (event) => {
-    if (composing || event.isComposing || event.keyCode === 229) return;
     const bit = mapKeyCodeToBit(event.code);
-    if (bit !== null) {
-      const [lo, hi] = bitToPair(bit);
-      if ((downLo & lo) !== 0 || (downHi & hi) !== 0) {
-        setBitDown(bit, false);
+    const isModifier = bit !== null && MODIFIER_BITS.has(bit);
+    if (!isModifier && (composing || event.isComposing || event.keyCode === 229)) return;
+    let changed = reconcileModifiers(event, bit);
+    if (bit !== null && clearBitIfDown(bit)) {
+      changed = true;
+    }
+    if (changed) {
+      if (pendingMove !== null) {
+        flushPendingMove();
       }
+      emit(0, 0, false);
     }
   };
 
   const onBlur = () => {
+    cancelPendingMove();
     if (downLo !== 0 || downHi !== 0) {
       downLo = 0;
       downHi = 0;
       emit(0, 0, false);
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (doc?.hidden) {
+      onBlur();
     }
   };
 
@@ -517,6 +629,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   win.addEventListener("keydown", onKeyDown);
   win.addEventListener("keyup", onKeyUp);
   win.addEventListener("blur", onBlur);
+  doc?.addEventListener?.("visibilitychange", onVisibilityChange);
   if (imeInput) {
     imeInput.addEventListener("compositionstart", onCompStart);
     imeInput.addEventListener("compositionupdate", onCompUpdate);
@@ -547,6 +660,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       }
     },
     dispose: () => {
+      cancelPendingMove();
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointerup", onPointerUp);
@@ -557,6 +671,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       win.removeEventListener("keydown", onKeyDown);
       win.removeEventListener("keyup", onKeyUp);
       win.removeEventListener("blur", onBlur);
+      doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
       if (imeInput) {
         imeInput.removeEventListener("compositionstart", onCompStart);
         imeInput.removeEventListener("compositionupdate", onCompUpdate);

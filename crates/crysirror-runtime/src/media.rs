@@ -1481,7 +1481,7 @@ impl Workers {
             }
             #[cfg(feature = "video-mpeg")]
             if mpeg::is_input(&mut reader)? {
-                let dec = mpeg::FrameDecoder::open(reader)?;
+                let dec = mpeg::FrameDecoder::open_with_packed_alpha(reader, packed_alpha)?;
                 if let Some(meta) = dec.metadata() {
                     publish_meta(meta)?;
                 }
@@ -1718,7 +1718,12 @@ impl Workers {
         if self.video_decoder.is_none() {
             return Err(TryRecvError::Disconnected);
         }
-        if self.decoded_this_tick >= 2
+        #[cfg(feature = "video-mpeg")]
+        let is_mpeg = matches!(self.video_decoder, Some(WasmVideoDecoder::Mpeg(_)));
+        #[cfg(not(feature = "video-mpeg"))]
+        let is_mpeg = false;
+        if (is_mpeg && self.decoded_this_tick >= 1)
+            || self.decoded_this_tick >= 2
             || (self.decoded_this_tick >= 1
                 && self.decode_budget_spent >= std::time::Duration::from_millis(10))
         {
@@ -1754,8 +1759,11 @@ impl Workers {
                 return Err(TryRecvError::Disconnected);
             }
         };
+        // `mpeg::FrameDecoder::open_with_packed_alpha` emits final half-height RGBA
+        // directly in a single pass, avoiding a double-size allocation + copy.
+        let needs_unpack = (self.packed_alpha && !is_mpeg) || self.side_alpha;
         let needed = frame.rgba.capacity()
-            + if self.packed_alpha || self.side_alpha {
+            + if needs_unpack {
                 frame.rgba.len() / 2
             } else {
                 0
@@ -1767,7 +1775,7 @@ impl Workers {
                 return Err(TryRecvError::Empty);
             }
         };
-        if self.packed_alpha || self.side_alpha {
+        if needs_unpack {
             let unpacked = if self.packed_alpha {
                 unpack_alpha_picture(&mut frame)
             } else {

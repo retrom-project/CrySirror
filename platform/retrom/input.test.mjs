@@ -7,11 +7,25 @@ import test from "node:test";
 import { BUTTON_BITS, attachInput, bitToPair } from "./input.mjs";
 
 function createFakeDom() {
+  const docListeners = new Map();
   const doc = {
     activeElement: null,
     defaultView: null,
+    hidden: false,
     createElement(tag) {
       return makeElement(tag, doc);
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(docListeners.get(type) ?? [])]) {
+        fn({ type, target: doc, ...event });
+      }
     },
   };
 
@@ -226,4 +240,117 @@ test("attachInput routes ASCII/CJK IME commits, editor keys, and Enter/Escape/Ta
 
   handle.dispose();
   assert.equal(host.children.includes(imeInput), false);
+});
+
+test("attachInput prevents sticky CTRL/SHIFT/ALT across IME composition, missed keyup, and visibilitychange", () => {
+  const { doc, win, canvas } = createFakeDom();
+  const states = [];
+  const handle = attachInput(canvas, {
+    getLogicalSize: () => ({ width: 1280, height: 720 }),
+    isDialogOpen: () => false,
+    onState: (s) => states.push(s),
+  });
+
+  const [ctrlLo] = bitToPair(BUTTON_BITS.CTRL);
+  const [shiftLo] = bitToPair(BUTTON_BITS.SHIFT);
+  const [, altHi] = bitToPair(BUTTON_BITS.ALT);
+
+  // 1. Control keyup must never be dropped even if CJK IME flags isComposing / keyCode 229.
+  win.dispatch("keydown", { code: "ControlLeft", ctrlKey: true });
+  assert.equal(states.at(-1).downLo & ctrlLo, ctrlLo);
+  win.dispatch("keyup", { code: "ControlLeft", ctrlKey: false, isComposing: true, keyCode: 229 });
+  assert.equal(states.at(-1).downLo & ctrlLo, 0, "CTRL keyup must clear during IME composition");
+
+  // 2. Missed keyup (e.g. OS shortcut or browser focus quirk) is reconciled immediately on pointermove.
+  win.dispatch("keydown", { code: "ControlRight", ctrlKey: true });
+  win.dispatch("keydown", { code: "ShiftLeft", ctrlKey: true, shiftKey: true });
+  win.dispatch("keydown", { code: "AltLeft", ctrlKey: true, shiftKey: true, altKey: true });
+  assert.equal(states.at(-1).downLo & (ctrlLo | shiftLo), ctrlLo | shiftLo);
+  assert.equal(states.at(-1).downHi & altHi, altHi);
+  canvas.dispatch("pointermove", { clientX: 200, clientY: 150, ctrlKey: false, shiftKey: false, altKey: false });
+  assert.equal(states.at(-1).downLo, 0, "pointermove ctrlKey/shiftKey=false must clear stale bits");
+  assert.equal(states.at(-1).downHi, 0, "pointermove altKey=false must clear stale ALT bit");
+
+  // 3. Stale CTRL is also reconciled on pointerdown and cleared when document becomes hidden.
+  win.dispatch("keydown", { code: "ControlLeft", ctrlKey: true });
+  assert.equal(states.at(-1).downLo & ctrlLo, ctrlLo);
+  canvas.dispatch("pointerdown", { button: 0, clientX: 220, clientY: 160, pointerId: 1, ctrlKey: false });
+  assert.equal(states.at(-1).downLo & ctrlLo, 0, "pointerdown ctrlKey=false must clear stale CTRL");
+  assert.equal(states.at(-1).downLo & bitToPair(BUTTON_BITS.MOUSE_LEFT)[0], bitToPair(BUTTON_BITS.MOUSE_LEFT)[0]);
+  canvas.dispatch("pointerup", { button: 0, clientX: 220, clientY: 160, pointerId: 1, ctrlKey: false });
+
+  win.dispatch("keydown", { code: "ControlLeft", ctrlKey: true });
+  assert.equal(states.at(-1).downLo & ctrlLo, ctrlLo);
+  doc.hidden = true;
+  doc.dispatch("visibilitychange");
+  assert.equal(states.at(-1).downLo, 0, "visibilitychange(hidden) must release held keys");
+
+  handle.dispose();
+});
+
+test("attachInput coalesces pointermove bursts per rAF, deduplicates coords, and flushes synchronously on click", () => {
+  const { win, canvas } = createFakeDom();
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  let rectCalls = 0;
+  canvas.getBoundingClientRect = () => {
+    rectCalls += 1;
+    return { left: 100, top: 50, width: 640, height: 360 };
+  };
+  win.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  win.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const flushRaf = () => {
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb();
+  };
+
+  const states = [];
+  const handle = attachInput(canvas, {
+    getLogicalSize: () => ({ width: 1280, height: 720 }),
+    isDialogOpen: () => false,
+    onState: (s) => states.push(s),
+  });
+
+  // 10 high-frequency pointermove events in one frame -> 1 rAF, 1 getBoundingClientRect, 1 onState.
+  for (let i = 1; i <= 10; i++) {
+    canvas.dispatch("pointermove", { clientX: 100 + i * 10, clientY: 50 + i * 5 });
+  }
+  assert.equal(states.length, 0, "moves must wait for rAF flush");
+  assert.equal(rectCalls, 0, "layout query must be deferred until rAF flush");
+  assert.equal(rafQueue.size, 1, "only one rAF callback should be scheduled");
+  flushRaf();
+  assert.equal(states.length, 1);
+  assert.equal(rectCalls, 1);
+  assert.equal(states[0].x, 200);
+  assert.equal(states[0].y, 100);
+  assert.equal(states[0].pointerMoved, true);
+
+  // Duplicate logical coordinates must not emit redundant state messages.
+  canvas.dispatch("pointermove", { clientX: 200, clientY: 100 });
+  flushRaf();
+  assert.equal(states.length, 1, "identical logical (x, y) must be deduplicated");
+
+  // Pending move followed immediately by pointerdown cancels rAF and delivers fresh click coords + pointerMoved.
+  canvas.dispatch("pointermove", { clientX: 300, clientY: 150 });
+  assert.equal(rafQueue.size, 1);
+  canvas.dispatch("pointerdown", { button: 0, clientX: 320, clientY: 160, pointerId: 1 });
+  assert.equal(rafQueue.size, 0, "pointerdown must cancel pending move rAF");
+  assert.equal(states.length, 2);
+  assert.equal(states[1].x, 440);
+  assert.equal(states[1].y, 220);
+  assert.equal(states[1].pointerMoved, true);
+  assert.equal(states[1].pressedLo, bitToPair(BUTTON_BITS.MOUSE_LEFT)[0]);
+
+  // Dispose cancels any pending rAF so no callback fires after teardown.
+  canvas.dispatch("pointermove", { clientX: 350, clientY: 180 });
+  assert.equal(rafQueue.size, 1);
+  handle.dispose();
+  assert.equal(rafQueue.size, 0);
 });

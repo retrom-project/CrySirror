@@ -1735,6 +1735,12 @@ impl Renderer {
         if self.textures.contains_key(key) {
             return Ok(true);
         }
+        if key.starts_with("image:") {
+            if let Some(texture) = self.recent_snapshots.take(key) {
+                self.textures.insert(key.to_owned(), texture);
+                return Ok(true);
+            }
+        }
         let Some(image) = assets.image_for(ClientId(owner), asset)? else {
             return Ok(false);
         };
