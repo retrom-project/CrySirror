@@ -166,7 +166,15 @@ impl N2SystemVm {
             && self.shortcut_job.is_none()
             && self.native_dialog.is_none()
         {
-            if let Some(path) = self
+            if input.buttons_pressed & buttons::MOUSE_RIGHT != 0 {
+                if self.text_switch("SYSTEM_text_erase", false)? {
+                    self.machine
+                        .variables
+                        .insert("SYSTEM_text_erase".into(), Value::Boolean(false));
+                } else {
+                    self.trigger_shortcut(host, "m")?;
+                }
+            } else if let Some(path) = self
                 .shortcuts
                 .iter()
                 .find(|(mask, _)| input.buttons_pressed & **mask != 0)

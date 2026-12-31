@@ -52,13 +52,14 @@ impl N2SystemVm {
     }
     pub(super) fn append_backlog_entry(
         &mut self,
-        mut text: String,
+        text: String,
         voice: String,
         speaker: String,
     ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
+        let mut text: String = text.chars().map(text::normalize_display_char).collect();
         if self.history_newline {
             text.insert(0, '\n');
         }
@@ -117,7 +118,7 @@ impl N2SystemVm {
         )?;
         let mut command = self.entity_group(id)?;
         command["layer"]["rect"] = json!([x, y, width, height]);
-        command["layer"]["order"] = json!([args.priority(1)?, 0]);
+        command["layer"]["order"] = json!([self.effective_priority(id, args.priority(1)?), 1]);
         self.submit(host, vec![command], vec![])?;
         self.backlogs.insert(
             id,
@@ -160,6 +161,7 @@ impl N2SystemVm {
                 }
                 let page = Page {
                     vertical_glyphs: backlog.style.vertical_glyphs,
+                    style: Some(backlog.style.clone()),
                     parts: vec![Part::Text(plain, backlog.style.clone())],
                     bounds: [backlog.width, 32767],
                     spacing: [0, backlog.pitch as i32],

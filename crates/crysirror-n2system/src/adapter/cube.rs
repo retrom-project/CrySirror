@@ -355,7 +355,8 @@ impl N2SystemVm {
                 published: None,
             };
             let parent = self.entities.render_parent(id)?;
-            self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[args.priority(1)?,0],"rect":[0,0,extent[0],extent[1]],"paint":{"kind":"group"}}})],vec![])?;
+            let order = self.effective_priority(id, args.priority(1)?);
+            self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[order,0],"rect":[0,0,extent[0],extent[1]],"paint":{"kind":"group"}}})],vec![])?;
             self.cubes.insert(id, cube);
             self.sample_cubes(host)?;
         }

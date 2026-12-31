@@ -41,6 +41,9 @@ impl N2SystemVm {
                         return Ok(false);
                     };
                     state.image = None;
+                    if let Some(asset) = image.paint.get("asset").and_then(Json::as_str) {
+                        self.cache_image_size(asset, image.size);
+                    }
                     image
                 } else {
                     let image = self
@@ -86,8 +89,9 @@ impl N2SystemVm {
                 let mut layer = self.layer(host, id)?;
                 layer["rect"][0] = json!(position[0]);
                 layer["rect"][1] = json!(position[1]);
+                let z = self.effective_priority(id, args.priority(1)?);
                 self.submit(host,vec![json!({"op":"set_rect","id":id,"rect":layer["rect"]})],vec![json!({"op":"put","widget":{
-                    "id":id,"kind":"button","rect":track.bounds(),"z":args.priority(1)?,"interaction_only":true,
+                    "id":id,"kind":"button","rect":track.bounds(),"z":z,"interaction_only":true,
                     "keyboard_navigation":false,"keyboard_activation":false,"focus_follows_pointer":true,
                 }})])?;
                 self.scrollbars.insert(
@@ -147,6 +151,9 @@ impl N2SystemVm {
         let ids = self.scrollbars.keys().copied().collect::<Vec<_>>();
         let mut changes = Vec::new();
         for id in ids {
+            if self.interrupt.is_some() && !self.is_interrupt_entity(id) {
+                continue;
+            }
             let layer = self.layer(host, id)?;
             let interaction: WidgetInteraction = serde_json::from_slice(
                 &host.query_engine(self.client, EngineQuery::UiInteraction(id))?,

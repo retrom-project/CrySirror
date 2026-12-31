@@ -262,6 +262,16 @@ impl N2SystemVm {
             if layer["paint"]["kind"] == "group" && matches!(entity.kind, Kind::Visual) {
                 continue;
             }
+            if target.is_some() && layer["blend"].get("stored_byte").is_some() {
+                let mode = Self::blend_mode_name(&layer["blend"]);
+                commands.push(json!({"op":"set_blend","id":id,"blend":mode}));
+            } else if target.is_none()
+                && layer["blend"].get("stored_byte").is_none()
+                && !self.has_rgba_mask_ancestor(id)
+            {
+                let mode = Self::blend_mode_name(&layer["blend"]);
+                commands.push(json!({"op":"set_blend","id":id,"blend":Self::n2_blend(mode)}));
+            }
             commands.push(json!({"op":"set_output","id":id,"target":target}));
         }
         self.submit(host, commands, vec![])?;

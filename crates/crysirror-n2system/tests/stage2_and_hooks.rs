@@ -1060,4 +1060,335 @@ chapter main
             "Save(1) thumbnail must succeed through prepare_canvas_images without prepare_scoped_frame_captures"
         );
     }
+
+    #[test]
+    fn wave4_d12_to_d19_and_v01_to_v06_regressions() {
+        let temp = TempDir::new("wave4-regressions");
+        let assets = temp.path().join("assets");
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        write_tiny_png(&assets.join("cg/bg.png"));
+        // Distinct RGB channels so stencil plane is an RGBA matte (scalar_coverage != Some(true))
+        {
+            let mut rgba = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                rgba.extend_from_slice(&[255, 128, 64, 255]);
+            }
+            let surface = crysirror_image::ImageSurface {
+                width: 4,
+                height: 4,
+                rgba,
+            };
+            fs::write(
+                assets.join("cg/mask.png"),
+                crysirror_image::encode_png(&surface).unwrap(),
+            )
+            .unwrap();
+        }
+        write_tiny_png(&assets.join("cg/icon_00.png"));
+        write_tiny_png(&assets.join("cg/icon_01.png"));
+
+        let main_script = r##"
+chapter main
+{
+    SetShortcut("M", "nss/sys_menu.nss");
+
+    // D-14: ClearScore(LOCAL) must preserve SYSTEM_* variables while clearing normal vars
+    $SYSTEM_text_waitkey = 1;
+    $local_tmp = 99;
+    ClearScore(LOCAL);
+    $after_sys = $SYSTEM_text_waitkey;
+    $after_tmp = $local_tmp;
+
+    // D-13: false + number must perform numeric addition, and #SYSTEM_play_time starts at 0
+    $init_pt = #SYSTEM_play_time;
+    $pt = false;
+    $pt += 78;
+    $hours = $pt / 3600;
+
+    // V-01: Quoted "#FFFFFF" must NOT pollute flags["FFFFFF"] = 0 and turn unquoted #FFFFFF black!
+    $quoted_white = "#FFFFFF";
+    SetFont("default", 24, #FFFFFF, #000000, 500, AROUND);
+
+    // V-05: CreateText without ruby must have top margin 0 (not 15px)
+    CreateText("txt_v05", 20, 10, 10, 200, 40, "Hello");
+
+    // V-04: Normal texture uses Blend::StoredByte; SetSurface & rgba CreateMask downgrade safely
+    CreateTexture("tex_v04", 10, 0, 0, "cg/bg.png");
+    CreateSurface("surf_v04", 100, 100, 0, false);
+    CreateColor("surf_child", 11, 0, 0, 100, 100, "RED");
+    SetSurface("surf_child", "surf_v04");
+    CreateMask("mask_v04", 12, 0, 0, "cg/mask.png", false);
+    CreateTexture("mask_v04/tex_masked", 13, 0, 0, "cg/bg.png");
+
+    // D-15: Case-insensitive CreateProcess + graceful degradation on missing process routine
+    $proc_ran = 0;
+    CreateProcess("proc1", 10, 0, 0, "CaseProc");
+    Request("proc1", Start);
+    CreateProcess("proc_missing", 10, 0, 0, "NoSuchRoutine");
+
+    // D-18: Backlog with GBK-decoded 0x81 0x40 (丂) normalizes to fullwidth space
+    SetBacklog("丂LogLine");
+
+    // V-01 + D-14 + D-18 + V-06: LoadText snapshots #FFFFFF style; WaitText before Enter does
+    // not deadlock; Wait-cursor icon spawns on <K> and cleans up after advance.
+    CreateWindow("box1", 30, 0, 0, 600, 120, false);
+    LoadText("main", "box1", "t01", 600, 120, 0, 0);
+    WaitText("@t01", 500);
+    SetFont("default", 24, #000000, #000000, 500, AROUND);
+    $SYSTEM_text_icon_line = "cg/icon_%02d.png#2";
+    Request("@t01", Enter);
+    WaitText("@t01", null);
+
+    WriteFile("wave4_result.txt", $pt + "|" + $init_pt + "|" + $after_sys + "|" + $after_tmp + "|" + $proc_ran);
+
+<PRE box1>
+[t01]
+丂Test<K>
+</PRE>
+}
+
+function caseproc()
+{
+    $proc_ran = 1;
+}
+"##;
+        let menu_script = r#"
+chapter main
+{
+    // D-16 + D-19: VIDEO capture & interrupt layering above 500_000_000
+    CreateTexture("vid_cap", 10, 0, 0, "VIDEO");
+
+    // D-17: Wildcard Fade("bk*", 0, 0) must NOT hide Backlog entity
+    CreateBacklog("bk_log", 10010, 0, 0, 400, 200);
+    Fade("bk*", 0, 0, null, true);
+
+    // D-15: Full-screen choice hitbox must NOT swallow MOUSE_RIGHT close check
+    CreateChoice("me_cancel");
+    CreateColor("me_cancel/MouseUsual/hit", 50, 0, 0, 800, 600, "BLACK");
+    Request("me_cancel/MouseUsual/hit", Erase);
+
+    // V-03: Save(1) thumbnail scales to #SYSTEM_save_thumbnail_{width,height}
+    #SYSTEM_save_thumbnail_width = 160;
+    #SYSTEM_save_thumbnail_height = 90;
+    Save(1);
+
+    $menu_loop = true;
+    while ($menu_loop) {
+        if ($SYSTEM_r_button_down) {
+            $menu_loop = false;
+        }
+        Wait(16);
+    }
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+        fs::write(assets.join("nss/sys_menu.nss"), format!("\u{FEFF}{menu_script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "HelloTestLogLine　丂");
+        rt.set_canvas_image_presenter(true);
+
+        let tick_once = |rt: &mut Runtime, input: InputFrame| -> Result<()> {
+            rt.tick(16, input)?;
+            rt.prepare_canvas_images(|request, _| {
+                let [w, h] = request.size;
+                Ok(Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(vec![160u8; (w * h * 4) as usize]),
+                ))))
+            })?;
+            Ok(())
+        };
+
+        // 1. Run until dialogue hits <K> and spawns WAIT_ICON_LAYER_ID (u32::MAX - 7)
+        let mut saw_wait_icon = false;
+        for _ in 0..200 {
+            tick_once(&mut rt, InputFrame::default()).unwrap();
+            if rt.host.engine.layers.get(ClientId(1), u32::MAX - 7).is_some() {
+                saw_wait_icon = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_wait_icon, "V-06: wait-cursor icon must spawn when dialogue pauses on <K>");
+
+        // Check V-01 (white dialogue glyphs), D-18 (0 丂, has 　), V-04 (StoredByte vs downgraded), V-05 (margin y < 10)
+        let mut saw_white_dialogue = false;
+        let mut saw_fullwidth_space = false;
+        let mut saw_4e02 = false;
+        let mut saw_v05_tight_top = false;
+        let mut saw_stored_byte_bg = false;
+        let mut saw_downgraded_surf = false;
+        let mut saw_downgraded_masked = false;
+        for id in 1..400u32 {
+            let Some(l) = rt.host.engine.layers.get(ClientId(1), id) else {
+                continue;
+            };
+            match &l.paint {
+                crysirror_scene::layer::Paint::GlyphRun { glyphs, .. } => {
+                    if glyphs.iter().any(|g| g.character == '\u{4e02}') {
+                        saw_4e02 = true;
+                    }
+                    if glyphs.iter().any(|g| g.character == '\u{3000}') {
+                        saw_fullwidth_space = true;
+                    }
+                    if glyphs.iter().any(|g| g.character == 'T' && g.color == Some([255, 255, 255, 255])) {
+                        saw_white_dialogue = true;
+                    }
+                    if glyphs.iter().any(|g| g.character == 'H')
+                        && glyphs.first().is_some_and(|g| g.baseline[1] < 10.0)
+                    {
+                        saw_v05_tight_top = true;
+                    }
+                }
+                crysirror_scene::layer::Paint::Image { asset, .. } if asset.contains("bg.png") => {
+                    if l.order[0] == 10
+                        && matches!(
+                            l.blend,
+                            crysirror_scene::layer::Blend::StoredByte {
+                                force_source_opaque: false,
+                                force_output_opaque: false,
+                                ..
+                            }
+                        )
+                        && serde_json::to_value(l.blend).unwrap()["stored_byte"]["mode"] == json!("normal")
+                    {
+                        saw_stored_byte_bg = true;
+                    }
+                    if l.order[0] == 13 && !matches!(l.blend, crysirror_scene::layer::Blend::StoredByte { .. }) {
+                        saw_downgraded_masked = true;
+                    }
+                }
+                crysirror_scene::layer::Paint::Solid { color } if *color == [255, 0, 0, 255] => {
+                    if !matches!(l.blend, crysirror_scene::layer::Blend::StoredByte { .. }) {
+                        saw_downgraded_surf = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_white_dialogue, "V-01: dialogue glyph must keep snapshotted #FFFFFF white (not black)");
+        assert!(saw_fullwidth_space && !saw_4e02, "D-18: 丂 must normalize to U+3000 in dialogue");
+        assert!(saw_v05_tight_top, "V-05: CreateText top glyph must not be pushed down by 15px margin");
+        assert!(saw_stored_byte_bg, "V-04: normal CreateTexture must emit Blend::StoredByte Normal");
+        assert!(saw_downgraded_surf, "V-04: SetSurface routed layer must downgrade off StoredByte");
+        assert!(saw_downgraded_masked, "V-04: rgba CreateMask child must downgrade off StoredByte");
+
+        // 2. Press MOUSE_RIGHT to open sys_menu.nss interrupt (D-15)
+        tick_once(
+            &mut rt,
+            InputFrame {
+                pointer_x: 400,
+                pointer_y: 300,
+                buttons_down: buttons::MOUSE_RIGHT,
+                buttons_pressed: buttons::MOUSE_RIGHT,
+            },
+        )
+        .unwrap();
+        for _ in 0..80 {
+            tick_once(&mut rt, InputFrame { pointer_x: 400, pointer_y: 300, ..Default::default() }).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let diag_menu = diagnostics_json(&rt);
+        assert!(diag_menu["error"].is_null(), "menu error: {diag_menu}");
+        assert!(
+            diag_menu["active_threads"].to_string().contains("sys_menu"),
+            "D-15: right-click must open sys_menu.nss: {diag_menu}"
+        );
+
+        // Verify D-16 + D-17 + D-18: Backlog inside interrupt has order >= 500_000_000, secondary 1, opacity 255, 0 丂
+        let mut saw_interrupt_backlog = false;
+        for id in 1..600u32 {
+            if let Some(l) = rt.host.engine.layers.get(ClientId(1), id)
+                && l.order[0] >= 500_000_000
+                && l.order[1] == 1
+                && l.opacity == 255
+                && let crysirror_scene::layer::Paint::GlyphRun { glyphs, .. } = &l.paint
+                && !glyphs.is_empty()
+            {
+                assert!(
+                    glyphs.iter().all(|g| g.character != '\u{4e02}'),
+                    "D-18: backlog must normalize 丂 -> U+3000"
+                );
+                saw_interrupt_backlog = true;
+            }
+        }
+        assert!(saw_interrupt_backlog, "D-16 + D-17: interrupt backlog must stay opaque at order >= 500_000_000");
+
+        // Verify V-03: Save(1) thumbnail scaled to 160x90
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let thumb_bytes = crysirror_resource::read_all(
+            storage
+                .open_read(&VfsPath::new(Mount::Save, "n2system-v1/0001/thum.npf").unwrap())
+                .expect("V-03: Save(1) thum.npf missing")
+                .as_ref(),
+            1024 * 1024,
+        )
+        .unwrap();
+        let thumb_img = crysirror_image::DecoderRegistry::default()
+            .decode("thum.npf", &thumb_bytes)
+            .unwrap();
+        assert_eq!([thumb_img.width, thumb_img.height], [160, 90], "V-03: thum.npf must scale to 160x90");
+
+        // 3. Press MOUSE_RIGHT while hovering full-screen me_cancel choice to close sys_menu.nss (D-15)
+        tick_once(
+            &mut rt,
+            InputFrame {
+                pointer_x: 400,
+                pointer_y: 300,
+                buttons_down: buttons::MOUSE_RIGHT,
+                buttons_pressed: buttons::MOUSE_RIGHT,
+            },
+        )
+        .unwrap();
+        for _ in 0..80 {
+            tick_once(&mut rt, InputFrame { pointer_x: 400, pointer_y: 300, ..Default::default() }).unwrap();
+            if !diagnostics_json(&rt)["active_threads"].to_string().contains("sys_menu") {
+                break;
+            }
+        }
+        assert!(
+            !diagnostics_json(&rt)["active_threads"].to_string().contains("sys_menu"),
+            "D-15: right-click over full-screen choice hitbox must close sys_menu.nss"
+        );
+
+        // 4. Press ENTER to advance past <K> and page end -> finish script & verify wait icon cleaned up
+        for f in 0..120 {
+            let mut inp = InputFrame::default();
+            if f % 10 == 0 {
+                inp.buttons_down = buttons::ENTER;
+                inp.buttons_pressed = buttons::ENTER;
+            }
+            tick_once(&mut rt, inp).unwrap();
+            if rt.all_halted() {
+                break;
+            }
+        }
+        let diag_end = diagnostics_json(&rt);
+        assert!(diag_end["error"].is_null(), "unexpected error at end: {diag_end}");
+        assert!(rt.all_halted(), "VM must halt cleanly after advancing <K>: {diag_end}");
+        assert!(
+            rt.host.engine.layers.get(ClientId(1), u32::MAX - 7).is_none(),
+            "V-06: wait-cursor icon must be destroyed after advancing"
+        );
+        let res_bytes = crysirror_resource::read_all(
+            storage
+                .open_read(&VfsPath::new(Mount::Save, "wave4_result.txt").unwrap())
+                .unwrap()
+                .as_ref(),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(resource::decode(&res_bytes, "auto").unwrap().trim(), "78|0|1|0|1");
+    }
 }

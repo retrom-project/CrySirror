@@ -2,6 +2,64 @@
 use super::*;
 use crate::text::{self, Page, Part};
 
+const WAIT_ICON_LAYER_ID: u32 = u32::MAX - 7;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct WaitIconState {
+    pub parent: Option<u32>,
+    pattern: String,
+    frames: Vec<String>,
+    size: [u32; 2],
+    last_frame: Option<usize>,
+    last_rect: [f32; 4],
+    last_vertical: bool,
+}
+
+fn expand_icon_frames(pattern: &str, resolve: impl Fn(&str) -> Result<String>) -> Vec<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some((fmt_part, count_str)) = trimmed.rsplit_once('#')
+        && let Ok(count) = count_str.trim().parse::<usize>()
+        && (1..=256).contains(&count)
+        && let Some(pct) = fmt_part.find('%')
+        && let Some(rel_d) = fmt_part[pct + 1..].find('d')
+    {
+        let prefix = &fmt_part[..pct];
+        let spec = &fmt_part[pct + 1..pct + 1 + rel_d];
+        let suffix = &fmt_part[pct + 1 + rel_d + 1..];
+        let width = spec
+            .trim_start_matches('0')
+            .parse::<usize>()
+            .unwrap_or(0);
+        let format_idx = |idx: usize| -> String {
+            if width > 0 {
+                format!("{prefix}{idx:0width$}{suffix}")
+            } else {
+                format!("{prefix}{idx}{suffix}")
+            }
+        };
+        for start in [0usize, 1usize] {
+            if resolve(&format_idx(start)).is_ok() {
+                let mut frames = Vec::with_capacity(count);
+                for offset in 0..count {
+                    if let Ok(resolved) = resolve(&format_idx(start + offset)) {
+                        frames.push(resolved);
+                    }
+                }
+                if !frames.is_empty() {
+                    return frames;
+                }
+            }
+        }
+    }
+    if let Ok(resolved) = resolve(trimmed) {
+        return vec![resolved];
+    }
+    Vec::new()
+}
+
 impl N2SystemVm {
     /// Resolve a requested N2System font family cleanly against the host
     /// `FontLibrary`. When `font_priority` is active (from config or active
@@ -127,26 +185,38 @@ impl N2SystemVm {
                     .filter(|p| matches!(p, Part::Text(..) | Part::Ruby(..)))
                     .collect();
                 let id = self.visual(host, current, args, json!({"kind":"group"}), bounds, None)?;
+                let has_ruby = visible_parts.iter().any(|p| matches!(p, Part::Ruby(..)));
+                let margin_y = if has_ruby {
+                    i32::from(self.style.size / 3).clamp(4, 10)
+                } else {
+                    0
+                };
                 let shown = visible_parts.len();
-                self.pages.insert(
-                    id,
-                    Page {
-                        vertical_glyphs: self.style.vertical_glyphs,
-                        parts: visible_parts,
-                        bounds,
-                        spacing: [0, 0],
-                        margin: [0, 15],
-                        shown,
-                        disable_animation: true,
-                        line_read: true,
-                        thread: None,
-                        order: args.priority(1)?,
-                        revision: 1,
-                    },
-                );
-                self.text_dirty.insert(id);
-                state.pending_text = Some((id, 1));
-                return Ok(false);
+                let page = Page {
+                    vertical_glyphs: self.style.vertical_glyphs,
+                    style: Some(self.style.clone()),
+                    parts: visible_parts,
+                    bounds,
+                    spacing: [0, 0],
+                    margin: [0, margin_y],
+                    shown,
+                    disable_animation: true,
+                    line_read: true,
+                    thread: None,
+                    order: self.effective_priority(id, args.priority(1)?),
+                    revision: 1,
+                };
+                if let Some(measurement) = self.measurement.clone() {
+                    let layout = text::layout(&page, measurement.as_ref())?;
+                    self.pages.insert(id, page);
+                    self.publish_text(host, id, layout)?;
+                    self.text_published.insert(id, 1);
+                } else {
+                    self.pages.insert(id, page);
+                    self.text_dirty.insert(id);
+                    state.pending_text = Some((id, 1));
+                    return Ok(false);
+                }
             }
             Builtin::LoadText => {
                 let routine = args.string(0)?;
@@ -287,6 +357,7 @@ impl N2SystemVm {
                         id,
                         Page {
                             vertical_glyphs: self.style.vertical_glyphs,
+                            style: Some(self.style.clone()),
                             parts: Vec::new(),
                             bounds,
                             spacing: [spacing_x, spacing_y],
@@ -320,7 +391,11 @@ impl N2SystemVm {
     }
 
     pub(super) fn clear_text(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
+        if self.wait_icon.as_ref().and_then(|w| w.parent) == Some(id) {
+            self.remove_wait_icon(host)?;
+        }
         self.text_fades.remove(&id);
+        self.text_cursor_ends.remove(&id);
         let page = self
             .pages
             .get_mut(&id)
@@ -351,13 +426,16 @@ impl N2SystemVm {
         block: Option<&str>,
         line: u32,
     ) -> Result<()> {
-        let mut style = self.style.clone();
-        style.vertical_glyphs = self
+        let page_ref = self
             .pages
             .get(&id)
-            .context("N2System missing dialogue page")?
-            .vertical_glyphs;
-        let chunk_idx = self.pages.get(&id).map_or(0, |p| p.parts.len());
+            .context("N2System missing dialogue page")?;
+        let mut style = page_ref
+            .style
+            .clone()
+            .unwrap_or_else(|| self.style.clone());
+        style.vertical_glyphs = page_ref.vertical_glyphs;
+        let chunk_idx = page_ref.parts.len();
         let effective_markup = self
             .translate_markup(
                 markup,
@@ -499,6 +577,11 @@ impl N2SystemVm {
             vec![],
         )?;
         self.entities.nodes.get_mut(&id).unwrap().size = extent.map(|n| n as f32);
+        if let Some(end) = layout.cursor_end {
+            self.text_cursor_ends.insert(id, end);
+        } else {
+            self.text_cursor_ends.remove(&id);
+        }
         self.begin_text_fade(host, id, paint, layout.reveal_positions, initial, instant)?;
         Ok(())
     }
@@ -633,6 +716,170 @@ impl N2SystemVm {
                 self.pages.get_mut(&id).unwrap().line_read = true;
             }
             break;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_wait_icon(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if let Some(icon) = self.wait_icon.as_mut()
+            && icon.parent.take().is_some()
+        {
+            icon.last_frame = None;
+            self.submit(
+                host,
+                vec![json!({"op":"remove","id":WAIT_ICON_LAYER_ID})],
+                vec![],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_wait_icon(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let suppressed = self.interrupt.is_some()
+            || self.native_dialog.is_some()
+            || self.text_switch("SYSTEM_skip", false)?
+            || self.text_switch("SYSTEM_text_erase", false)?
+            || self.text_switch("SYSTEM_text_icon_disable", false)?;
+        if suppressed {
+            return self.remove_wait_icon(host);
+        }
+        let mut waiting: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(id, p)| {
+                p.thread.is_some()
+                    && !p.line_read
+                    && !self.text_dirty.contains(id)
+                    && !self.text_jobs.contains_key(id)
+                    && p.thread
+                        .and_then(|tid| self.threads.get(&tid))
+                        .is_none_or(|s| s.enabled)
+                    && self
+                        .text_fades
+                        .get(id)
+                        .is_none_or(|f| f.clock.complete())
+            })
+            .map(|(&id, p)| (p.order, id))
+            .collect();
+        waiting.sort_unstable();
+        let Some((order, page_id)) = waiting.into_iter().rev().find(|(_, id)| {
+            self.layer(host, *id)
+                .ok()
+                .is_some_and(|l| l["visible"] != false && l["opacity"].as_u64().unwrap_or(255) > 0)
+        }) else {
+            return self.remove_wait_icon(host);
+        };
+        let Some(cursor_end) = self.text_cursor_ends.get(&page_id).copied() else {
+            return self.remove_wait_icon(host);
+        };
+        let page = &self.pages[&page_id];
+        let vertical = page.vertical_glyphs;
+        let auto = self.text_switch("SYSTEM_text_auto", false)?;
+        let line_wait = page.shown < page.parts.len();
+        let lookup_var = |name: &str| -> Option<String> {
+            self.machine
+                .variables
+                .get(name)
+                .and_then(|v| v.string().ok())
+                .filter(|s| !s.trim().is_empty() && s != "null" && s != "false")
+        };
+        let pattern = if auto {
+            lookup_var("SYSTEM_text_icon_auto")
+                .or_else(|| lookup_var("SYSTEM_text_icon_page"))
+                .or_else(|| lookup_var("SYSTEM_text_icon_line"))
+        } else if line_wait {
+            lookup_var("SYSTEM_text_icon_line").or_else(|| lookup_var("SYSTEM_text_icon_page"))
+        } else {
+            lookup_var("SYSTEM_text_icon_page").or_else(|| lookup_var("SYSTEM_text_icon_line"))
+        };
+        let Some(pattern) = pattern else {
+            return self.remove_wait_icon(host);
+        };
+        let need_reload = self
+            .wait_icon
+            .as_ref()
+            .is_none_or(|state| state.pattern != pattern);
+        if need_reload {
+            let frames = expand_icon_frames(&pattern, |p| self.resolve_asset(p));
+            let size = frames
+                .first()
+                .and_then(|first| {
+                    if let Some(&cached) = self.image_sizes.get(first) {
+                        Some(cached)
+                    } else if let Some(images) = self.images.as_ref() {
+                        images.size(first).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([0, 0]);
+            if let Some(first) = frames.first()
+                && size[0] > 0
+                && size[1] > 0
+            {
+                self.cache_image_size(first, size);
+            }
+            let prev_parent = self.wait_icon.as_ref().and_then(|w| w.parent);
+            self.wait_icon = Some(WaitIconState {
+                parent: prev_parent,
+                pattern,
+                frames,
+                size,
+                last_frame: None,
+                last_rect: [0.; 4],
+                last_vertical: false,
+            });
+        }
+        let Some(icon) = self.wait_icon.as_mut() else {
+            return Ok(());
+        };
+        if icon.frames.is_empty() || icon.size[0] == 0 || icon.size[1] == 0 {
+            return self.remove_wait_icon(host);
+        }
+        let frame_idx = ((host.now_ms() / 75) as usize) % icon.frames.len();
+        let w = icon.size[0] as f32;
+        let h = icon.size[1] as f32;
+        let x = cursor_end[0] + 2.;
+        let y = (cursor_end[1] + 2.).max(0.);
+        let rect = [x, y, w, h];
+        let asset = icon.frames[frame_idx].clone();
+        let changed = icon.parent != Some(page_id)
+            || icon.last_frame != Some(frame_idx)
+            || icon.last_rect != rect
+            || icon.last_vertical != vertical;
+        if changed {
+            let need_put = icon.parent != Some(page_id)
+                || icon.last_rect != rect
+                || icon.last_vertical != vertical;
+            icon.parent = Some(page_id);
+            icon.last_frame = Some(frame_idx);
+            icon.last_rect = rect;
+            icon.last_vertical = vertical;
+            let op = if need_put {
+                let mut transform = json!({"pivot_x": w * 0.5, "pivot_y": h * 0.5});
+                if vertical {
+                    transform["rotate"] = json!((-90.0_f32).to_radians());
+                }
+                json!({
+                    "op": "put",
+                    "layer": {
+                        "id": WAIT_ICON_LAYER_ID,
+                        "parent": page_id,
+                        "order": [order, 2],
+                        "rect": rect,
+                        "blend": Self::n2_blend("normal"),
+                        "paint": {"kind": "image", "asset": asset},
+                        "transform": transform
+                    }
+                })
+            } else {
+                json!({
+                    "op": "set_paint",
+                    "id": WAIT_ICON_LAYER_ID,
+                    "paint": {"kind": "image", "asset": asset}
+                })
+            };
+            self.submit(host, vec![op], vec![])?;
         }
         Ok(())
     }

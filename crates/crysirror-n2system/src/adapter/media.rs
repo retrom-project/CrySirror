@@ -364,10 +364,21 @@ impl N2SystemVm {
                     id
                 };
                 let info = host.media_info(self.client, id)?;
-                ensure!(
-                    info.phase != MediaPhase::Failed,
-                    "N2System video decoder failed"
-                );
+                if matches!(info.phase, MediaPhase::Failed)
+                    || (info.size.is_none()
+                        && matches!(info.phase, MediaPhase::Ended | MediaPhase::Stopped))
+                {
+                    log::warn!(
+                        "N2System CreateMovie unavailable/failed for entity {id} ({:?}), continuing gracefully",
+                        info.phase
+                    );
+                    self.movies.remove(&id);
+                    let _ = host.media_request(self.client, MediaRequest::Remove { id });
+                    self.destroy(host, id)?;
+                    state.movie_init = None;
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                }
                 let Some(size) = info.size else {
                     return Ok(false);
                 };
@@ -375,7 +386,9 @@ impl N2SystemVm {
                 let parent = self.entities.render_parent(id)?;
                 let x = self.native_position(host, id, args.value(2), 0., size[0] as f32, 0)?;
                 let y = self.native_position(host, id, args.value(3), 0., size[1] as f32, 1)?;
-                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[args.priority(1)?,0],"rect":[x,y,size[0],size[1]],"paint":{"kind":"image","asset":self.movies[&id].surface}}})],vec![])?;
+                let order = self.effective_priority(id, args.priority(1)?);
+                let blend = self.layer_blend_for(id, "normal");
+                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[order,0],"rect":[x,y,size[0],size[1]],"blend":blend,"paint":{"kind":"image","asset":self.movies[&id].surface}}})],vec![])?;
                 state.movie_init = None;
             }
             Builtin::SetLoopPoint => {

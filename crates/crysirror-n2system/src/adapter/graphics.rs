@@ -113,9 +113,14 @@ impl N2SystemVm {
                 .map(|v| serde_json::from_value(v.clone()))
                 .transpose()?
                 .unwrap_or_default();
+            let needs_standard_blend = stencil.as_ref().is_some_and(|s| s.rgba);
             if filter.stencil != stencil {
                 filter.stencil = stencil;
                 changes.push(json!({"op":"set_filter","id":entity.id,"filter":filter}));
+            }
+            if needs_standard_blend && layer["blend"].get("stored_byte").is_some() {
+                let mode = Self::blend_mode_name(&layer["blend"]);
+                changes.push(json!({"op":"set_blend","id":entity.id,"blend":mode}));
             }
         }
         self.submit(host, changes, vec![])
@@ -212,9 +217,22 @@ impl N2SystemVm {
         } else {
             None
         };
+        let is_video_source = !effect && {
+            let slot = match call.function {
+                Builtin::LoadImage => 1,
+                Builtin::CreateTexture => 4,
+                _ => 8,
+            };
+            args.string(slot)?.eq_ignore_ascii_case("VIDEO")
+        };
         if state.capture.is_none() {
             let order_exclusive = if effect {
-                [args.integer(1)? as i32, i32::MIN]
+                [
+                    self.effective_priority(current, args.integer(1)? as i32),
+                    i32::MIN,
+                ]
+            } else if is_video_source {
+                [INTERRUPT_ORDER_BASE, i32::MIN]
             } else {
                 [i32::MAX, i32::MAX]
             };
@@ -226,6 +244,12 @@ impl N2SystemVm {
         }
         let image = match state.capture.as_mut().unwrap().poll()? {
             ImageProcessState::Pending => return Ok(false),
+            ImageProcessState::Failed(e) if !effect => {
+                log::warn!("N2System screen/video capture unavailable, continuing: {e}");
+                state.capture = None;
+                self.machine.complete(&mut state.thread, Value::Null)?;
+                return Ok(true);
+            }
             ImageProcessState::Failed(e) => bail!("N2System screen capture: {e}"),
             ImageProcessState::Ready(image) => image,
         };

@@ -1079,6 +1079,19 @@ impl Parser<'_> {
                 Kind::Word(s, sigil, quoted) => {
                     if sigil.is_none() && self.eat("(") {
                         Expr::Call(s, self.arguments(true, token.line)?)
+                    } else if quoted
+                        && sigil == Some('#')
+                        && s.len() == 6
+                        && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        // Quoted `"#RRGGBB"` color literals (e.g. `CreateColor(..., "#FFFFFF")`)
+                        // must not pre-populate `self.flags["FFFFFF"] = 0.0` during module load
+                        // and poison unquoted `#FFFFFF` color literals across all scripts.
+                        Expr::Name(Name {
+                            text: s,
+                            flag: true,
+                            explicit: false,
+                        })
                     } else if sigil.is_some() || self.parameters.contains(&s) {
                         Expr::Name(Name {
                             text: s,

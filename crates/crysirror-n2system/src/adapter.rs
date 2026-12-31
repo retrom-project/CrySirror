@@ -30,6 +30,9 @@ use std::{
     sync::Arc,
 };
 
+pub(super) const INTERRUPT_ORDER_BASE: i32 = 500_000_000;
+const IMAGE_SIZE_CACHE_LIMIT: usize = 8192;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -328,6 +331,9 @@ pub struct N2SystemVm {
     stencil_planes: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     stencil_bitmaps: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     rgba_masks: BTreeSet<u32>,
+    image_sizes: BTreeMap<String, [u32; 2]>,
+    text_cursor_ends: BTreeMap<u32, [f32; 2]>,
+    wait_icon: Option<text_host::WaitIconState>,
     text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
     text_hook_hits: u64,
 }
@@ -452,9 +458,111 @@ impl N2SystemVm {
             stencil_planes: BTreeMap::new(),
             stencil_bitmaps: BTreeMap::new(),
             rgba_masks: BTreeSet::new(),
+            image_sizes: BTreeMap::new(),
+            text_cursor_ends: BTreeMap::new(),
+            wait_icon: None,
             text_hook,
             text_hook_hits: 0,
         })
+    }
+    pub(super) fn is_interrupt_entity(&self, mut id: u32) -> bool {
+        let Some(interrupt) = self.interrupt else {
+            return false;
+        };
+        for _ in 0..128 {
+            if id == interrupt {
+                return true;
+            }
+            let Some(parent) = self.entities.nodes.get(&id).and_then(|e| e.parent) else {
+                return false;
+            };
+            id = parent;
+        }
+        false
+    }
+    pub(super) fn effective_priority(&self, id: u32, priority: i32) -> i32 {
+        if self.is_interrupt_entity(id) {
+            priority
+                .saturating_add(INTERRUPT_ORDER_BASE)
+                .min(i32::MAX - 1024)
+        } else {
+            priority
+        }
+    }
+    pub(super) fn has_rgba_mask_ancestor(&self, id: u32) -> bool {
+        if self.rgba_masks.is_empty() {
+            return false;
+        }
+        let mut parent = self.entities.nodes.get(&id).and_then(|e| e.parent);
+        for _ in 0..128 {
+            let Some(pid) = parent else {
+                return false;
+            };
+            if self.alpha_masks.contains_key(&pid) {
+                return self.rgba_masks.contains(&pid);
+            }
+            parent = self.entities.nodes.get(&pid).and_then(|e| e.parent);
+        }
+        false
+    }
+    pub(super) fn standard_blend(mode: &str) -> &'static str {
+        match mode {
+            "add" => "add",
+            "subtract" => "subtract",
+            "multiply" => "multiply",
+            "screen" => "screen",
+            _ => "normal",
+        }
+    }
+    pub(super) fn n2_blend(mode: &str) -> Json {
+        json!({
+            "stored_byte": {
+                "mode": Self::standard_blend(mode),
+                "force_source_opaque": false,
+                "force_output_opaque": false
+            }
+        })
+    }
+    pub(super) fn blend_mode_name(blend: &Json) -> &'static str {
+        if let Some(s) = blend.as_str() {
+            return Self::standard_blend(s);
+        }
+        if let Some(s) = blend
+            .get("stored_byte")
+            .and_then(|v| v.get("mode"))
+            .and_then(Json::as_str)
+        {
+            return Self::standard_blend(s);
+        }
+        "normal"
+    }
+    pub(super) fn layer_blend_for(&self, id: u32, mode: &str) -> Json {
+        if self.has_rgba_mask_ancestor(id) {
+            json!(Self::standard_blend(mode))
+        } else {
+            Self::n2_blend(mode)
+        }
+    }
+    pub(super) fn layer_blend_with_output(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+        mode: &str,
+    ) -> Result<Json> {
+        let routed = self
+            .layer(host, id)
+            .ok()
+            .is_some_and(|layer| !layer["output"].is_null());
+        if routed || self.has_rgba_mask_ancestor(id) {
+            Ok(json!(Self::standard_blend(mode)))
+        } else {
+            Ok(Self::n2_blend(mode))
+        }
+    }
+    pub(super) fn cache_image_size(&mut self, path: &str, size: [u32; 2]) {
+        if size[0] > 0 && size[1] > 0 && self.image_sizes.len() < IMAGE_SIZE_CACHE_LIMIT {
+            self.image_sizes.insert(path.to_owned(), size);
+        }
     }
     pub(super) fn effective_font_priority(&self) -> bool {
         self.config.font_priority
@@ -666,6 +774,10 @@ impl N2SystemVm {
             .flags
             .entry("SYSTEM_version".into())
             .or_insert_with(|| Value::String("2.00".into()));
+        machine
+            .flags
+            .entry("SYSTEM_play_time".into())
+            .or_insert_with(|| Value::Number(0.));
     }
     /// Capture the live layer prefix through the shared canvas-image presenter
     /// path (`prepare_canvas_images`), which both desktop and WebGPU hosts
@@ -850,6 +962,14 @@ impl N2SystemVm {
     }
     fn destroy(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
         let ids = self.entities.subtree(id);
+        if self
+            .wait_icon
+            .as_ref()
+            .and_then(|w| w.parent)
+            .is_some_and(|p| ids.contains(&p))
+        {
+            self.remove_wait_icon(host)?;
+        }
         let mut commands = Vec::new();
         for id in ids.iter().rev() {
             commands.push(json!({"op":"remove","id":id}));
@@ -872,6 +992,7 @@ impl N2SystemVm {
                 exec.thread.halted = true;
             }
             self.text_fades.remove(&entity.id);
+            self.text_cursor_ends.remove(&entity.id);
             self.text_jobs.remove(&entity.id);
             self.text_dirty.remove(&entity.id);
             self.text_published.remove(&entity.id);
@@ -1014,10 +1135,16 @@ impl N2SystemVm {
         self.bitmap_formats.insert(id, format);
         let x = self.native_position(host, id, args.value(2), 0., size[0] as f32, 0)?;
         let y = self.native_position(host, id, args.value(3), 0., size[1] as f32, 1)?;
+        let order = self.effective_priority(id, args.priority(1)?);
+        let blend = if paint.get("kind").and_then(Json::as_str) == Some("group") {
+            json!("normal")
+        } else {
+            self.layer_blend_for(id, "normal")
+        };
         self.submit(
             host,
             vec![json!({"op":"put","layer":{"id":id,"parent":parent,
-            "order":[args.priority(1)?,0],"rect":[x,y,size[0],size[1]],"paint":paint,"uv":uv,
+            "order":[order,0],"rect":[x,y,size[0],size[1]],"blend":blend,"paint":paint,"uv":uv,
             "transform":{"pivot_x":size[0] as f32*0.5,"pivot_y":size[1] as f32*0.5}}})],
             vec![],
         )?;
@@ -1032,9 +1159,10 @@ impl N2SystemVm {
             {
                 return Ok(Some(image));
             }
+            let cached_size = self.image_sizes.get(&path).copied().unwrap_or([0; 2]);
             return Ok(Some(Image {
                 paint: json!({"kind":"image","asset":path}),
-                size: [0; 2],
+                size: cached_size,
             }));
         }
         let ids = self.query(current, source)?;
@@ -1297,8 +1425,10 @@ impl N2SystemVm {
                     "GLOBAL" => &mut self.machine.flags,
                     _ => bail!("N2System score scope {scope}"),
                 };
-                for value in table.values_mut() {
-                    *value = Value::Number(0.);
+                for (name, value) in table.iter_mut() {
+                    if !name.starts_with("SYSTEM_") {
+                        *value = Value::Number(0.);
+                    }
                 }
             }
             Builtin::Message
@@ -1369,17 +1499,28 @@ impl N2SystemVm {
             Builtin::CreateProcess => {
                 ensure!(self.threads.len() < 255, "N2System thread capacity");
                 let target = args.string(4)?;
-                let mut thread =
-                    self.machine
-                        .start(&call.module, Some(&target), args.string(0)?)?;
-                thread.scopes = state.thread.inherited_scopes()?;
-                let id = self.create(host, current, &args.string(0)?, Kind::Thread, [0.; 2])?;
-                // CreateProcess declares a suspended thread. Request(Start)
-                // starts execution; coordinates are consumed by the NSS ABI.
-                let mut execution = Execution::new(thread);
-                execution.enabled = false;
-                execution.interrupt = state.interrupt;
-                self.threads.insert(id, execution);
+                match self
+                    .machine
+                    .start(&call.module, Some(&target), args.string(0)?)
+                {
+                    Ok(mut thread) => {
+                        thread.scopes = state.thread.inherited_scopes()?;
+                        let id =
+                            self.create(host, current, &args.string(0)?, Kind::Thread, [0.; 2])?;
+                        // CreateProcess declares a suspended thread. Request(Start)
+                        // starts execution; coordinates are consumed by the NSS ABI.
+                        let mut execution = Execution::new(thread);
+                        execution.enabled = false;
+                        execution.interrupt = state.interrupt;
+                        self.threads.insert(id, execution);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "N2System CreateProcess routine {target:?} unavailable in {}: {err:#}",
+                            call.module
+                        );
+                    }
+                }
             }
             Builtin::SetAlias => {
                 for id in self.query(current, &args.string(0)?)? {
@@ -1399,7 +1540,8 @@ impl N2SystemVm {
                     Builtin::CreateTexture => 4,
                     _ => 8,
                 };
-                if args.string(slot)?.eq_ignore_ascii_case("SCREEN") {
+                let src_arg = args.string(slot)?;
+                if src_arg.eq_ignore_ascii_case("SCREEN") || src_arg.eq_ignore_ascii_case("VIDEO") {
                     return self.capture_visual(host, current, state, &args, call);
                 }
                 let source = args.string(slot)?;
@@ -1534,6 +1676,9 @@ impl N2SystemVm {
                         }
                     };
                     state.image = None;
+                    if let Some(asset) = image.paint.get("asset").and_then(Json::as_str) {
+                        self.cache_image_size(asset, image.size);
+                    }
                     image
                 } else {
                     let Some(image) = self.source_image(current, &args.string(slot)?)? else {
@@ -1816,6 +1961,11 @@ impl N2SystemVm {
                 for id in ids {
                     for node in self.entities.animation_targets(id) {
                         if !animated.insert(node) {
+                            continue;
+                        }
+                        // Native N2System `Backlog` views are immune to wildcard
+                        // `Fade("bk*", 0, 0)` initialization sweeps.
+                        if call.function == Builtin::Fade && self.backlogs.contains_key(&node) {
                             continue;
                         }
                         if call.function == Builtin::Zoom
@@ -2106,17 +2256,24 @@ impl N2SystemVm {
                                         json!({"op":"set_visible","id":id,"visible":action!="Erase"})
                                     }
                                     "NormalRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"normal"})
+                                        let blend = self.layer_blend_with_output(host, id, "normal")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
-                                    "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
+                                    "AddRender" => {
+                                        let blend = self.layer_blend_with_output(host, id, "add")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
+                                    }
                                     "SubRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"subtract"})
+                                        let blend = self.layer_blend_with_output(host, id, "subtract")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
                                     "MulRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"multiply"})
+                                        let blend = self.layer_blend_with_output(host, id, "multiply")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
                                     "OverlayRender" | "OverRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"screen"})
+                                        let blend = self.layer_blend_with_output(host, id, "screen")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
                                     _ => {
                                         log::warn!("N2System Request {action} ignored on movie {id}");
@@ -2222,12 +2379,25 @@ impl N2SystemVm {
                                 }
                                 json!({"op":"set_visible","id":id,"visible":action!="Erase"})
                             }
-                            "NormalRender" => json!({"op":"set_blend","id":id,"blend":"normal"}),
-                            "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
-                            "SubRender" => json!({"op":"set_blend","id":id,"blend":"subtract"}),
-                            "MulRender" => json!({"op":"set_blend","id":id,"blend":"multiply"}),
+                            "NormalRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "normal")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "AddRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "add")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "SubRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "subtract")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "MulRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "multiply")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
                             "OverlayRender" | "OverRender" => {
-                                json!({"op":"set_blend","id":id,"blend":"screen"})
+                                let blend = self.layer_blend_with_output(host, id, "screen")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
                             }
                             _ => {
                                 log::warn!("N2System Request {action} ignored on visual entity {id}");
@@ -2323,12 +2493,17 @@ impl N2SystemVm {
                 until.is_some_and(|at| now >= at)
                     || ids.iter().all(|id| {
                         self.pages.get(id).is_none_or(|page| {
-                            page.line_read
-                                && page.thread.is_none_or(|thread| {
-                                    self.threads
-                                        .get(&thread)
-                                        .is_none_or(|state| state.thread.halted)
-                                })
+                            let thread_unstarted = page.thread.is_some_and(|thread| {
+                                self.threads
+                                    .get(&thread)
+                                    .is_some_and(|state| !state.enabled)
+                            });
+                            let thread_done_or_inactive = page.thread.is_none_or(|thread| {
+                                self.threads
+                                    .get(&thread)
+                                    .is_none_or(|state| !state.enabled || state.thread.halted)
+                            });
+                            (page.line_read || thread_unstarted) && thread_done_or_inactive
                         })
                     })
             }
@@ -2499,6 +2674,32 @@ impl N2SystemVm {
             }
         }
         let was_modal = self.native_dialog.is_some();
+        // Non-modal `interaction_only` choice hitboxes (e.g. full-screen menu
+        // cancel backdrops or hovered save slots) set `hit_ui`, causing the
+        // runtime to zero `input.buttons_*` for the tick. Restore right-click
+        // and keyboard edges from `input_observation` (which still zeroes all
+        // buttons when a modal dialog owns input), while keeping `MOUSE_LEFT`
+        // consumed by the hovered widget so clicks never bleed into dialogue.
+        if !was_modal {
+            let non_left = !buttons::MOUSE_LEFT;
+            if let Ok(obs) = host.input_observation(self.client) {
+                input.buttons_down |= obs.buttons_down & non_left;
+                input.buttons_pressed |= obs.buttons_pressed & non_left;
+            }
+            if let Some(&wid) = self
+                .choices
+                .iter()
+                .find(|(_, c)| c.widget)
+                .map(|(id, _)| id)
+                .or_else(|| self.scrollbars.keys().next())
+                && let Ok(bytes) = host.query_engine(self.client, EngineQuery::UiInteraction(wid))
+                && let Ok(inter) =
+                    serde_json::from_slice::<crysirror_scene::ui::WidgetInteraction>(&bytes)
+            {
+                input.buttons_down |= inter.pointer_buttons_down & non_left;
+                input.buttons_pressed |= inter.pointer_buttons_pressed & non_left;
+            }
+        }
         if !was_modal {
             self.interrupt_movie_wait(host, &mut input)?;
             self.interrupt_frame_waits(&mut input);
@@ -2529,6 +2730,7 @@ impl N2SystemVm {
         self.poll_text_layout(host)?;
         self.sample_text_fades(host)?;
         self.update_text_input(host, &input)?;
+        self.update_wait_icon(host)?;
         let ids: Vec<_> = self.threads.keys().copied().collect();
         let quantum = (budget / (ids.len().max(1) as u32)).max(1);
         let mut remaining = budget;

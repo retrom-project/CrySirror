@@ -220,11 +220,13 @@ impl N2SystemVm {
                 return Ok(false);
             }
             let info = host.media_info(self.client, video)?;
-            ensure!(
-                info.phase != MediaPhase::Failed,
-                "N2System MoviePlay decoder failed: {}",
-                modal.source
-            );
+            if info.phase == MediaPhase::Failed {
+                log::warn!(
+                    "N2System MoviePlay decoder failed: {}, skipping cleanly",
+                    modal.source
+                );
+                return Ok(true);
+            }
             if info.size.is_some() && !modal.shown {
                 let [w, h] = self.config.canvas;
                 self.submit(host, vec![json!({"op":"put","layer":{"id":video,"parent":modal.root,"rect":[0,0,w,h],"paint":{"kind":"image","asset":modal.surface.as_ref().unwrap()}}})], vec![])?;

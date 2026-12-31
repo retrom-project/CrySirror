@@ -180,7 +180,7 @@ impl Machine {
         table.get(&name.text).cloned().unwrap_or(Value::Number(0.))
     }
     pub fn start(&self, module: &str, routine: Option<&str>, name: String) -> Result<Thread> {
-        let mut module = module_name(module)?;
+        let module = module_name(module)?;
         let source = self
             .modules
             .get(&module)
@@ -193,8 +193,8 @@ impl Machine {
                 .clone()
                 .context("N2System entry chapter missing")?
         };
-        module = self
-            .resolve(&module, &routine)?
+        let (module, routine) = self
+            .resolve_routine(&module, &routine)?
             .with_context(|| format!("N2System entry routine missing: {routine}"))?;
         Ok(Thread {
             name,
@@ -281,6 +281,44 @@ impl Machine {
             thread.selected = false;
         }
         Ok(selection)
+    }
+    fn resolve_routine(&self, module: &str, name: &str) -> Result<Option<(String, String)>> {
+        if let Some(owner) = self.resolve(module, name)? {
+            return Ok(Some((owner, name.to_owned())));
+        }
+        // Fallback: case-insensitive ASCII routine lookup across module + imports
+        // (shipped NSS scripts occasionally mix casing like `ProcessOpen` vs `ProcessOPEN`).
+        fn search_ci(
+            machine: &Machine,
+            module: &str,
+            name: &str,
+            visited: &mut std::collections::BTreeSet<String>,
+        ) -> Result<Option<(String, String)>> {
+            if !visited.insert(module.into()) {
+                return Ok(None);
+            }
+            let source = machine
+                .modules
+                .get(module)
+                .context("N2System current module missing")?;
+            if let Some(key) = source
+                .routines
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(name))
+            {
+                return Ok(Some((module.into(), key.clone())));
+            }
+            for import in &source.imports {
+                let import = module_name(import)?;
+                if machine.modules.contains_key(&import)
+                    && let Some(found) = search_ci(machine, &import, name, visited)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+        search_ci(self, module, name, &mut Default::default())
     }
     fn resolve(&self, module: &str, name: &str) -> Result<Option<String>> {
         fn search(

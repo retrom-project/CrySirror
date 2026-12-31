@@ -39,6 +39,8 @@ pub enum Part {
 pub struct Page {
     #[serde(default)]
     pub vertical_glyphs: bool,
+    #[serde(default)]
+    pub style: Option<Style>,
     pub parts: Vec<Part>,
     pub bounds: [u32; 2],
     pub spacing: [i32; 2],
@@ -152,9 +154,9 @@ impl Parser<'_> {
                     if matches!(c, '&' | '\\') && self.text[self.at..].starts_with(['.', ',']) {
                         let c = self.text[self.at..].chars().next().unwrap();
                         self.at += c.len_utf8();
-                        text.push(c);
+                        text.push(normalize_display_char(c));
                     } else {
-                        text.push(c);
+                        text.push(normalize_display_char(c));
                     }
                 }
                 if !text.is_empty() {
@@ -236,7 +238,13 @@ impl Parser<'_> {
                     parts.extend(self.content(Some("span"), style.clone(), depth + 1)?);
                 }
                 "ruby" => {
-                    let reading = attributes.get("text").cloned().unwrap_or_default();
+                    let reading: String = attributes
+                        .get("text")
+                        .cloned()
+                        .unwrap_or_default()
+                        .chars()
+                        .map(normalize_display_char)
+                        .collect();
                     let children = self.content(Some("ruby"), style.clone(), depth + 1)?;
                     let mut base = String::new();
                     let mut trailing_controls = Vec::new();
@@ -273,7 +281,9 @@ impl Parser<'_> {
                         && let Some(resolved) = (self.lookup)(var_name)
                         && !resolved.is_empty()
                     {
-                        parts.push(Part::Text(resolved, style.clone()));
+                        let normalized: String =
+                            resolved.chars().map(normalize_display_char).collect();
+                        parts.push(Part::Text(normalized, style.clone()));
                     }
                 }
                 "voice" => {
@@ -295,10 +305,15 @@ impl Parser<'_> {
                 "pre" => {
                     let rest = &self.text[self.at..];
                     if let Some(closing) = rest.to_ascii_lowercase().find("</pre>") {
-                        parts.push(Part::Text(rest[..closing].into(), style.clone()));
+                        let normalized: String = rest[..closing]
+                            .chars()
+                            .map(normalize_display_char)
+                            .collect();
+                        parts.push(Part::Text(normalized, style.clone()));
                         self.at += closing + 6;
                     } else {
-                        parts.push(Part::Text(rest.into(), style.clone()));
+                        let normalized: String = rest.chars().map(normalize_display_char).collect();
+                        parts.push(Part::Text(normalized, style.clone()));
                         self.at = self.text.len();
                     }
                 }
@@ -369,12 +384,21 @@ fn attributes(mut text: &str) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
+/// Shift-JIS ideographic space (`0x81 0x40`) decodes to `U+4E02` (`丂`) when
+/// hybrid Japanese/Chinese fan-translated scripts are read as GBK/GB18030.
+/// Map it back to the standard ideographic space (`U+3000`) for display.
+#[inline]
+pub fn normalize_display_char(c: char) -> char {
+    if c == '\u{4e02}' { '\u{3000}' } else { c }
+}
+
 pub struct Layout {
     pub glyphs: Vec<Json>,
     pub size: [u32; 2],
     pub text: String,
     pub lines: u32,
     pub reveal_positions: Vec<f32>,
+    pub cursor_end: Option<[f32; 2]>,
 }
 /// Native runs describe formatting and ruby clusters; the shared cell-group
 /// service owns wrapping and bounds. Metrics/kerning are the host's immutable
@@ -515,6 +539,7 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
     );
     let mut glyphs = Vec::new();
     let mut extent = [1u32; 2];
+    let mut cursor_end = None;
     for (glyph, style) in laid.glyphs.into_iter().zip(styles) {
         let baseline = [
             glyph.position[0] + page.margin[0],
@@ -528,6 +553,12 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
         glyphs.push(json!({"character":glyph.character,"baseline":baseline,"font":style.font,"size":style.size,
             "color":style.color,"bold":style.bold,"style":{"bold":style.bold,"outline":outline,"upright_in_clockwise_line":style.vertical_glyphs}}));
     }
+    if !groups.is_empty() {
+        cursor_end = Some([
+            (cursor.position[0] + page.margin[0]).max(0) as f32,
+            (cursor.position[1] + page.margin[1]).max(0) as f32,
+        ]);
+    }
     Ok(Layout {
         glyphs,
         size: extent,
@@ -538,5 +569,6 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
         } else {
             (cursor.position[1] / (options.size + options.spacing[1])) as u32 + 1
         },
+        cursor_end,
     })
 }

@@ -412,8 +412,16 @@ impl N2SystemVm {
         self.text_dirty = checkpoint.pages.keys().copied().collect();
         self.text_published.clear();
         self.text_jobs.clear();
+        self.text_cursor_ends.clear();
+        self.wait_icon = None;
         let mut restored_pages = checkpoint.pages;
         for page in restored_pages.values_mut() {
+            if let Some(style) = &mut page.style
+                && let Some(lib) = &self.fonts
+                && !lib.is_loaded(&style.font).unwrap_or(false)
+            {
+                style.font = self.resolve_font(&style.font)?;
+            }
             for part in &mut page.parts {
                 match part {
                     crate::text::Part::Text(_, style) | crate::text::Part::Ruby(_, _, style) => {

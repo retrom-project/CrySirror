@@ -166,12 +166,15 @@ impl N2SystemVm {
         let ids: Vec<_> = self.choices.keys().copied().collect();
         let mut ui = Vec::new();
         for &id in &ids {
-            let geometry = if let Some((visual, peers)) = self.usual(id) {
+            let masked_by_interrupt = self.interrupt.is_some() && !self.is_interrupt_entity(id);
+            let geometry = if masked_by_interrupt {
+                None
+            } else if let Some((visual, peers)) = self.usual(id) {
                 self.canvas_rect(host, id, visual, &peers)?
             } else {
                 None
             };
-            let enabled = !self.choices[&id].disabled;
+            let enabled = !masked_by_interrupt && !self.choices[&id].disabled;
             let widget = self.choices[&id].widget;
             let prev = self.choices[&id].last_widget;
             if let Some((rect, z, visible)) = geometry {
@@ -226,7 +229,8 @@ impl N2SystemVm {
             let Some(choice) = self.choices.get(&id) else {
                 continue;
             };
-            if !choice.widget || choice.disabled {
+            let masked_by_interrupt = self.interrupt.is_some() && !self.is_interrupt_entity(id);
+            if !choice.widget || choice.disabled || masked_by_interrupt {
                 if let Some(c) = self.choices.get_mut(&id) {
                     c.pending_activation = None;
                 }
@@ -285,7 +289,7 @@ impl N2SystemVm {
             .unwrap()
             .pending_activation
             .take()
-            .is_some_and(|frame| self.frame.saturating_sub(frame) <= 15);
+            .is_some_and(|frame| self.frame.saturating_sub(frame) <= 30);
         let live_activated =
             interaction.activated && interaction.activation_serial != self.choices[&id].activation;
         if live_activated {

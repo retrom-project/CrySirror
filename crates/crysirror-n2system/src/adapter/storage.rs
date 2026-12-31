@@ -109,7 +109,64 @@ fn native_path(path: &str) -> Result<VfsPath> {
     VfsPath::new(Mount::Save, normalized).map_err(Into::into)
 }
 
+fn downscale_rgba_area(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return rgba.to_vec();
+    }
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as u32;
+        let sy1 = ((((dy + 1) as u64 * src_h as u64) + dst_h as u64 - 1) / dst_h as u64)
+            .max(sy0 as u64 + 1)
+            .min(src_h as u64) as u32;
+        for dx in 0..dst_w {
+            let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as u32;
+            let sx1 = ((((dx + 1) as u64 * src_w as u64) + dst_w as u64 - 1) / dst_w as u64)
+                .max(sx0 as u64 + 1)
+                .min(src_w as u64) as u32;
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = (sy as usize) * (src_w as usize);
+                for sx in sx0..sx1 {
+                    let off = (row + sx as usize) * 4;
+                    sum[0] += u64::from(rgba[off]);
+                    sum[1] += u64::from(rgba[off + 1]);
+                    sum[2] += u64::from(rgba[off + 2]);
+                    sum[3] += u64::from(rgba[off + 3]);
+                    count += 1;
+                }
+            }
+            let out_off = ((dy as usize) * (dst_w as usize) + dx as usize) * 4;
+            let denom = count.max(1);
+            out[out_off] = ((sum[0] + denom / 2) / denom).min(255) as u8;
+            out[out_off + 1] = ((sum[1] + denom / 2) / denom).min(255) as u8;
+            out[out_off + 2] = ((sum[2] + denom / 2) / denom).min(255) as u8;
+            out[out_off + 3] = ((sum[3] + denom / 2) / denom).min(255) as u8;
+        }
+    }
+    out
+}
+
 impl N2SystemVm {
+    fn save_thumbnail_dimensions(&self) -> [u32; 2] {
+        let lookup = |name: &str| -> Option<u32> {
+            self.machine
+                .flags
+                .get(name)
+                .or_else(|| self.machine.variables.get(name))
+                .and_then(|v| v.number().ok())
+                .filter(|n| n.is_finite() && *n >= 1. && *n <= 4096.)
+                .map(|n| n.round() as u32)
+        };
+        let default_w = (self.config.canvas[0] / 8).clamp(64, 320);
+        let default_h = (self.config.canvas[1] / 8).clamp(48, 240);
+        [
+            lookup("SYSTEM_save_thumbnail_width").unwrap_or(default_w),
+            lookup("SYSTEM_save_thumbnail_height").unwrap_or(default_h),
+        ]
+    }
+
     pub(super) fn native_storage(
         &mut self,
         host: &mut dyn HostServices,
@@ -150,12 +207,43 @@ impl N2SystemVm {
             return Ok(true);
         }
 
-        // For Save(slot > 0), optionally grab a live frame thumbnail for
-        // `n2system-v1/{slot:04}/thum.npf` before spawning the checkpoint write.
+        // Fast-path synchronous metadata existence checks: save-menu loops
+        // (`SaveSet` / `SaveNew`) call `ExistSave(1..20)` 40–80 times in a row,
+        // and `ClientStorage::metadata` is a fast non-blocking index lookup.
+        if matches!(
+            call.function,
+            Builtin::ExistSave | Builtin::MountSavedata | Builtin::XBOX360_ExistContent
+        ) {
+            let slot = if call.function == Builtin::XBOX360_ExistContent {
+                0
+            } else {
+                args.integer(0)?
+            };
+            ensure!((0..=9999).contains(&slot), "N2System save slot range");
+            let path = if slot == 0 {
+                COMMON.to_owned()
+            } else {
+                format!("n2system-v1/slots/{slot:04}.json")
+            };
+            let storage = self.storage.as_ref().unwrap();
+            let exists = storage.metadata(Mount::Save, &path)?.is_some()
+                || (slot == 0 && storage.metadata(Mount::Save, NATIVE_COMMON)?.is_some());
+            self.machine
+                .complete(&mut state.thread, Value::Boolean(exists))?;
+            return Ok(true);
+        }
+
+        // For Save(slot > 0), grab a clean pre-interrupt gameplay thumbnail
+        // (strictly below `INTERRUPT_ORDER_BASE`, so Save grids & QuickSave
+        // toasts never contaminate `thum.npf`) and scale it to
+        // `#SYSTEM_save_thumbnail_width × #SYSTEM_save_thumbnail_height`.
         let mut thumbnail: Option<Arc<dyn crysirror_core::image_processing::ImageResource>> = None;
+        let thumb_target_size = self.save_thumbnail_dimensions();
         if call.function == Builtin::Save && args.integer(0)? != 0 {
             if state.capture.is_none() {
-                if let Ok(job) = self.begin_screen_capture(host) {
+                if let Ok(job) =
+                    self.begin_prefix_capture(host, [INTERRUPT_ORDER_BASE, i32::MIN], [0, 0, 0, 255])
+                {
                     state.capture = Some(job);
                 }
             }
@@ -216,14 +304,23 @@ impl N2SystemVm {
                         &VfsPath::new(Mount::Save, &format!("n2system-v1/slots/{slot:04}.json"))?,
                         &bytes,
                     )?;
-                    // Best-effort save thumbnail at `#SYSTEM_save_path/%04d/thum.npf`.
+                    // Best-effort save thumbnail at `#SYSTEM_save_path/%04d/thum.npf`,
+                    // downscaled to `#SYSTEM_save_thumbnail_{width,height}`.
                     if let Some(thumb) = thumbnail {
                         cancel.check()?;
-                        let size = thumb.size();
+                        let src_size = thumb.size();
+                        let [dst_w, dst_h] = thumb_target_size;
+                        let rgba = downscale_rgba_area(
+                            &thumb.rgba(),
+                            src_size[0],
+                            src_size[1],
+                            dst_w,
+                            dst_h,
+                        );
                         let surface = crysirror_image::ImageSurface {
-                            width: size[0],
-                            height: size[1],
-                            rgba: thumb.rgba().to_vec(),
+                            width: dst_w,
+                            height: dst_h,
+                            rgba,
                         };
                         if let Ok(png) = crysirror_image::encode_png_quick(&surface)
                             && (png.len() as u64) <= FILE_LIMIT
