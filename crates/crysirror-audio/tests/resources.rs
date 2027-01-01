@@ -539,3 +539,148 @@ fn transform_identity_input_limit_and_canceled_worker_keep_resource_boundaries()
     assert_eq!(bank.resident_bytes(), 0);
     assert_eq!(bank.resource_count(), 0);
 }
+
+#[test]
+fn large_untransformed_audio_streams_without_full_snapshot_read() {
+    use crysirror_core::service::{AssetReader, AudioSampleRequest, AudioSampleState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Build a 320 KiB WAV (> 256 KiB streaming threshold): 160,000 mono i16 samples.
+    let num_samples = 160_000u32;
+    let data_bytes = num_samples * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data_bytes).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(48000u32.to_le_bytes());
+    wav.extend(96000u32.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let s = ((i % 200) as i16) * 100;
+        wav.extend(s.to_le_bytes());
+    }
+    let total_len = wav.len() as u64;
+
+    struct CountingAsset {
+        bytes: Arc<[u8]>,
+        read_bytes: Arc<AtomicU64>,
+    }
+    impl AssetReader for CountingAsset {
+        fn len(&self) -> crysirror_core::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+            let start = usize::try_from(offset).unwrap_or(self.bytes.len());
+            if start >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = output.len().min(self.bytes.len() - start);
+            output[..n].copy_from_slice(&self.bytes[start..start + n]);
+            self.read_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    struct StreamingStorage {
+        bytes: Arc<[u8]>,
+        read_bytes: Arc<AtomicU64>,
+    }
+    impl ClientStorage for StreamingStorage {
+        fn read(&self, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            panic!("large audio preparation must use open_asset streaming, not full read()");
+        }
+        fn open_asset(&self, _: &VfsPath) -> crysirror_core::Result<Arc<dyn AssetReader>> {
+            Ok(Arc::new(CountingAsset {
+                bytes: self.bytes.clone(),
+                read_bytes: self.read_bytes.clone(),
+            }))
+        }
+        fn write_atomic(&self, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+        fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+        fn list(&self, _: Mount, _: &str) -> crysirror_core::Result<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let storage = Arc::new(StreamingStorage {
+        bytes: Arc::from(wav),
+        read_bytes: read_bytes.clone(),
+    });
+    let mut bank = AudioResources::default();
+    let t = bank
+        .begin(1, asset(None), false, storage, None, false)
+        .unwrap();
+    let h = ready(&mut bank, 1, t);
+    bank.release_preparation(1, t).unwrap();
+
+    // Preparation must read only header bytes, NOT the 320 KiB payload.
+    let bytes_after_prepare = read_bytes.load(Ordering::Relaxed);
+    assert!(
+        bytes_after_prepare < 32 * 1024,
+        "large audio preparation read {bytes_after_prepare} bytes of {total_len}-byte track"
+    );
+
+    let resource = bank.capture(1, h).unwrap();
+    assert_eq!(resource.info().encoded_bytes, total_len);
+    assert_eq!(resource.info().source_frames, Some(u64::from(num_samples)));
+    assert!(bank.resident_bytes() > 0);
+
+    // Independent cursors seek and read exact samples cleanly.
+    let mut a = resource.open().unwrap();
+    let mut b = resource.open().unwrap();
+    a.seek(1000).unwrap();
+    let mut out_a = [[0.0f32; 2]; 2];
+    let mut out_b = [[0.0f32; 2]; 2];
+    assert_eq!(a.read(&mut out_a).unwrap(), 2);
+    assert_eq!(b.read(&mut out_b).unwrap(), 2);
+    assert!((out_a[0][0] - 0.0).abs() < 1e-6);
+    assert!((out_a[1][0] - 100.0 / 32768.0).abs() < 1e-6);
+    assert!((out_b[0][0] - 0.0).abs() < 1e-6);
+    assert!((out_b[1][0] - 100.0 / 32768.0).abs() < 1e-6);
+
+    // begin_samples also streams the requested slice without reading the full file.
+    let pool = TaskPool::new("stream-samples", 1, 4).unwrap();
+    let mut query = bank
+        .begin_samples(
+            1,
+            h,
+            AudioSampleRequest {
+                start_frame: 50_000,
+                max_bytes: 8,
+            },
+            &pool,
+        )
+        .unwrap();
+    let receipt = loop {
+        match query.poll().unwrap() {
+            AudioSampleState::Pending => thread::sleep(Duration::from_millis(1)),
+            AudioSampleState::Ready(r) => break r,
+        }
+    };
+    assert_eq!(receipt.frames, 4);
+    assert_eq!(
+        i16::from_le_bytes([receipt.bytes[0], receipt.bytes[1]]),
+        0
+    );
+    assert_eq!(
+        i16::from_le_bytes([receipt.bytes[2], receipt.bytes[3]]),
+        100
+    );
+    drop(receipt);
+    drop(query);
+
+    bank.release(1, h).unwrap();
+    drop(a);
+    drop(b);
+    drop(resource);
+    assert_eq!(bank.resident_bytes(), 0);
+}

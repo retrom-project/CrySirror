@@ -76,6 +76,17 @@ impl N2SystemVm {
         if !matches!(entity.kind, Kind::Visual) {
             return Ok(false);
         }
+        // Dialogue pages created via LoadText spawn their own root thread; keep
+        // WaitAction(page, null) active until that dialogue thread finishes
+        // (matching native WaitAction on dialogue boxes like Django's TypeBegin).
+        if let Some(thread_id) = self.pages.get(&id).and_then(|page| page.thread)
+            && self
+                .threads
+                .get(&thread_id)
+                .is_some_and(|s| !s.thread.halted && s.enabled)
+        {
+            return Ok(true);
+        }
         Ok(self
             .paths
             .get(&id)

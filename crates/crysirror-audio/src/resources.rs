@@ -28,6 +28,10 @@ use std::{
 const RESOURCE_BYTES: usize = 128 * 1024 * 1024;
 const HOST_BYTES: usize = 512 * 1024 * 1024;
 const SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Uncompressed/untransformed audio assets larger than 256 KiB stream directly
+/// from their immutable `AssetReader` instead of copying the entire track into
+/// memory up front (avoiding multi-megabyte synchronous Range reads on BGM).
+const STREAM_AUDIO_THRESHOLD: usize = 256 * 1024;
 struct Charge {
     budget: Arc<AtomicUsize>,
     bytes: usize,
@@ -74,11 +78,26 @@ impl AssetReader for Snapshot {
         Ok(n)
     }
 }
+enum AudioBacking {
+    Snapshot(Arc<Snapshot>),
+    Stream {
+        reader: Arc<dyn AssetReader>,
+        _charge: Charge,
+    },
+}
+impl AudioBacking {
+    fn reader(&self) -> Arc<dyn AssetReader> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.clone(),
+            Self::Stream { reader, .. } => reader.clone(),
+        }
+    }
+}
 /// An immutable source lease; opening a decoder belongs on a worker. Instances
 /// share encoded storage while retaining independent decoder/cursor state.
 pub struct PreparedSound {
     decode: AudioDecodePolicy,
-    snapshot: Arc<Snapshot>,
+    backing: AudioBacking,
     /// Short, repeatedly played compressed sounds share immutable PCM.
     /// Every voice and visualization query still owns its own cursor.
     short_pcm: Option<crysirror_core::service::PcmAudio>,
@@ -181,7 +200,7 @@ impl PreparedSound {
                 _resource: self.clone(),
             }));
         }
-        let mut inner = decoder::open_asset(self.snapshot.clone(), self.extension.as_deref())?;
+        let mut inner = decoder::open_asset(self.backing.reader(), self.extension.as_deref())?;
         inner.configure_output(self.decode);
         let inner =
             crate::channels::wrap_source(inner, self.info.source_frames.or(self.frame_limit), 1.)?;
@@ -384,6 +403,66 @@ impl AudioResources {
                 len > 0 && len <= RESOURCE_BYTES,
                 "prepared audio snapshot exceeds 128 MiB or is empty"
             );
+            let mut extension = asset
+                .path
+                .relative()
+                .rsplit_once('.')
+                .map(|v| v.1.to_owned());
+            if compression.is_none() && multitrack.is_none() && len > STREAM_AUDIO_THRESHOLD {
+                let mut charge = Charge::new(budget.clone(), SCRATCH_BYTES)?;
+                let mut source = decoder::open_asset(reader.clone(), extension.as_deref())?;
+                source.configure_output(decode);
+                let mut has_replay_gain = source.has_replay_gain();
+                let rate = source.sample_rate();
+                let mut frames = source.frame_count();
+                ensure!(
+                    (8000..=192000).contains(&rate),
+                    "prepared audio sample rate"
+                );
+                if frames.is_none() && measure_frames {
+                    let mut count = 0u64;
+                    let mut block = vec![[0.; 2]; 4096];
+                    loop {
+                        cancel.check()?;
+                        let n = source.read(&mut block)?;
+                        ensure!(n <= block.len(), "invalid prepared audio read");
+                        if n == 0 {
+                            break;
+                        }
+                        count = count
+                            .checked_add(n as u64)
+                            .context("audio frame count overflow")?;
+                    }
+                    frames = Some(count);
+                }
+                has_replay_gain |= source.has_replay_gain();
+                drop(source);
+                frames = match (asset.frame_limit, frames) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(_), None) => None,
+                    (None, b) => b,
+                };
+                ensure!(frames != Some(0), "empty prepared audio source");
+                cancel.check()?;
+                charge.shrink(8192);
+                return Ok(Product::Prepared(Arc::new(PreparedSound {
+                    decode,
+                    backing: AudioBacking::Stream {
+                        reader,
+                        _charge: charge,
+                    },
+                    short_pcm: None,
+                    extension,
+                    frame_limit: asset.frame_limit,
+                    info: AudioResourceInfo {
+                        source_rate: rate,
+                        source_frames: frames,
+                        encoded_bytes: len as u64,
+                        has_replay_gain,
+                    },
+                    stems: None,
+                })));
+            }
             let scratch = if compression.is_some() {
                 128 * 1024 * 1024
             } else {
@@ -414,11 +493,6 @@ impl AudioResources {
                 bytes,
                 _charge: charge,
             });
-            let mut extension = asset
-                .path
-                .relative()
-                .rsplit_once('.')
-                .map(|v| v.1.to_owned());
             if let Some(stems) = multitrack {
                 if let Some(s) = Arc::get_mut(&mut snapshot) {
                     s._charge.shrink(len + 8192);
@@ -490,7 +564,7 @@ impl AudioResources {
                 ensure!(longest > 0, "empty prepared audio source");
                 return Ok(Product::Prepared(Arc::new(PreparedSound {
                     decode,
-                    snapshot,
+                    backing: AudioBacking::Snapshot(snapshot),
                     short_pcm: None,
                     extension,
                     frame_limit: None,
@@ -676,7 +750,7 @@ impl AudioResources {
                 .shrink(stored_len + 8192);
             Ok(Product::Prepared(Arc::new(PreparedSound {
                 decode,
-                snapshot,
+                backing: AudioBacking::Snapshot(snapshot),
                 short_pcm,
                 extension,
                 frame_limit,

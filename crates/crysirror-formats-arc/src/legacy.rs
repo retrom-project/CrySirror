@@ -38,6 +38,7 @@ pub(crate) enum Plan {
     Zlib,
     Lzss(serde_json::Value),
     Decode(DecodeFn),
+    Reader(ReaderWrapFn),
     /// Caller-selected decrypt/decompress chain produces the logical bytes.
     Profile,
     Unsupported(&'static str),
@@ -149,10 +150,11 @@ fn finish(
     let mut plans = Vec::with_capacity(rows.len());
     for (id, row) in rows.into_iter().enumerate() {
         range(source_size, row.offset, row.stored)?;
-        // Raw rows are zero-copy source ranges; only decoded entries are
-        // bounded by the decoded-entry limit (see issue #5).
+        // Raw and streaming Reader rows stay lazy over the source; only
+        // fully-buffered decoded entries are bounded by the decoded-entry limit.
         ensure!(
-            matches!(row.plan, Plan::Raw) || row.size <= context.limits.max_entry_size,
+            matches!(row.plan, Plan::Raw | Plan::Reader(_))
+                || row.size <= context.limits.max_entry_size,
             "{format} entry byte limit"
         );
         let mut metadata = serde_json::json!({"format": format, "offset": row.offset});
@@ -182,6 +184,13 @@ fn finish(
                 offset: row.offset,
                 decode,
             },
+            Plan::Reader(wrap) => {
+                ensure!(row.stored == row.size, "{format} stored size mismatch");
+                EntryPlan::Reader {
+                    offset: row.offset,
+                    wrap,
+                }
+            }
             Plan::Profile => EntryPlan::Profile { offset: row.offset },
             Plan::Unsupported(reason) => EntryPlan::Unsupported(reason),
         });

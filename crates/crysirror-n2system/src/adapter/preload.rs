@@ -133,7 +133,12 @@ impl N2SystemVm {
                 )?);
                 cancel.check()?;
                 let size = if decode {
-                    let size = images.size(&source)?;
+                    let size = match crysirror_image::encoded_dimensions_hint_for_path(
+                        &source, &bytes,
+                    ) {
+                        Some(size) if size.iter().all(|n| *n > 0 && *n <= 16384) => size,
+                        _ => images.size(&source)?,
+                    };
                     let decoded_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
                     if decoded_bytes > decoded_remaining {
                         None

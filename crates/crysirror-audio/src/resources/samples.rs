@@ -57,20 +57,52 @@ impl AudioResources {
         pool: &TaskPool,
     ) -> Result<Box<dyn AudioSampleQuery>> {
         self.sample_query(client, resource, request, pool, |sound, request, cancel| {
-            let bytes = &sound.snapshot.bytes;
-            let (format, start, len) = pcm_layout(bytes)?;
-            cancel.check()?;
-            let align = u64::from(format.channels) * u64::from(format.bits_per_sample / 8);
-            let available = (len as u64 / align).min(sound.frame_limit.unwrap_or(u64::MAX));
-            ensure!(
-                request.start_frame <= available,
-                "audio sample position beyond source"
-            );
-            let frames =
-                (u64::from(request.max_bytes) / align).min(available - request.start_frame);
-            let offset = start + (request.start_frame * align) as usize;
-            let size = (frames * align) as usize;
-            Ok((format, frames as u32, bytes[offset..offset + size].to_vec()))
+            match &sound.backing {
+                AudioBacking::Snapshot(snapshot) => {
+                    let bytes = &snapshot.bytes;
+                    let (format, start, len) = pcm_layout(bytes)?;
+                    cancel.check()?;
+                    let align =
+                        u64::from(format.channels) * u64::from(format.bits_per_sample / 8);
+                    let available =
+                        (len as u64 / align).min(sound.frame_limit.unwrap_or(u64::MAX));
+                    ensure!(
+                        request.start_frame <= available,
+                        "audio sample position beyond source"
+                    );
+                    let frames = (u64::from(request.max_bytes) / align)
+                        .min(available - request.start_frame);
+                    let offset = start + (request.start_frame * align) as usize;
+                    let size = (frames * align) as usize;
+                    Ok((format, frames as u32, bytes[offset..offset + size].to_vec()))
+                }
+                AudioBacking::Stream { reader, .. } => {
+                    let (format, start, len) = pcm_layout_reader(reader.as_ref(), cancel)?;
+                    cancel.check()?;
+                    let align =
+                        u64::from(format.channels) * u64::from(format.bits_per_sample / 8);
+                    let available = (len / align).min(sound.frame_limit.unwrap_or(u64::MAX));
+                    ensure!(
+                        request.start_frame <= available,
+                        "audio sample position beyond source"
+                    );
+                    let frames = (u64::from(request.max_bytes) / align)
+                        .min(available - request.start_frame);
+                    let offset = start
+                        .checked_add(
+                            request
+                                .start_frame
+                                .checked_mul(align)
+                                .context("audio sample offset overflow")?,
+                        )
+                        .context("audio sample offset overflow")?;
+                    let size = usize::try_from(frames * align)
+                        .context("audio sample size overflow")?;
+                    let mut out = vec![0u8; size];
+                    read_exact_at_cancel(reader.as_ref(), offset, &mut out, cancel)?;
+                    Ok((format, frames as u32, out))
+                }
+            }
         })
     }
 
@@ -238,6 +270,95 @@ fn pcm_layout(bytes: &[u8]) -> Result<(AudioSampleFormat, usize, usize)> {
     );
     Ok((format, start, len))
 }
+fn read_exact_at_cancel(
+    reader: &dyn AssetReader,
+    offset: u64,
+    out: &mut [u8],
+    cancel: &Cancellation,
+) -> Result<()> {
+    let mut at = 0usize;
+    while at < out.len() {
+        cancel.check()?;
+        let n = reader
+            .read_at(offset + at as u64, &mut out[at..])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(n > 0 && n <= out.len() - at, "truncated source PCM read");
+        at += n;
+    }
+    Ok(())
+}
+fn pcm_layout_reader(
+    reader: &dyn AssetReader,
+    cancel: &Cancellation,
+) -> Result<(AudioSampleFormat, u64, u64)> {
+    let file_len = reader.len().map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        file_len >= 12,
+        "source-layout samples unsupported for this encoded codec"
+    );
+    let mut head = [0u8; 12];
+    read_exact_at_cancel(reader, 0, &mut head, cancel)?;
+    ensure!(
+        &head[..4] == b"RIFF" && &head[8..12] == b"WAVE",
+        "source-layout samples unsupported for this encoded codec"
+    );
+    let end = u64::from(u32::from_le_bytes(head[4..8].try_into()?)) + 8;
+    ensure!(end <= file_len && end >= 12, "source PCM RIFF extent");
+    let mut at = 12u64;
+    let mut format = None;
+    let mut data = None;
+    let mut count = 0usize;
+    while at + 8 <= end {
+        cancel.check()?;
+        count += 1;
+        ensure!(count <= 4096, "source PCM chunk count");
+        let mut hdr = [0u8; 8];
+        read_exact_at_cancel(reader, at, &mut hdr, cancel)?;
+        let size = u64::from(u32::from_le_bytes(hdr[4..8].try_into()?));
+        let start = at + 8;
+        let finish = start
+            .checked_add(size)
+            .context("source PCM chunk overflow")?;
+        ensure!(finish <= end, "source PCM truncated chunk");
+        match &hdr[..4] {
+            b"fmt " => {
+                ensure!(format.is_none() && size >= 16, "source PCM format chunk");
+                let mut fmt = [0u8; 16];
+                read_exact_at_cancel(reader, start, &mut fmt, cancel)?;
+                let u16at = |n| u16::from_le_bytes([fmt[n], fmt[n + 1]]);
+                let channels = u16at(2);
+                let bits = u16at(14);
+                let rate = u32::from_le_bytes(fmt[4..8].try_into()?);
+                ensure!(
+                    u16at(0) == 1
+                        && matches!(channels, 1 | 2)
+                        && matches!(bits, 8 | 16)
+                        && (8000..=192000).contains(&rate),
+                    "source PCM samples require integer8/16 mono/stereo"
+                );
+                ensure!(u16at(12) == channels * (bits / 8), "source PCM alignment");
+                format = Some(AudioSampleFormat {
+                    sample_rate: rate,
+                    channels,
+                    bits_per_sample: bits,
+                });
+            }
+            b"data" => {
+                ensure!(data.is_none(), "source PCM multiple data chunks");
+                data = Some((start, size));
+            }
+            _ => {}
+        }
+        at = finish
+            .checked_add(size & 1)
+            .context("source PCM chunk pad overflow")?;
+    }
+    let format = format.context("source PCM format absent")?;
+    let (start, len) = data.context("source PCM samples absent")?;
+    let align = u64::from(format.channels) * u64::from(format.bits_per_sample / 8);
+    ensure!(len.is_multiple_of(align), "source PCM partial frame");
+    Ok((format, start, len))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,7 +474,7 @@ mod lifetime_tests {
             handle,
             Arc::new(PreparedSound {
                 decode: Default::default(),
-                snapshot,
+                backing: AudioBacking::Snapshot(snapshot),
                 short_pcm: None,
                 extension: Some("wav".into()),
                 frame_limit: None,

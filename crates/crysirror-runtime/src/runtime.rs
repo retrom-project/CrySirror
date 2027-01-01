@@ -2334,6 +2334,7 @@ impl HostServices for SharedHost {
             text: self.text.for_client(client),
             storage: self.fs.storage(client)?,
             decoders: self.decoders.clone(),
+            header_sizes: std::sync::Mutex::new(BTreeMap::new()),
             sizes: std::sync::Mutex::new(BTreeMap::new()),
             pending_metadata: std::sync::Mutex::new(None),
             ui_metadata_job: std::sync::Mutex::new(None),
@@ -5263,10 +5264,59 @@ struct SharedImageMetadata {
     storage: Arc<dyn crysirror_core::service::ClientStorage>,
     decoders: crysirror_image::DecoderRegistry,
     prepared: ImagePreparation,
+    header_sizes: std::sync::Mutex<BTreeMap<String, [u32; 2]>>,
     sizes: std::sync::Mutex<BTreeMap<String, ImageFacts>>,
     pending_metadata: std::sync::Mutex<Option<(String, crysirror_tasks::Task<ImageFacts>)>>,
     ui_metadata_job: std::sync::Mutex<Option<crysirror_tasks::Task<Vec<(String, ImageFacts)>>>>,
     synchronous_image_facts: std::sync::Mutex<Option<(u64, String, ImageFacts)>>,
+}
+fn read_image_size_header(
+    asset: &str,
+    storage: &dyn crysirror_core::service::ClientStorage,
+) -> crysirror_core::Result<Option<[u32; 2]>> {
+    let path = VfsPath::new(crysirror_core::path::Mount::Asset, asset)?;
+    let reader = storage.open_asset(&path)?;
+    let len = reader.len()?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let initial = len.min(4096) as usize;
+    let mut head = vec![0u8; initial];
+    let mut at = 0;
+    while at < initial {
+        let n = reader.read_at(at as u64, &mut head[at..])?;
+        if n == 0 {
+            head.truncate(at);
+            break;
+        }
+        at += n;
+    }
+    if let Some([w, h]) = crysirror_image::encoded_dimensions_hint_for_path(asset, &head)
+        && crysirror_image::rgba_len(w, h).is_ok()
+    {
+        return Ok(Some([w, h]));
+    }
+    // JPEGs with large EXIF/ICC APP markers can place SOF past 4 KiB.
+    if len > head.len() as u64 && head.starts_with(&[0xFF, 0xD8]) {
+        let extended = len.min(65536) as usize;
+        let old_len = head.len();
+        head.resize(extended, 0);
+        let mut at = old_len;
+        while at < extended {
+            let n = reader.read_at(at as u64, &mut head[at..])?;
+            if n == 0 {
+                head.truncate(at);
+                break;
+            }
+            at += n;
+        }
+        if let Some([w, h]) = crysirror_image::encoded_dimensions_hint_for_path(asset, &head)
+            && crysirror_image::rgba_len(w, h).is_ok()
+        {
+            return Ok(Some([w, h]));
+        }
+    }
+    Ok(None)
 }
 fn read_image_facts(
     asset: &str, storage: &dyn crysirror_core::service::ClientStorage,
@@ -5338,6 +5388,20 @@ impl SharedImageMetadata {
         if sizes.len() >= 4096 { sizes.clear(); }
         sizes.insert(name, facts);
         Ok(())
+    }
+
+    fn full_facts(&self, asset: &str) -> crysirror_core::Result<ImageFacts> {
+        if let Some(&facts) = self
+            .sizes
+            .lock()
+            .map_err(|_| Error::Io("image metadata lock".into()))?
+            .get(asset)
+        {
+            return Ok(facts);
+        }
+        let facts = read_image_facts(asset, &*self.storage, &self.decoders, None, &self.memory)?;
+        self.cache_facts(asset.to_owned(), facts)?;
+        Ok(facts)
     }
 }
 impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
@@ -5470,13 +5534,7 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         if shares_image_preparation(asset) {
             return Ok(self.shared_facts(asset)?.2);
         }
-        self.size(asset)?;
-        self.sizes
-            .lock()
-            .map_err(|_| Error::Io("image metadata lock".into()))?
-            .get(asset)
-            .map(|v| v.2)
-            .ok_or(Error::NotFound)
+        Ok(self.full_facts(asset)?.2)
     }
 
     fn begin_process(
@@ -5500,26 +5558,19 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         if shares_image_preparation(asset) {
             return Ok(self.shared_facts(asset)?.3);
         }
-        self.size(asset)?;
-        self.sizes.lock().map_err(|_| Error::Io("image metadata lock".into()))?
-            .get(asset).map(|v| v.3).ok_or(Error::NotFound)
+        Ok(self.full_facts(asset)?.3)
     }
     fn opaque(&self, asset: &str) -> crysirror_core::Result<bool> {
         if shares_image_preparation(asset) {
             return Ok(self.shared_facts(asset)?.1);
         }
-        self.size(asset)?;
-        self.sizes
-            .lock()
-            .map_err(|_| Error::Io("image metadata lock".into()))?
-            .get(asset)
-            .map(|v| v.1)
-            .ok_or(Error::NotFound)
+        Ok(self.full_facts(asset)?.1)
     }
     fn trim_image_cache(&self, limit_bytes: usize) {
         self.prepared.trim_images(self.owner, limit_bytes);
         if limit_bytes == 0 {
             if let Ok(mut sizes) = self.sizes.lock() { sizes.clear(); }
+            if let Ok(mut header_sizes) = self.header_sizes.lock() { header_sizes.clear(); }
         }
     }
     fn prepare_metadata(&self, asset: &str) -> crysirror_core::Result<bool> {
@@ -5600,12 +5651,36 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         if shares_image_preparation(asset) {
             return Ok(self.shared_facts(asset)?.0);
         }
-        if let Some(facts) = self.sizes.lock().map_err(|_| Error::Io("image metadata lock".into()))?.get(asset) {
+        if let Some(&size) = self
+            .header_sizes
+            .lock()
+            .map_err(|_| Error::Io("image metadata lock".into()))?
+            .get(asset)
+        {
+            return Ok(size);
+        }
+        if let Some(facts) = self
+            .sizes
+            .lock()
+            .map_err(|_| Error::Io("image metadata lock".into()))?
+            .get(asset)
+        {
             return Ok(facts.0);
         }
-        let facts = read_image_facts(asset,&*self.storage,&self.decoders,None,&self.memory)?;
-        self.cache_facts(asset.to_owned(), facts)?;
-        Ok(facts.0)
+        // Header-only probe avoids reading and decoding entire PNG/JPG/BMP/TGA/DDS
+        // payloads merely to learn sprite dimensions before AsyncAssets uploads them.
+        if let Some(size) = read_image_size_header(asset, &*self.storage)? {
+            let mut header_sizes = self
+                .header_sizes
+                .lock()
+                .map_err(|_| Error::Io("image metadata lock".into()))?;
+            if header_sizes.len() >= 4096 {
+                header_sizes.clear();
+            }
+            header_sizes.insert(asset.to_owned(), size);
+            return Ok(size);
+        }
+        Ok(self.full_facts(asset)?.0)
     }
 }
 

@@ -233,6 +233,20 @@ impl N2SystemVm {
                     })?;
                     self.shortcut_job = Some((path, task));
                 }
+            } else if input.buttons_pressed & buttons::KEY_A != 0
+                && !self.text_switch("SYSTEM_text_auto_lock", false)?
+            {
+                // Older N2System scripts (e.g. without SetShortcut("A", ...))
+                // rely on the engine's built-in A key toggle for $SYSTEM_text_auto.
+                let next = !self.text_switch("SYSTEM_text_auto", false)?;
+                self.machine
+                    .variables
+                    .insert("SYSTEM_text_auto".into(), Value::Boolean(next));
+                if next {
+                    self.machine
+                        .variables
+                        .insert("SYSTEM_text_erase".into(), Value::Boolean(false));
+                }
             }
         }
         Ok(())

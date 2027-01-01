@@ -235,7 +235,7 @@ impl N2SystemVm {
             }
             if info.size.is_some() && !modal.shown {
                 let [w, h] = self.config.canvas;
-                self.submit(host, vec![json!({"op":"put","layer":{"id":video,"parent":modal.root,"rect":[0,0,w,h],"paint":{"kind":"image","asset":modal.surface.as_ref().unwrap()}}})], vec![])?;
+                self.submit(host, vec![json!({"op":"put","layer":{"id":video,"parent":modal.root,"rect":[0,0,w,h],"order":[i32::MAX,1],"paint":{"kind":"image","asset":modal.surface.as_ref().unwrap()}}})], vec![])?;
                 modal.shown = true;
             }
             if modal.allow_skip && input.buttons_pressed & buttons::ENTER != 0 {

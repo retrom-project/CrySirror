@@ -139,6 +139,11 @@ pub(crate) enum EntryPlan {
         offset: u64,
         decode: DecodeFn,
     },
+    /// Streaming/lazy reader transform over the entry's stored byte range.
+    Reader {
+        offset: u64,
+        wrap: ReaderWrapFn,
+    },
     Profile {
         offset: u64,
     },
@@ -146,6 +151,11 @@ pub(crate) enum EntryPlan {
 }
 pub(crate) type DecodeFn =
     Arc<dyn Fn(&[u8], &ArchiveEntry, &DecodeContext) -> Result<Vec<u8>> + Send + Sync>;
+pub(crate) type ReaderWrapFn = Arc<
+    dyn Fn(Arc<dyn AssetReader>, &ArchiveEntry, &DecodeContext) -> Result<Arc<dyn AssetReader>>
+        + Send
+        + Sync,
+>;
 /// XP3 index facts of one entry, kept typed: a JSON object per entry costs
 /// about 1.9 KiB, which made a 45k-entry voice index exceed 100 MiB.
 /// [`Xp3Facts::metadata`] builds the published JSON view on request.
@@ -220,11 +230,13 @@ impl Archive for ParsedArchive {
             .get(id as usize)
             .filter(|e| e.id == id)
             .context("archive entry id does not exist")?;
-        // Raw entries stay zero-copy ranges of the source; only decoded
-        // entries are bounded by the decoded-entry limit.
+        // Raw and streaming Reader entries stay zero-copy/lazy over the source;
+        // only fully-buffered decoded entries are bounded by the decoded-entry limit.
         ensure!(
-            matches!(self.plans[id as usize], EntryPlan::Raw { .. })
-                || entry.size <= context.limits.max_entry_size,
+            matches!(
+                self.plans[id as usize],
+                EntryPlan::Raw { .. } | EntryPlan::Reader { .. }
+            ) || entry.size <= context.limits.max_entry_size,
             "archive entry decoded byte limit"
         );
         let (data, required) = match &self.plans[id as usize] {
@@ -292,6 +304,10 @@ impl Archive for ParsedArchive {
                     context.decode_with(entry.size, || decode(&input, entry, context))?,
                     false,
                 )
+            }
+            EntryPlan::Reader { offset, wrap } => {
+                let raw = subrange(self.source.clone(), *offset, entry.stored_size)?;
+                (wrap(raw, entry, context)?, false)
             }
             EntryPlan::Unsupported(reason) => bail!("{reason}"),
         };

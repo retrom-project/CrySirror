@@ -618,6 +618,14 @@ fn lpcm_f32(data: &[u8], pts: i64) -> Result<crate::asf::AudioChunk> {
     f32_audio_chunk(pts, rate, channels, samples)
 }
 
+/// Incremental MPEG-PS/TS audio-track probe result for non-blocking hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioProbeState {
+    Pending,
+    Ready,
+    NoAudio,
+}
+
 /// Incremental MPEG-PS/TS audio-track decoder (MP1/2/3, AC3, DVD LPCM) for
 /// cooperative single-threaded hosts.
 pub struct AudioDecoder<R: Read> {
@@ -634,10 +642,9 @@ pub struct AudioDecoder<R: Read> {
 }
 
 impl<R: Read> AudioDecoder<R> {
-    /// Probes up to `AUDIO_PROBE_BYTES` (1 MiB) for the first decoded audio
-    /// chunk; returns `Ok(None)` cleanly for video-only MPEG streams.
-    pub fn open(reader: R) -> Result<Option<Self>> {
-        let mut decoder = Self {
+    /// Creates an incremental MPEG audio probe without performing upfront I/O.
+    pub fn start_probe(reader: R) -> Self {
+        Self {
             reader,
             demux: Demuxer::new_auto(),
             mpa: MpaAudioDecoder::new(),
@@ -648,16 +655,42 @@ impl<R: Read> AudioDecoder<R> {
             channels: 0,
             encoded_bytes: 0,
             eof: false,
-        };
-        while decoder.queue.is_empty() && !decoder.eof && decoder.encoded_bytes < AUDIO_PROBE_BYTES {
-            decoder.pump_once()?;
         }
-        let Some(first) = decoder.queue.front() else {
-            return Ok(None);
-        };
-        decoder.rate = first.sample_rate;
-        decoder.channels = first.channels;
-        Ok(Some(decoder))
+    }
+
+    /// Reads at most `max_bytes` from the stream toward discovering the first
+    /// decoded audio chunk, bounded overall by `AUDIO_PROBE_BYTES` (1 MiB).
+    pub fn probe_step(&mut self, max_bytes: u64) -> Result<AudioProbeState> {
+        let start = self.encoded_bytes;
+        while self.queue.is_empty()
+            && !self.eof
+            && self.encoded_bytes < AUDIO_PROBE_BYTES
+            && self.encoded_bytes.saturating_sub(start) < max_bytes
+        {
+            self.pump_once()?;
+        }
+        if let Some(first) = self.queue.front() {
+            self.rate = first.sample_rate;
+            self.channels = first.channels;
+            return Ok(AudioProbeState::Ready);
+        }
+        if self.eof || self.encoded_bytes >= AUDIO_PROBE_BYTES {
+            return Ok(AudioProbeState::NoAudio);
+        }
+        Ok(AudioProbeState::Pending)
+    }
+
+    /// Probes up to `AUDIO_PROBE_BYTES` (1 MiB) for the first decoded audio
+    /// chunk; returns `Ok(None)` cleanly for video-only MPEG streams.
+    pub fn open(reader: R) -> Result<Option<Self>> {
+        let mut decoder = Self::start_probe(reader);
+        loop {
+            match decoder.probe_step(AUDIO_PROBE_BYTES)? {
+                AudioProbeState::Ready => return Ok(Some(decoder)),
+                AudioProbeState::NoAudio => return Ok(None),
+                AudioProbeState::Pending => {}
+            }
+        }
     }
 
     pub fn info(&self) -> (u32, u16) {
@@ -830,6 +863,20 @@ mod tests {
                 .is_none(),
             "video-only MPEG stream must return Ok(None) for audio"
         );
+
+        // Verify incremental probe yields Pending across small slices before NoAudio.
+        let mut padded = bytes.to_vec();
+        padded.resize(256 * 1024, 0);
+        let mut probe = AudioDecoder::start_probe(std::io::Cursor::new(padded.as_slice()));
+        let mut pending_steps = 0usize;
+        let final_state = loop {
+            match probe.probe_step(64 * 1024).unwrap() {
+                AudioProbeState::Pending => pending_steps += 1,
+                other => break other,
+            }
+        };
+        assert!(pending_steps >= 2, "expected incremental Pending steps, got {pending_steps}");
+        assert_eq!(final_state, AudioProbeState::NoAudio);
     }
     #[test]
     fn incremental_mpeg_av_decodes_both_video_and_audio_streams() {

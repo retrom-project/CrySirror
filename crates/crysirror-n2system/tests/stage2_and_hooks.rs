@@ -2751,4 +2751,323 @@ Incremental alpha reveal check!<K>
             "GPU ripple + GPU particles must embed zero CPU bitmaps in checkpoint"
         );
     }
+
+    #[test]
+    fn wave8_u06_u08_u09_u10_regressions() {
+        let dir = TempDir::new("wave8");
+        let assets = dir.0.join("assets");
+        let writable = dir.0.join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("cg")).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+
+        // 600x400 image (240k px): HEAVY (24 passes) exceeds SHADE_PIXEL_PASS_BUDGET
+        // (2.5M pixel-passes -> 10 passes/chunk -> 3 sequential chunks: 10+10+4).
+        let (shade_w, shade_h) = (600u32, 400u32);
+        let mut shade_rgba = Vec::with_capacity((shade_w * shade_h * 4) as usize);
+        let mut seed = 0xCAFE_BABEu32;
+        for _ in 0..(shade_w * shade_h * 4) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            shade_rgba.push((seed >> 24) as u8);
+        }
+        let shade_surface = crysirror_image::ImageSurface {
+            width: shade_w,
+            height: shade_h,
+            rgba: shade_rgba,
+        };
+        let shade_png = crysirror_image::encode_png(&shade_surface).unwrap();
+        fs::write(assets.join("cg/shade_cg.png"), &shade_png).unwrap();
+
+        let expected_shade = crysirror_image::feedback_box_blur::FeedbackBoxBlur {
+            passes: 24,
+            clipped_edges: false,
+            skip_border_repair: false,
+        }
+        .apply(&shade_surface, &|| Ok(()))
+        .unwrap();
+
+        // Reuse real MPEG-1 fixture for MoviePlay z-order verification (U-08/U-09).
+        let mpg_bytes = include_bytes!("../../crysirror-video/tests/fixtures/red_blue.mpg");
+        fs::write(assets.join("cg/op.mpg"), mpg_bytes).unwrap();
+
+        let main_script = r#"
+chapter main
+{
+    // U-06: Chunked SetShade(HEAVY) completes bit-exact via WaitAction.
+    CreateTexture("bg_shade", 10, 0, 0, "cg/shade_cg.png");
+    SetShade("bg_shade", HEAVY);
+    WaitAction("bg_shade", null);
+
+    // U-10: Unstarted child LoadText inside a box must NOT deadlock WaitAction(box, null).
+    CreateWindow("box_idle", 20, 0, 0, 400, 100, false);
+    LoadText("main", "box_idle", "idle_blk", 400, 100, 0, 0);
+    WaitAction("box_idle", null);
+    Delete("box_idle");
+
+    // U-10: Django TypeBegin pattern — Request(page, Enter) + WaitAction(page, null)
+    // must wait for ALL paragraphs of the dialogue thread instead of auto-advancing.
+    $before_wa = 1;
+    CreateWindow("dlg", 30, 0, 400, 800, 200, false);
+    LoadText("main", "dlg", "t1", 800, 200, 0, 0);
+    Request("@t1", Enter);
+    WaitAction("@t1", null);
+    $after_wa = 1;
+
+    // U-10: Legacy A key toggle without SetShortcut("A", ...).
+    Wait(80);
+    $auto_after_a = $SYSTEM_text_auto;
+    Wait(80);
+    $auto_after_click = $SYSTEM_text_auto;
+
+    // U-08 / U-09: MoviePlay modal video layer must sort strictly above modal.root.
+    MoviePlay("cg/op.mpg", true);
+
+    WriteFile("wave8_result.txt", $after_wa + "|" + $auto_after_a + "|" + $auto_after_click);
+
+<PRE idle_blk>
+[idle_blk]
+NeverStarted<K>
+</PRE>
+
+<PRE dlg>
+[t1]
+ParagraphOne<K>
+
+ParagraphTwo<K>
+
+</PRE>
+}
+"#;
+        fs::write(assets.join("nss/main.nss"), format!("\u{FEFF}{main_script}")).unwrap();
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_asset_root(project, &assets, &writable, registry).unwrap();
+        install_test_font(&mut rt, "default", "ParagraphOneTwoNeverStarted");
+
+        // Advance until dialogue t1 is active and waiting on ParagraphOne.
+        for _ in 0..250 {
+            rt.tick_control(16, InputFrame::default()).unwrap();
+            if diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=line")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            diagnostics_json(&rt)["error"].is_null(),
+            "wave8 error: {}",
+            diagnostics_json(&rt)
+        );
+
+        // Verify U-06: bg_shade finished HEAVY (24 passes) bit-exact with monolithic blur!
+        let mut shade_asset = None;
+        for id in 1..200u32 {
+            if let Some(l) = rt.host.engine.layers.get(ClientId(1), id)
+                && l.order[0] == 10
+                && let crysirror_scene::layer::Paint::Image { asset, .. } = &l.paint
+                && asset != "cg/shade_cg.png"
+            {
+                shade_asset = Some(asset.clone());
+                break;
+            }
+        }
+        let shade_asset = shade_asset.expect("U-06: shaded bg_shade layer asset missing");
+        let published = rt
+            .host
+            .published_image_resource(ClientId(1), &shade_asset)
+            .unwrap()
+            .expect("U-06: published shade image missing");
+        assert_eq!(published.size(), [shade_w, shade_h]);
+        assert_eq!(
+            published.rgba().as_ref(),
+            expected_shade.rgba.as_slice(),
+            "U-06: chunked SetShade(HEAVY) output must be 100% bit-exact with monolithic blur"
+        );
+
+        // Verify U-10: 50 idle frames with NO input must NOT auto-advance past WaitAction!
+        for _ in 0..50 {
+            rt.tick_control(16, InputFrame::default()).unwrap();
+        }
+        let diag_idle = diagnostics_json(&rt);
+        assert!(
+            diag_idle["active_threads"].to_string().contains("w=actions")
+                && diag_idle["active_threads"].to_string().contains("w=line"),
+            "U-10: WaitAction(@t1, null) must remain blocked while dialogue thread waits on ParagraphOne: {diag_idle}"
+        );
+
+        // Verify U-10: holding CTRL advances ParagraphOne, then releasing CTRL stops cleanly on ParagraphTwo!
+        for f in 0..2 {
+            rt.tick_control(
+                16,
+                InputFrame {
+                    buttons_down: buttons::CTRL,
+                    buttons_pressed: if f == 0 { buttons::CTRL } else { 0 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        for _ in 0..40 {
+            rt.tick_control(16, InputFrame::default()).unwrap();
+        }
+        let diag_after_ctrl = diagnostics_json(&rt);
+        assert!(
+            diag_after_ctrl["active_threads"]
+                .to_string()
+                .contains("w=actions")
+                && diag_after_ctrl["active_threads"]
+                    .to_string()
+                    .contains("w=line"),
+            "U-10: releasing CTRL must NOT keep auto-advancing past ParagraphTwo: {diag_after_ctrl}"
+        );
+
+        // Advance ParagraphTwo with ENTER so WaitAction(@t1, null) completes cleanly!
+        for f in 0..60 {
+            if !diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=actions")
+            {
+                break;
+            }
+            let mut inp = InputFrame::default();
+            if f % 8 == 0 {
+                inp.buttons_down = buttons::ENTER;
+                inp.buttons_pressed = buttons::ENTER;
+            }
+            rt.tick_control(16, inp).unwrap();
+        }
+        assert!(
+            !diagnostics_json(&rt)["active_threads"]
+                .to_string()
+                .contains("w=actions"),
+            "U-10: WaitAction must complete cleanly after final paragraph: {}",
+            diagnostics_json(&rt)
+        );
+
+        // Verify U-10 legacy A toggle: press KEY_A during first Wait(80), then MOUSE_LEFT during second Wait(80).
+        rt.tick_control(
+            16,
+            InputFrame {
+                buttons_down: buttons::KEY_A,
+                buttons_pressed: buttons::KEY_A,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..5 {
+            rt.tick_control(16, InputFrame::default()).unwrap();
+        }
+        rt.tick_control(
+            16,
+            InputFrame {
+                buttons_down: buttons::MOUSE_LEFT,
+                buttons_pressed: buttons::MOUSE_LEFT,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Advance into MoviePlay and verify U-08/U-09 z-order (modal.root < video)!
+        let mut saw_movie_order_ok = false;
+        for _ in 0..200 {
+            rt.tick(16, InputFrame::default()).unwrap();
+            let mut modal_root_order = None;
+            let mut video_order = None;
+            for id in 1..600u32 {
+                let Some(l) = rt.host.engine.layers.get(ClientId(1), id) else {
+                    continue;
+                };
+                if matches!(
+                    l.paint,
+                    crysirror_scene::layer::Paint::Solid {
+                        color: [0, 0, 0, 255]
+                    }
+                ) && l.order == [i32::MAX, 0]
+                {
+                    modal_root_order = Some(l.order);
+                }
+                if let crysirror_scene::layer::Paint::Image { asset, .. } = &l.paint
+                    && asset.starts_with("__surface/")
+                {
+                    video_order = Some(l.order);
+                }
+            }
+            if let (Some(root_ord), Some(vid_ord)) = (modal_root_order, video_order) {
+                assert!(
+                    vid_ord > root_ord,
+                    "U-08/U-09: MoviePlay video layer order {vid_ord:?} must be strictly > modal.root {root_ord:?}"
+                );
+                assert_eq!(vid_ord, [i32::MAX, 1]);
+                // Verify actual submitted draw order in LayerSystem::frame():
+                // video Image(__surface/...) must draw AFTER opaque black modal.root!
+                let frame = rt.host.engine.layers.frame([800, 600]).unwrap();
+                let root_idx = frame.iter().position(|p| {
+                    matches!(
+                        p.paint,
+                        crysirror_scene::layer::Paint::Solid {
+                            color: [0, 0, 0, 255]
+                        }
+                    )
+                });
+                let vid_idx = frame.iter().position(|p| {
+                    matches!(&p.paint, crysirror_scene::layer::Paint::Image { asset, .. } if asset.starts_with("__surface/"))
+                });
+                assert!(
+                    vid_idx.is_some() && root_idx.is_some() && vid_idx > root_idx,
+                    "U-08/U-09: video primitive ({vid_idx:?}) must draw AFTER black modal.root ({root_idx:?})"
+                );
+                saw_movie_order_ok = true;
+                // Skip out of MoviePlay so script finishes and writes wave8_result.txt.
+                rt.tick(
+                    16,
+                    InputFrame {
+                        buttons_down: buttons::MOUSE_LEFT,
+                        buttons_pressed: buttons::MOUSE_LEFT,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            saw_movie_order_ok,
+            "U-08/U-09: never observed MoviePlay video surface above modal.root"
+        );
+
+        for _ in 0..100 {
+            rt.tick(16, InputFrame::default()).unwrap();
+            if rt.all_halted() {
+                break;
+            }
+        }
+        assert!(
+            rt.all_halted(),
+            "wave8 script did not halt cleanly: {}",
+            diagnostics_json(&rt)
+        );
+        let storage = rt.host.storage(ClientId(1)).unwrap();
+        let reader = storage
+            .open_read(&VfsPath::new(Mount::Save, "wave8_result.txt").unwrap())
+            .unwrap();
+        let saved = String::from_utf8(crysirror_resource::read_all(reader.as_ref(), 4096).unwrap())
+            .unwrap();
+        assert_eq!(
+            saved.trim(),
+            "1|true|false",
+            "U-10: expected after_wa=1, auto_after_a=true, auto_after_click=false, got {saved:?}"
+        );
+    }
 }

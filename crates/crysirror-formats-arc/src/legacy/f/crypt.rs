@@ -845,6 +845,60 @@ mod nitroplus {
         out.trim_matches('/').to_owned()
     }
 
+    struct NpaSgXorReader {
+        inner: Arc<dyn AssetReader>,
+        key: crysirror_resource::KeyMaterial,
+    }
+    impl AssetReader for NpaSgXorReader {
+        fn len(&self) -> crysirror_core::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+            let n = self.inner.read_at(offset, output)?;
+            if n > 0 {
+                self.key.with_bytes(|k| {
+                    if !k.is_empty() {
+                        let klen = k.len() as u64;
+                        for (j, byte) in output[..n].iter_mut().enumerate() {
+                            let idx = (offset.wrapping_add(j as u64) % klen) as usize;
+                            *byte ^= k[idx];
+                        }
+                    }
+                });
+            }
+            Ok(n)
+        }
+    }
+
+    /// Lazy streaming reader for uncompressed encrypted `NPA\x01` entries: only
+    /// bytes in `0..prefix_len` (`0x1000 + name.len()`) are permuted; all
+    /// subsequent bytes are stored raw in the archive and read without copying
+    /// or decrypting the full entry.
+    struct NpaPrefixDecryptReader {
+        inner: Arc<dyn AssetReader>,
+        perm: Arc<[u8; 256]>,
+        key: u8,
+        prefix_len: u64,
+    }
+    impl AssetReader for NpaPrefixDecryptReader {
+        fn len(&self) -> crysirror_core::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+            let n = self.inner.read_at(offset, output)?;
+            if n > 0 && offset < self.prefix_len {
+                let decrypt_len = (self.prefix_len - offset).min(n as u64) as usize;
+                for (j, byte) in output[..decrypt_len].iter_mut().enumerate() {
+                    let pos = offset.wrapping_add(j as u64) as u8;
+                    *byte = self.perm[*byte as usize]
+                        .wrapping_sub(self.key)
+                        .wrapping_sub(pos);
+                }
+            }
+            Ok(n)
+        }
+    }
+
     pub(in crate::legacy::f) fn npa_sg(
         s: &dyn AssetReader,
         cx: &DecodeContext,
@@ -873,14 +927,12 @@ mod nitroplus {
                 at,
                 size,
                 size,
-                decode(move |b, _| {
-                    Ok(key.with_bytes(|k| {
-                        b.iter()
-                            .enumerate()
-                            .map(|(i, b)| b ^ k[i % k.len()])
-                            .collect()
+                Plan::Reader(Arc::new(move |inner, _, _| {
+                    Ok(Arc::new(NpaSgXorReader {
+                        inner,
+                        key: key.clone(),
                     }))
-                }),
+                })),
             ));
         }
         Ok(rows)
@@ -928,14 +980,14 @@ mod nitroplus {
         let base = 41 + table_size;
         let table = index(s, cx, 41, table_size)?;
         let mut c = Cursor::new(&table);
-        let perm = if encrypted {
+        let perm: Option<Arc<[u8; 256]>> = if encrypted {
             let alias = p["key_id"]
                 .as_str()
                 .context("NPA encrypted profile requires key_id (256-byte permutation)")?;
             let key = cx.keys.key(cx.client, alias)?;
-            Some(key.with_bytes(|k| -> Result<[u8; 256]> {
+            Some(Arc::new(key.with_bytes(|k| -> Result<[u8; 256]> {
                 k.try_into().context("NPA permutation must have 256 bytes")
-            })?)
+            })?))
         } else {
             None
         };
@@ -1020,11 +1072,34 @@ mod nitroplus {
                 continue;
             }
             let name = entry.name;
-            let plan = if encrypted || comp {
-                let perm = perm;
+            let plan = if encrypted && !comp && entry.stored == entry.orig {
+                let perm = perm
+                    .as_ref()
+                    .context("NPA encrypted entry missing permutation")?
+                    .clone();
+                let mut k = dk;
+                for n in &name {
+                    k = k.wrapping_sub(u32::from(*n));
+                }
+                let key = (k
+                    .wrapping_mul(name.len() as u32)
+                    .wrapping_add(k1.wrapping_mul(k2))
+                    .wrapping_mul(entry.orig as u32)
+                    & 255) as u8;
+                let prefix_len = (0x1000usize + name.len()) as u64;
+                Plan::Reader(Arc::new(move |inner, _, _| {
+                    Ok(Arc::new(NpaPrefixDecryptReader {
+                        inner,
+                        perm: perm.clone(),
+                        key,
+                        prefix_len,
+                    }))
+                }))
+            } else if encrypted || comp {
+                let perm = perm.clone();
                 decode(move |b, e| {
                     let mut b = b.to_vec();
-                    if let Some(perm) = perm {
+                    if let Some(perm) = perm.as_ref() {
                         let mut k = dk;
                         for n in &name {
                             k = k.wrapping_sub(u32::from(*n));
@@ -1127,6 +1202,88 @@ mod nitroplus {
             ));
         }
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    mod lazy_reader_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingReader {
+            data: Vec<u8>,
+            bytes_read: AtomicU64,
+        }
+        impl AssetReader for CountingReader {
+            fn len(&self) -> crysirror_core::Result<u64> {
+                Ok(self.data.len() as u64)
+            }
+            fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+                let start = usize::try_from(offset).unwrap_or(self.data.len());
+                if start >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = output.len().min(self.data.len() - start);
+                output[..n].copy_from_slice(&self.data[start..start + n]);
+                self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        #[test]
+        fn npa_prefix_decrypt_reader_matches_full_decrypt_without_full_read() {
+            let mut perm = [0u8; 256];
+            for i in 0..256 {
+                perm[i] = ((i * 37 + 13) & 0xff) as u8;
+            }
+            let key = 0x5Au8;
+            let prefix_len = 0x1000u64 + 19;
+            let total = 0x3000usize;
+            let raw: Vec<u8> = (0..total).map(|i| ((i * 131 + 7) & 0xff) as u8).collect();
+            let mut expected = raw.clone();
+            for (i, b) in expected.iter_mut().take(prefix_len as usize).enumerate() {
+                *b = perm[*b as usize].wrapping_sub(key).wrapping_sub(i as u8);
+            }
+
+            let backing = Arc::new(CountingReader {
+                data: raw,
+                bytes_read: AtomicU64::new(0),
+            });
+            let reader = NpaPrefixDecryptReader {
+                inner: backing.clone(),
+                perm: Arc::new(perm),
+                key,
+                prefix_len,
+            };
+
+            // Reading past prefix_len only reads the requested range, zero full-entry read.
+            let mut tail = vec![0u8; 64];
+            let n = reader.read_at(0x2800, &mut tail).unwrap();
+            assert_eq!(n, 64);
+            assert_eq!(&tail[..], &expected[0x2800..0x2840]);
+            assert_eq!(backing.bytes_read.load(Ordering::Relaxed), 64);
+
+            // Reading across the prefix boundary decrypts only bytes < prefix_len.
+            let boundary_start = prefix_len - 23;
+            let mut straddle = vec![0u8; 57];
+            let n = reader.read_at(boundary_start, &mut straddle).unwrap();
+            assert_eq!(n, 57);
+            assert_eq!(
+                &straddle[..],
+                &expected[boundary_start as usize..boundary_start as usize + 57]
+            );
+
+            // Reading strictly inside prefix with arbitrary offsets & 1-byte reads.
+            let mut slice = vec![0u8; 311];
+            let n = reader.read_at(17, &mut slice).unwrap();
+            assert_eq!(n, 311);
+            assert_eq!(&slice[..], &expected[17..17 + 311]);
+            for at in [0u64, 255, 256, prefix_len - 1, prefix_len, total as u64 - 1] {
+                let mut one = [0u8; 1];
+                assert_eq!(reader.read_at(at, &mut one).unwrap(), 1);
+                assert_eq!(one[0], expected[at as usize]);
+            }
+            assert_eq!(reader.read_at(total as u64, &mut [0u8; 4]).unwrap(), 0);
+        }
     }
 }
 #[cfg(any(feature = "all-formats", feature = "n2system"))]

@@ -1360,7 +1360,22 @@ impl StreamingAudio {
 }
 
 #[cfg(target_arch = "wasm32")]
+struct WasmPendingOpen {
+    source: Arc<MediaInput>,
+    audio: bool,
+    audio_stream: u32,
+    seek_ms: u64,
+    audio_budget: Arc<ByteBudget>,
+}
+
+#[cfg(target_arch = "wasm32")]
 enum WasmAudioDecoder {
+    #[cfg(feature = "video-mpeg")]
+    ProbingMpeg {
+        decoder: mpeg::AudioDecoder<AssetCursor>,
+        seek_ms: u64,
+        audio_budget: Arc<ByteBudget>,
+    },
     #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
     Streaming(StreamingAudio),
     Ready(Option<AudioTrack>),
@@ -1369,6 +1384,8 @@ enum WasmAudioDecoder {
 #[cfg(target_arch = "wasm32")]
 struct Workers {
     indexed: Option<cadence::Delivery>,
+    pending_video: Option<WasmPendingOpen>,
+    pending_audio: Option<WasmPendingOpen>,
     video_decoder: Option<WasmVideoDecoder>,
     audio_decoder: Option<WasmAudioDecoder>,
     #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
@@ -1411,166 +1428,21 @@ impl Workers {
                     .context("media decoder worker capacity exceeded")?,
             );
         }
-        let journal = Arc::new(Mutex::new(Journal::default()));
-        let decoded = Arc::new(AtomicUsize::new(0));
-        let frame_ms = Arc::new(AtomicU64::new(34));
-        let metadata = Arc::new(Mutex::new(None));
-
-        let mut video_decoder: Option<WasmVideoDecoder> = None;
-        let mut audio_decoder: Option<WasmAudioDecoder> = None;
-        let mut video_open_err: Option<String> = None;
-
-        let open_video = (|| -> Result<WasmVideoDecoder> {
-            let mut reader = AssetCursor::new(source.reader()?)?;
-            let publish_meta = |info: crysirror_video::VideoMetadata| -> Result<()> {
-                crysirror_image::rgba_len(info.size[0], info.size[1])?;
-                ensure!(
-                    !packed_alpha || (info.size[1] >= 2 && info.size[1] % 2 == 0),
-                    "packed-alpha video height must be positive and even"
-                );
-                ensure!(
-                    !side_alpha || (info.size[0] >= 2 && info.size[0] % 2 == 0),
-                    "side-alpha video width must be positive and even"
-                );
-                if let Some(ms) = info.frame_ms {
-                    ensure!(ms.is_finite() && ms > 0. && ms <= 10000., "media header frame duration");
-                    frame_ms.store(ms.round().max(1.) as u64, Ordering::Release);
-                }
-                *metadata.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
-                Ok(())
-            };
-            #[cfg(feature = "video-theora")]
-            if mgv::is_input(&mut reader)? {
-                let (offset, length) = mgv::Layout::read(&mut reader)?.video;
-                let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
-                let dec = theora::FrameDecoder::open(AssetCursor::new(range)?)?;
-                publish_meta(dec.metadata())?;
-                return Ok(WasmVideoDecoder::Theora(dec));
-            }
-            #[cfg(feature = "video-imoavi")]
-            if imoavi::is_input(&mut reader)? {
-                let movie = imoavi::Movie::open(reader, || false)?;
-                let info = movie.info();
-                publish_meta(crysirror_video::VideoMetadata {
-                    size: [info.width, info.height],
-                    duration_ms: Some(info.duration_ms),
-                    frame_ms: Some(info.frame_ms),
-                })?;
-                let next = if seek_ms > 0 {
-                    info.frame_at_ms(seek_ms).unwrap_or(0)
-                } else {
-                    0
-                };
-                return Ok(WasmVideoDecoder::ImoAvi { movie, next });
-            }
-            #[cfg(feature = "video-wmv")]
-            if asf::is_asf(&mut reader)? {
-                let dec = asf::FrameDecoder::open(reader)?;
-                publish_meta(dec.metadata())?;
-                return Ok(WasmVideoDecoder::Asf(dec));
-            }
-            #[cfg(feature = "video-theora")]
-            if theora::is_input(&mut reader)? {
-                let mut magic = [0; 4];
-                reader.read_exact(&mut magic)?;
-                reader.seek(SeekFrom::Start(0))?;
-                journal.lock().unwrap_or_else(|e| e.into_inner()).plain_ogg = magic == *b"OggS";
-                let dec = theora::FrameDecoder::open(reader)?;
-                publish_meta(dec.metadata())?;
-                return Ok(WasmVideoDecoder::Theora(dec));
-            }
-            #[cfg(feature = "video-mpeg")]
-            if mpeg::is_input(&mut reader)? {
-                let dec = mpeg::FrameDecoder::open_with_packed_alpha(reader, packed_alpha)?;
-                if let Some(meta) = dec.metadata() {
-                    publish_meta(meta)?;
-                }
-                return Ok(WasmVideoDecoder::Mpeg(dec));
-            }
-            anyhow::bail!("unsupported video container in this wasm32 build")
-        })();
-
-        match open_video {
-            Ok(dec) => video_decoder = Some(dec),
-            Err(err) => {
-                video_open_err = Some(format!("{err:#}"));
-                record(&journal, format!("{err:#}"));
-            }
-        }
-
-        if audio && video_open_err.is_none() {
-            let open_audio = (|| -> Result<WasmAudioDecoder> {
-                ensure!(audio_stream == 0, "audio stream selection requires AVI");
-                let mut reader = AssetCursor::new(source.reader()?)?;
-                #[cfg(feature = "video-imoavi")]
-                if imoavi::is_input(&mut reader)? {
-                    ensure!(
-                        !imoavi::info(&mut reader)?.has_audio,
-                        "IMOAVI audio decoding is not implemented; explicitly disable audio for video-only playback"
-                    );
-                    return Ok(WasmAudioDecoder::Ready(None));
-                }
-                #[cfg(feature = "video-theora")]
-                if mgv::is_input(&mut reader)? {
-                    if let Some((offset, length)) = mgv::Layout::read(&mut reader)?.audio {
-                        let range = crysirror_resource::subrange(source.reader()?, offset, length)?;
-                        if let Some(decoder) = theora::AudioDecoder::open(AssetCursor::new(range)?)? {
-                            return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
-                                WasmStreamingAudioDecoder::Vorbis(decoder),
-                                seek_ms,
-                                &audio_budget,
-                            )?));
-                        }
-                    }
-                    return Ok(WasmAudioDecoder::Ready(None));
-                }
-                #[cfg(feature = "video-wmv")]
-                if asf::is_asf(&mut reader)? {
-                    if let Some(decoder) = asf::AudioDecoder::open(reader)? {
-                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
-                            WasmStreamingAudioDecoder::Wma(decoder),
-                            seek_ms,
-                            &audio_budget,
-                        )?));
-                    }
-                    return Ok(WasmAudioDecoder::Ready(None));
-                }
-                #[cfg(feature = "video-theora")]
-                if theora::is_input(&mut reader)? {
-                    if let Some(decoder) = theora::AudioDecoder::open(reader)? {
-                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
-                            WasmStreamingAudioDecoder::Vorbis(decoder),
-                            seek_ms,
-                            &audio_budget,
-                        )?));
-                    }
-                    return Ok(WasmAudioDecoder::Ready(None));
-                }
-                #[cfg(feature = "video-mpeg")]
-                if mpeg::is_input(&mut reader)? {
-                    if let Some(decoder) = mpeg::AudioDecoder::open(reader)? {
-                        return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
-                            WasmStreamingAudioDecoder::Mpeg(decoder),
-                            seek_ms,
-                            &audio_budget,
-                        )?));
-                    }
-                    return Ok(WasmAudioDecoder::Ready(None));
-                }
-                Ok(WasmAudioDecoder::Ready(None))
-            })();
-            match open_audio {
-                Ok(dec) => audio_decoder = Some(dec),
-                Err(err) => {
-                    record(&journal, format!("{err:#}"));
-                }
-            }
-        }
-
+        // Defer container probing and decoder opening into incremental Loading
+        // ticks so `MediaManager::play*` / `seek` perform zero blocking I/O
+        // inside `tick_control` on single-threaded wasm32 hosts.
         Ok(Self {
             indexed: None,
-            video_decoder,
-            audio_decoder,
+            pending_video: Some(WasmPendingOpen {
+                source,
+                audio,
+                audio_stream,
+                seek_ms,
+                audio_budget,
+            }),
+            pending_audio: None,
+            video_decoder: None,
+            audio_decoder: None,
             #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
             streaming_audio: None,
             packed_alpha,
@@ -1579,11 +1451,149 @@ impl Workers {
             decode_budget_spent: std::time::Duration::ZERO,
             video_budget,
             _worker_leases: worker_leases,
-            journal,
-            decoded,
-            frame_ms,
-            metadata,
+            journal: Arc::new(Mutex::new(Journal::default())),
+            decoded: Arc::new(AtomicUsize::new(0)),
+            frame_ms: Arc::new(AtomicU64::new(34)),
+            metadata: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn open_pending_video(&mut self, open: &WasmPendingOpen) -> Result<WasmVideoDecoder> {
+        let mut reader = AssetCursor::new(open.source.reader()?)?;
+        let packed_alpha = self.packed_alpha;
+        let side_alpha = self.side_alpha;
+        let publish_meta = |info: crysirror_video::VideoMetadata| -> Result<()> {
+            crysirror_image::rgba_len(info.size[0], info.size[1])?;
+            ensure!(
+                !packed_alpha || (info.size[1] >= 2 && info.size[1] % 2 == 0),
+                "packed-alpha video height must be positive and even"
+            );
+            ensure!(
+                !side_alpha || (info.size[0] >= 2 && info.size[0] % 2 == 0),
+                "side-alpha video width must be positive and even"
+            );
+            if let Some(ms) = info.frame_ms {
+                ensure!(
+                    ms.is_finite() && ms > 0. && ms <= 10000.,
+                    "media header frame duration"
+                );
+                self.frame_ms.store(ms.round().max(1.) as u64, Ordering::Release);
+            }
+            *self.metadata.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+            Ok(())
+        };
+        #[cfg(feature = "video-theora")]
+        if mgv::is_input(&mut reader)? {
+            let (offset, length) = mgv::Layout::read(&mut reader)?.video;
+            let range = crysirror_resource::subrange(open.source.reader()?, offset, length)?;
+            let dec = theora::FrameDecoder::open(AssetCursor::new(range)?)?;
+            publish_meta(dec.metadata())?;
+            return Ok(WasmVideoDecoder::Theora(dec));
+        }
+        #[cfg(feature = "video-imoavi")]
+        if imoavi::is_input(&mut reader)? {
+            let movie = imoavi::Movie::open(reader, || false)?;
+            let info = movie.info();
+            publish_meta(crysirror_video::VideoMetadata {
+                size: [info.width, info.height],
+                duration_ms: Some(info.duration_ms),
+                frame_ms: Some(info.frame_ms),
+            })?;
+            let next = if open.seek_ms > 0 {
+                info.frame_at_ms(open.seek_ms).unwrap_or(0)
+            } else {
+                0
+            };
+            return Ok(WasmVideoDecoder::ImoAvi { movie, next });
+        }
+        #[cfg(feature = "video-wmv")]
+        if asf::is_asf(&mut reader)? {
+            let dec = asf::FrameDecoder::open(reader)?;
+            publish_meta(dec.metadata())?;
+            return Ok(WasmVideoDecoder::Asf(dec));
+        }
+        #[cfg(feature = "video-theora")]
+        if theora::is_input(&mut reader)? {
+            let mut magic = [0; 4];
+            reader.read_exact(&mut magic)?;
+            reader.seek(SeekFrom::Start(0))?;
+            self.journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .plain_ogg = magic == *b"OggS";
+            let dec = theora::FrameDecoder::open(reader)?;
+            publish_meta(dec.metadata())?;
+            return Ok(WasmVideoDecoder::Theora(dec));
+        }
+        #[cfg(feature = "video-mpeg")]
+        if mpeg::is_input(&mut reader)? {
+            let dec = mpeg::FrameDecoder::open_with_packed_alpha(reader, packed_alpha)?;
+            if let Some(meta) = dec.metadata() {
+                publish_meta(meta)?;
+            }
+            return Ok(WasmVideoDecoder::Mpeg(dec));
+        }
+        anyhow::bail!("unsupported video container in this wasm32 build")
+    }
+
+    fn open_pending_audio(&mut self, open: WasmPendingOpen) -> Result<WasmAudioDecoder> {
+        ensure!(open.audio_stream == 0, "audio stream selection requires AVI");
+        let mut reader = AssetCursor::new(open.source.reader()?)?;
+        #[cfg(feature = "video-imoavi")]
+        if imoavi::is_input(&mut reader)? {
+            ensure!(
+                !imoavi::info(&mut reader)?.has_audio,
+                "IMOAVI audio decoding is not implemented; explicitly disable audio for video-only playback"
+            );
+            return Ok(WasmAudioDecoder::Ready(None));
+        }
+        #[cfg(feature = "video-theora")]
+        if mgv::is_input(&mut reader)? {
+            if let Some((offset, length)) = mgv::Layout::read(&mut reader)?.audio {
+                let range = crysirror_resource::subrange(open.source.reader()?, offset, length)?;
+                if let Some(decoder) = theora::AudioDecoder::open(AssetCursor::new(range)?)? {
+                    return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                        WasmStreamingAudioDecoder::Vorbis(decoder),
+                        open.seek_ms,
+                        &open.audio_budget,
+                    )?));
+                }
+            }
+            return Ok(WasmAudioDecoder::Ready(None));
+        }
+        #[cfg(feature = "video-wmv")]
+        if asf::is_asf(&mut reader)? {
+            if let Some(decoder) = asf::AudioDecoder::open(reader)? {
+                return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                    WasmStreamingAudioDecoder::Wma(decoder),
+                    open.seek_ms,
+                    &open.audio_budget,
+                )?));
+            }
+            return Ok(WasmAudioDecoder::Ready(None));
+        }
+        #[cfg(feature = "video-theora")]
+        if theora::is_input(&mut reader)? {
+            if let Some(decoder) = theora::AudioDecoder::open(reader)? {
+                return Ok(WasmAudioDecoder::Streaming(StreamingAudio::new(
+                    WasmStreamingAudioDecoder::Vorbis(decoder),
+                    open.seek_ms,
+                    &open.audio_budget,
+                )?));
+            }
+            return Ok(WasmAudioDecoder::Ready(None));
+        }
+        #[cfg(feature = "video-mpeg")]
+        if mpeg::is_input(&mut reader)? {
+            // Probe MPEG audio incrementally across ticks so video-only `.ngs`
+            // streams never scan the full 1 MiB probe window in a single frame.
+            return Ok(WasmAudioDecoder::ProbingMpeg {
+                decoder: mpeg::AudioDecoder::start_probe(reader),
+                seek_ms: open.seek_ms,
+                audio_budget: open.audio_budget,
+            });
+        }
+        Ok(WasmAudioDecoder::Ready(None))
     }
 
     fn begin_tick(&mut self) {
@@ -1684,6 +1694,21 @@ impl Workers {
     }
 
     fn try_recv_audio(&mut self) -> Option<std::result::Result<Option<AudioTrack>, TryRecvError>> {
+        if self.pending_video.is_some() {
+            return Some(Err(TryRecvError::Empty));
+        }
+        if let Some(open) = self.pending_audio.take() {
+            match self.open_pending_audio(open) {
+                Ok(dec) => {
+                    self.audio_decoder = Some(dec);
+                    return Some(Err(TryRecvError::Empty));
+                }
+                Err(err) => {
+                    record(&self.journal, format!("{err:#}"));
+                    return Some(Err(TryRecvError::Disconnected));
+                }
+            }
+        }
         let state = self.audio_decoder.as_mut()?;
         match state {
             WasmAudioDecoder::Ready(_) => {
@@ -1691,6 +1716,45 @@ impl Workers {
                     Some(Ok(track))
                 } else {
                     None
+                }
+            }
+            #[cfg(feature = "video-mpeg")]
+            WasmAudioDecoder::ProbingMpeg { decoder, .. } => {
+                match decoder.probe_step(128 * 1024) {
+                    Ok(mpeg::AudioProbeState::Pending) => Some(Err(TryRecvError::Empty)),
+                    Ok(mpeg::AudioProbeState::NoAudio) => {
+                        self.audio_decoder = None;
+                        Some(Ok(None))
+                    }
+                    Ok(mpeg::AudioProbeState::Ready) => {
+                        let Some(WasmAudioDecoder::ProbingMpeg {
+                            decoder,
+                            seek_ms,
+                            audio_budget,
+                        }) = self.audio_decoder.take()
+                        else {
+                            return Some(Ok(None));
+                        };
+                        match StreamingAudio::new(
+                            WasmStreamingAudioDecoder::Mpeg(decoder),
+                            seek_ms,
+                            &audio_budget,
+                        ) {
+                            Ok(stream) => {
+                                self.audio_decoder = Some(WasmAudioDecoder::Streaming(stream));
+                                Some(Err(TryRecvError::Empty))
+                            }
+                            Err(err) => {
+                                record(&self.journal, format!("{err:#}"));
+                                Some(Err(TryRecvError::Disconnected))
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        record(&self.journal, format!("{err:#}"));
+                        self.audio_decoder = None;
+                        Some(Err(TryRecvError::Disconnected))
+                    }
                 }
             }
             #[cfg(any(feature = "video-theora", feature = "video-mpeg", feature = "video-wmv"))]
@@ -1715,6 +1779,21 @@ impl Workers {
     }
 
     fn try_recv_video(&mut self) -> std::result::Result<QueuedFrame, TryRecvError> {
+        if let Some(open) = self.pending_video.take() {
+            match self.open_pending_video(&open) {
+                Ok(dec) => {
+                    self.video_decoder = Some(dec);
+                    if open.audio {
+                        self.pending_audio = Some(open);
+                    }
+                    return Err(TryRecvError::Empty);
+                }
+                Err(err) => {
+                    record(&self.journal, format!("{err:#}"));
+                    return Err(TryRecvError::Disconnected);
+                }
+            }
+        }
         if self.video_decoder.is_none() {
             return Err(TryRecvError::Disconnected);
         }

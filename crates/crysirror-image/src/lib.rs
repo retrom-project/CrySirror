@@ -637,6 +637,13 @@ pub fn encoded_dimensions_hint(bytes: &[u8]) -> Option<[u32; 2]> {
             return Some([width, height]);
         }
     }
+    if bytes.len() >= 20 && &bytes[..4] == b"DDS " {
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let (height, width) = (word(12), word(16));
+        if width > 0 && height > 0 {
+            return Some([width, height]);
+        }
+    }
     if let Ok(info) = cbg::probe_image(bytes) {
         if let (Some(width), Some(height)) = (info.width, info.height) {
             return Some([width, height]);
@@ -650,6 +657,34 @@ pub fn encoded_dimensions_hint(bytes: &[u8]) -> Option<[u32; 2]> {
     }
     let (width, height) = reader.into_dimensions().ok()?;
     Some([width, height])
+}
+
+/// Header-only dimension hint that also recognizes magic-less formats (such as
+/// TGA) when the caller supplies the asset path or extension.
+pub fn encoded_dimensions_hint_for_path(path: &str, bytes: &[u8]) -> Option<[u32; 2]> {
+    if let Some(size) = encoded_dimensions_hint(bytes) {
+        return Some(size);
+    }
+    if path
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tga"))
+        && bytes.len() >= 18
+    {
+        let cmap_type = bytes[1];
+        let image_type = bytes[2];
+        let bpp = bytes[16];
+        if (cmap_type == 0 || cmap_type == 1)
+            && matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11)
+            && matches!(bpp, 8 | 15 | 16 | 24 | 32)
+        {
+            let width = u32::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+            let height = u32::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+            if width > 0 && height > 0 {
+                return Some([width, height]);
+            }
+        }
+    }
+    None
 }
 
 pub mod motion;
