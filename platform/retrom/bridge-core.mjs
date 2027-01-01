@@ -4,6 +4,7 @@
 import { openAudio } from "./audio.mjs";
 import { createDialogHost } from "./dialogs.mjs";
 import { attachInput } from "./input.mjs";
+import { createInputGate } from "./io-guard.mjs";
 
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 8;
@@ -433,14 +434,16 @@ export function createRetromCrySirrorBridge({
 
       await ready;
 
+      const inputGate = createInputGate(state);
       inputHandle = attachInput(canvas, {
         getLogicalSize: () => size,
         isDialogOpen: () => dialogHost.isOpen(),
-        onState: (input) => notify("input", input),
-        onTextCommit: (text) => notify("commit-text", { text }),
-        onTextPreedit: (text) => notify("preedit-text", { text }),
+        inputGate,
+        onState: (input) => notify("input", { ...input, ioEpoch: inputGate.epoch() }),
+        onTextCommit: (text) => notify("commit-text", { text, ioEpoch: inputGate.epoch() }),
+        onTextPreedit: (text) => notify("preedit-text", { text, ioEpoch: inputGate.epoch() }),
         onEditorKey: (keyLo, keyHi, modsLo, modsHi) =>
-          notify("editor-key", { keyLo, keyHi, modsLo, modsHi }),
+          notify("editor-key", { keyLo, keyHi, modsLo, modsHi, ioEpoch: inputGate.epoch() }),
         onUserGesture: () => {
           void audio?.resume();
         },

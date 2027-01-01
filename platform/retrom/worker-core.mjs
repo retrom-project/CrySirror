@@ -10,8 +10,10 @@ import {
   MAX_DIRECT_READ_BYTES,
   readDirectChunked,
   readViaSharedBuffer,
+  tryReadDirectChunked,
 } from "./direct-read.mjs";
 import { InputLatch } from "./input.mjs";
+import { createWorkerIoGuard } from "./io-guard.mjs";
 import { PrefetchGate } from "./prefetch-gate.mjs";
 
 const FRAME_MS = 1000 / 60;
@@ -34,6 +36,7 @@ export function installRetromCrySirrorWorker({
   let store = null;
   let state = null;
   let data = null;
+  let ioGuard = null;
   let audioPort = null;
   let stopped = false;
   let paused = false;
@@ -77,11 +80,20 @@ export function installRetromCrySirrorWorker({
   globalThis.retromReadAt = (fileId, offset, out) => {
     const direct = syncByFile.get(fileId);
     if (direct) {
-      const n = readDirectChunked(direct, offset, out, MAX_DIRECT_READ_BYTES, errorPrefix);
-      if (n > 0) prefetchGate.markRead(fileId, offset, n);
-      return n;
+      const hot = tryReadDirectChunked(direct, offset, out, MAX_DIRECT_READ_BYTES);
+      if (hot !== null) {
+        if (hot > 0) prefetchGate.markRead(fileId, offset, hot);
+        return hot;
+      }
+      const readDirect = () => {
+        const n = readDirectChunked(direct, offset, out, MAX_DIRECT_READ_BYTES, errorPrefix);
+        if (n > 0) prefetchGate.markRead(fileId, offset, n);
+        return n;
+      };
+      return ioGuard ? ioGuard.withBlockingRead(readDirect) : readDirect();
     }
-    return readViaSharedBuffer(state, data, post, fileId, offset, out, errorPrefix);
+    const readFallback = () => readViaSharedBuffer(state, data, post, fileId, offset, out, errorPrefix);
+    return ioGuard ? ioGuard.withBlockingRead(readFallback) : readFallback();
   };
 
   globalThis.retromIsRangeCached = (fileId, offset, len) =>
@@ -333,6 +345,7 @@ export function installRetromCrySirrorWorker({
     if (stopped) return;
     stopped = true;
     cancelScheduledTick();
+    ioGuard?.reset();
     closeSyncReaders();
     const message = formatError(error);
     while (pendingScreenshots.length) {
@@ -344,7 +357,8 @@ export function installRetromCrySirrorWorker({
 
   function tick() {
     if (stopped || paused || !engine) return;
-    const now = performance.now();
+    const rawStart = performance.now();
+    const now = ioGuard ? ioGuard.virtualNow() : rawStart;
     let delta;
     if (lastTickMs > 0) {
       const wallDelta = Math.max(0, Math.min(200, now - lastTickMs));
@@ -365,23 +379,29 @@ export function installRetromCrySirrorWorker({
     const frameInput = inputLatch.consumeTick();
 
     try {
-      const presented = engine.frame(
-        delta,
-        frameInput.downLo,
-        frameInput.downHi,
-        frameInput.pressedLo,
-        frameInput.pressedHi,
-        frameInput.x,
-        frameInput.y,
-        frameInput.pointerMoved,
-        canvas.width,
-        canvas.height,
-      );
-      consumeFullResSaveCapture();
-      flushAudio();
-      if (presented) {
-        frames = Math.max(frames + 1, engine.presentedFrames());
-        flushPendingScreenshots();
+      ioGuard?.enterStep();
+      let presented = false;
+      try {
+        presented = engine.frame(
+          delta,
+          frameInput.downLo,
+          frameInput.downHi,
+          frameInput.pressedLo,
+          frameInput.pressedHi,
+          frameInput.x,
+          frameInput.y,
+          frameInput.pointerMoved,
+          canvas.width,
+          canvas.height,
+        );
+        consumeFullResSaveCapture();
+        flushAudio();
+        if (presented) {
+          frames = Math.max(frames + 1, engine.presentedFrames());
+          flushPendingScreenshots();
+        }
+      } finally {
+        ioGuard?.leaveStep();
       }
       const imeActive = engine.hasFocusedTextField();
       const imeRect =
@@ -398,6 +418,7 @@ export function installRetromCrySirrorWorker({
       if (engine.isExiting()) {
         stopped = true;
         cancelScheduledTick();
+        ioGuard?.reset();
         store.flushPendingGlobal();
         post({ type: "status", ...store.status(), frames });
         closeSyncReaders();
@@ -411,7 +432,7 @@ export function installRetromCrySirrorWorker({
       fail(error);
       return;
     }
-    scheduleTick(performance.now() - now);
+    scheduleTick(performance.now() - rawStart);
   }
 
   function safeDiagnostics() {
@@ -426,6 +447,7 @@ export function installRetromCrySirrorWorker({
   async function start(message) {
     state = new Int32Array(message.shared, 0, 4);
     data = new Uint8Array(message.shared, 16);
+    ioGuard = createWorkerIoGuard(state);
     audioPort = message.audioPort || null;
     canvas = message.canvas;
 
@@ -457,12 +479,18 @@ export function installRetromCrySirrorWorker({
     }
     post({ type: "size", width, height });
 
-    lastTickMs = performance.now();
+    lastTickMs = ioGuard ? ioGuard.virtualNow() : performance.now();
     deltaAccumMs = 0;
-    const presented = engine.frame(16, 0, 0, 0, 0, 0, 0, false, canvas.width, canvas.height);
-    flushAudio();
-    if (presented) {
-      frames = Math.max(frames + 1, engine.presentedFrames());
+    ioGuard?.enterStep();
+    let presented = false;
+    try {
+      presented = engine.frame(16, 0, 0, 0, 0, 0, 0, false, canvas.width, canvas.height);
+      flushAudio();
+      if (presented) {
+        frames = Math.max(frames + 1, engine.presentedFrames());
+      }
+    } finally {
+      ioGuard?.leaveStep();
     }
     post({
       type: "started",
@@ -487,23 +515,27 @@ export function installRetromCrySirrorWorker({
       switch (message.type) {
         case "input":
           if (!stopped && engine) {
-            if (message.pressedLo || message.pressedHi) hasUserInput = true;
-            inputLatch.apply(message);
+            if (ioGuard?.isStaleEpoch(message.ioEpoch)) {
+              inputLatch.applyStaleRelease(message);
+            } else {
+              if (message.pressedLo || message.pressedHi) hasUserInput = true;
+              inputLatch.apply(message);
+            }
           }
           break;
         case "commit-text":
-          if (!stopped && engine) {
+          if (!stopped && engine && !ioGuard?.isStaleEpoch(message.ioEpoch)) {
             hasUserInput = true;
             engine.commitText(String(message.text || ""));
           }
           break;
         case "preedit-text":
-          if (!stopped && engine) {
+          if (!stopped && engine && !ioGuard?.isStaleEpoch(message.ioEpoch)) {
             engine.preeditText(String(message.text || ""));
           }
           break;
         case "editor-key":
-          if (!stopped && engine) {
+          if (!stopped && engine && !ioGuard?.isStaleEpoch(message.ioEpoch)) {
             hasUserInput = true;
             engine.editorKey(
               message.keyLo >>> 0,
@@ -535,7 +567,7 @@ export function installRetromCrySirrorWorker({
         case "resume":
           if (!stopped && paused) {
             paused = false;
-            lastTickMs = performance.now();
+            lastTickMs = ioGuard ? ioGuard.virtualNow() : performance.now();
             deltaAccumMs = 0;
             scheduleTick();
           }
@@ -571,6 +603,7 @@ export function installRetromCrySirrorWorker({
         case "close":
           stopped = true;
           cancelScheduledTick();
+          ioGuard?.reset();
           closeSyncReaders();
           if (engine) {
             try {
