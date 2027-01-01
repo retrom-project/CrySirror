@@ -3,6 +3,32 @@
 
 export const MAX_DIRECT_READ_BYTES = 8 * 1024 * 1024;
 
+export function tryReadDirectChunked(
+  direct,
+  offset,
+  out,
+  maxChunkBytes = MAX_DIRECT_READ_BYTES,
+) {
+  if (typeof direct?.reader?.tryReadInto !== "function") return null;
+  if (out.length === 0) return 0;
+  if (out.length <= maxChunkBytes) {
+    const n = direct.reader.tryReadInto(direct.fileId, offset, out);
+    return n === out.length ? n : null;
+  }
+  let copied = 0;
+  while (copied < out.length) {
+    const length = Math.min(out.length - copied, maxChunkBytes);
+    const n = direct.reader.tryReadInto(
+      direct.fileId,
+      offset + copied,
+      out.subarray(copied, copied + length),
+    );
+    if (n !== length) return null;
+    copied += n;
+  }
+  return copied;
+}
+
 export function readDirectChunked(
   direct,
   offset,

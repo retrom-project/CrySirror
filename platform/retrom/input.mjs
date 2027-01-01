@@ -224,6 +224,13 @@ export class InputLatch {
     };
   }
 
+  applyStaleRelease(message) {
+    const dLo = message.downLo >>> 0;
+    const dHi = message.downHi >>> 0;
+    this.downLo = (this.downLo & dLo) >>> 0;
+    this.downHi = (this.downHi & dHi) >>> 0;
+  }
+
   reset() {
     this.downLo = 0;
     this.downHi = 0;
@@ -235,7 +242,7 @@ export class InputLatch {
   }
 }
 
-export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onTextCommit, onTextPreedit, onEditorKey, onUserGesture }) {
+export function attachInput(canvas, { getLogicalSize, isDialogOpen, inputGate = null, onState, onTextCommit, onTextPreedit, onEditorKey, onUserGesture }) {
   const doc = canvas.ownerDocument ?? null;
   const win = doc?.defaultView ?? globalThis;
   let downLo = 0;
@@ -292,6 +299,11 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     BUTTON_BITS.SHIFT,
     BUTTON_BITS.ALT,
   ]);
+
+  const isBitDown = (bit) => {
+    const [lo, hi] = bitToPair(bit);
+    return (downLo & lo) !== 0 || (downHi & hi) !== 0;
+  };
 
   const clearBitIfDown = (bit) => {
     const [lo, hi] = bitToPair(bit);
@@ -363,7 +375,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     moveRafId = null;
     const move = pendingMove;
     pendingMove = null;
-    if (!move || isDialogOpen?.()) return;
+    if (!move || isDialogOpen?.() || (inputGate && !inputGate.allowPointerMove())) return;
     updatePointerCoords(move.clientX, move.clientY);
     if (pointerX !== lastSentX || pointerY !== lastSentY) {
       emit(0, 0, true);
@@ -373,6 +385,11 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
   const onPointerMove = (event) => {
     if (isDialogOpen?.()) return;
     const modCleared = reconcileModifiers(event);
+    if (inputGate && !inputGate.allowPointerMove()) {
+      cancelPendingMove();
+      if (modCleared) emit(0, 0, false);
+      return;
+    }
     if (modCleared || typeof win.requestAnimationFrame !== "function") {
       cancelPendingMove();
       updatePointer(event);
@@ -448,17 +465,29 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     const hadPendingMove = pendingMove !== null;
     cancelPendingMove();
     const modCleared = reconcileModifiers(event);
-    updatePointer(event);
-    const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
     const bit = mouseBit(event.button);
     if (bit !== null) {
       event.preventDefault();
+      if (inputGate && !inputGate.allowBitDown(bit, isBitDown(bit))) {
+        if (modCleared) emit(0, 0, false);
+        return;
+      }
+      updatePointer(event);
+      const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
       try {
         canvas.setPointerCapture?.(event.pointerId);
       } catch {}
       setBitDown(bit, true, moved);
-    } else if (modCleared || moved) {
-      emit(0, 0, moved);
+    } else {
+      if (inputGate && !inputGate.allowPointerMove()) {
+        if (modCleared) emit(0, 0, false);
+        return;
+      }
+      updatePointer(event);
+      const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
+      if (modCleared || moved) {
+        emit(0, 0, moved);
+      }
     }
     ensureImeFocus();
   };
@@ -469,13 +498,19 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     const modCleared = reconcileModifiers(event);
     const bit = mouseBit(event.button);
     if (bit !== null) {
-      updatePointer(event);
-      const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
       try {
         if (canvas.hasPointerCapture?.(event.pointerId)) {
           canvas.releasePointerCapture(event.pointerId);
         }
       } catch {}
+      const wasDown = isBitDown(bit);
+      if (inputGate && !inputGate.allowBitUp(bit, wasDown)) {
+        if (modCleared) emit(0, 0, false);
+        return;
+      }
+      const busy = Boolean(inputGate?.isBusy());
+      if (!busy) updatePointer(event);
+      const moved = !busy && hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
       setBitDown(bit, false, moved);
     } else if (modCleared) {
       emit(0, 0, false);
@@ -489,7 +524,11 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     onUserGesture?.();
     const hadPendingMove = pendingMove !== null;
     cancelPendingMove();
-    reconcileModifiers(event);
+    const modCleared = reconcileModifiers(event);
+    if (inputGate && !inputGate.allowWheel()) {
+      if (modCleared) emit(0, 0, false);
+      return;
+    }
     updatePointer(event);
     const moved = hadPendingMove && (pointerX !== lastSentX || pointerY !== lastSentY);
     const bit = event.deltaY < 0 ? BUTTON_BITS.WHEEL_UP : BUTTON_BITS.WHEEL_DOWN;
@@ -539,6 +578,11 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       flushPendingMove();
     }
     if (imeActive && imeInput && event.target === imeInput) {
+      if (inputGate && !inputGate.allowText()) {
+        event.preventDefault();
+        if (modCleared) emit(0, 0, false);
+        return;
+      }
       const isSelectAll = (event.ctrlKey || event.metaKey) && bit === BUTTON_BITS.KEY_A;
       if (bit !== null && (EDITOR_ONLY_BITS.has(bit) || isSelectAll)) {
         event.preventDefault();
@@ -550,6 +594,10 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       }
       if (bit !== null && IME_DIALOG_BITS.has(bit)) {
         event.preventDefault();
+        if (inputGate && !inputGate.allowBitDown(bit, isBitDown(bit))) {
+          if (modCleared) emit(0, 0, false);
+          return;
+        }
         setBitDown(bit, true);
         return;
       }
@@ -562,6 +610,10 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
       if (event.code !== "F12" && !(event.ctrlKey && (event.code === "KeyR" || event.code === "KeyW"))) {
         event.preventDefault();
       }
+      if (inputGate && !inputGate.allowBitDown(bit, isBitDown(bit))) {
+        if (modCleared) emit(0, 0, false);
+        return;
+      }
       setBitDown(bit, true);
     } else if (modCleared) {
       emit(0, 0, false);
@@ -573,11 +625,18 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     const isModifier = bit !== null && MODIFIER_BITS.has(bit);
     if (!isModifier && (composing || event.isComposing || event.keyCode === 229)) return;
     let changed = reconcileModifiers(event, bit);
-    if (bit !== null && clearBitIfDown(bit)) {
-      changed = true;
+    if (bit !== null) {
+      const wasDown = isBitDown(bit);
+      if (inputGate && !inputGate.allowBitUp(bit, wasDown)) {
+        if (changed) emit(0, 0, false);
+        return;
+      }
+      if (clearBitIfDown(bit)) {
+        changed = true;
+      }
     }
     if (changed) {
-      if (pendingMove !== null) {
+      if (pendingMove !== null && (!inputGate || inputGate.allowPointerMove())) {
         flushPendingMove();
       }
       emit(0, 0, false);
@@ -586,6 +645,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
 
   const onBlur = () => {
     cancelPendingMove();
+    inputGate?.reset();
     if (downLo !== 0 || downHi !== 0) {
       downLo = 0;
       downHi = 0;
@@ -603,6 +663,7 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     composing = true;
   };
   const onCompUpdate = (event) => {
+    if (inputGate && !inputGate.allowText()) return;
     onTextPreedit?.(event.data || "");
   };
   const onCompEnd = (event) => {
@@ -610,13 +671,13 @@ export function attachInput(canvas, { getLogicalSize, isDialogOpen, onState, onT
     const committed = event.data || imeInput?.value || "";
     if (imeInput) imeInput.value = "";
     onTextPreedit?.("");
-    if (committed) onTextCommit?.(committed);
+    if (committed && (!inputGate || inputGate.allowText())) onTextCommit?.(committed);
   };
   const onImeInput = () => {
     if (composing || !imeInput) return;
     const text = imeInput.value;
     imeInput.value = "";
-    if (text) onTextCommit?.(text);
+    if (text && (!inputGate || inputGate.allowText())) onTextCommit?.(text);
   };
 
   canvas.addEventListener("pointermove", onPointerMove);
