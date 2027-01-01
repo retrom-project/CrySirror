@@ -81,9 +81,11 @@ pub enum Step {
     Choice(String),
     SelectEnd,
     Frame,
+    Chapter(String, String),
     Scene(String, String),
+    Cut(String, String),
     ClearText,
-    AppendText(String),
+    AppendText(String, u32),
     LineEnd,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -180,7 +182,7 @@ impl Machine {
         table.get(&name.text).cloned().unwrap_or(Value::Number(0.))
     }
     pub fn start(&self, module: &str, routine: Option<&str>, name: String) -> Result<Thread> {
-        let mut module = module_name(module)?;
+        let module = module_name(module)?;
         let source = self
             .modules
             .get(&module)
@@ -193,8 +195,8 @@ impl Machine {
                 .clone()
                 .context("N2System entry chapter missing")?
         };
-        module = self
-            .resolve(&module, &routine)?
+        let (module, routine) = self
+            .resolve_routine(&module, &routine)?
             .with_context(|| format!("N2System entry routine missing: {routine}"))?;
         Ok(Thread {
             name,
@@ -281,6 +283,44 @@ impl Machine {
             thread.selected = false;
         }
         Ok(selection)
+    }
+    fn resolve_routine(&self, module: &str, name: &str) -> Result<Option<(String, String)>> {
+        if let Some(owner) = self.resolve(module, name)? {
+            return Ok(Some((owner, name.to_owned())));
+        }
+        // Fallback: case-insensitive ASCII routine lookup across module + imports
+        // (shipped NSS scripts occasionally mix casing like `ProcessOpen` vs `ProcessOPEN`).
+        fn search_ci(
+            machine: &Machine,
+            module: &str,
+            name: &str,
+            visited: &mut std::collections::BTreeSet<String>,
+        ) -> Result<Option<(String, String)>> {
+            if !visited.insert(module.into()) {
+                return Ok(None);
+            }
+            let source = machine
+                .modules
+                .get(module)
+                .context("N2System current module missing")?;
+            if let Some(key) = source
+                .routines
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(name))
+            {
+                return Ok(Some((module.into(), key.clone())));
+            }
+            for import in &source.imports {
+                let import = module_name(import)?;
+                if machine.modules.contains_key(&import)
+                    && let Some(found) = search_ci(machine, &import, name, visited)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+        search_ci(self, module, name, &mut Default::default())
     }
     fn resolve(&self, module: &str, name: &str) -> Result<Option<String>> {
         fn search(
@@ -393,6 +433,12 @@ impl Machine {
                             value,
                             reference: Some(name),
                         })?;
+                    } else if name.flag
+                        && name.text.len() == 6
+                        && name.text.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let rgb = u32::from_str_radix(&name.text, 16)?;
+                        thread.push(Value::Number(rgb as f32).into())?;
                     } else {
                         thread.push(
                             Value::constant(&name.text)
@@ -516,11 +562,11 @@ impl Machine {
                     }
                 }
                 Instruction::Call(name, count) => {
-                    ensure!(
-                        thread.stack.len() >= count,
-                        "N2System native argument stack"
-                    );
                     if let Some(function) = Builtin::parse(&name) {
+                        ensure!(
+                            thread.stack.len() >= count,
+                            "N2System native argument stack"
+                        );
                         let arguments = thread.stack.split_off(thread.stack.len() - count);
                         let call = Call {
                             function,
@@ -549,49 +595,71 @@ impl Machine {
                             thread.frames.last_mut().unwrap().pc = frame.pc;
                             return Ok(Step::Load(module));
                         }
-                        ensure!(
-                            self.unresolved_functions.len() < 256,
-                            "N2System unresolved function diagnostic capacity"
-                        );
-                        self.unresolved_functions.insert((
-                            frame.module,
-                            frame.routine,
-                            frame.pc,
-                            name,
-                        ));
+                        if self.unresolved_functions.len() < 256 {
+                            self.unresolved_functions.insert((
+                                frame.module,
+                                frame.routine,
+                                frame.pc,
+                                name,
+                            ));
+                        }
                         thread.push(Value::Null.into())?;
                         continue;
                     };
+                    // `BindArgument` already evaluated and assigned arguments
+                    // `0..count`. Reset any omitted trailing parameters to the
+                    // default empty value (`0`) so stale globals from an earlier
+                    // call with more arguments do not leak into this invocation.
                     let parameters = self.modules[&module].routines[&name].parameters.clone();
-                    let count = count.min(parameters.len());
-                    let args = thread.stack.split_off(thread.stack.len() - count);
-                    for (parameter, arg) in parameters.iter().zip(args) {
+                    for parameter in parameters.iter().skip(count) {
                         self.assign(
                             &Name {
                                 text: parameter.clone(),
                                 flag: false,
                                 explicit: true,
                             },
-                            arg.value,
+                            Value::Number(0.),
                         )?;
                     }
                     thread.call(module, name, true)?;
                 }
                 Instruction::Chapter => {
                     let value = thread.pop()?.value;
-                    let module = module_name(&value.string()?)?;
+                    let target = value.string()?;
+                    let (module, named) = if let Some((module, name)) = target.split_once("->") {
+                        (
+                            if module == "@" || module.is_empty() {
+                                frame.module.clone()
+                            } else {
+                                module_name(module)?
+                            },
+                            Some(name.to_owned()),
+                        )
+                    } else {
+                        (module_name(&target)?, None)
+                    };
                     let Some(source) = self.modules.get(&module) else {
                         thread.push(value.into())?;
                         thread.frames.last_mut().unwrap().pc = frame.pc;
                         return Ok(Step::Load(module));
                     };
-                    let routine = source
-                        .entry
-                        .clone()
-                        .context("N2System called chapter missing")?;
-                    thread.call(module, routine, false)?;
+                    let routine = match named {
+                        Some(name) => {
+                            ensure!(
+                                source.routines.contains_key(&name),
+                                "N2System called chapter routine missing: {module}->{name}"
+                            );
+                            name
+                        }
+                        None => source
+                            .entry
+                            .clone()
+                            .context("N2System called chapter missing")?,
+                    };
+                    return Ok(Step::Chapter(module, routine));
                 }
-                Instruction::Scene => {
+                Instruction::Scene | Instruction::Cut => {
+                    let is_cut = matches!(op, Instruction::Cut);
                     let value = thread.pop()?.value;
                     let target = value.string()?;
                     let (module, name) = if let Some((module, name)) = target.split_once("->") {
@@ -618,7 +686,11 @@ impl Machine {
                         self.modules[&owner].routines[&name].kind == RoutineKind::Scene,
                         "N2System scene target has another routine kind"
                     );
-                    return Ok(Step::Scene(owner, name));
+                    return Ok(if is_cut {
+                        Step::Cut(owner, name)
+                    } else {
+                        Step::Scene(owner, name)
+                    });
                 }
                 Instruction::SelectBegin => thread.selected = false,
                 Instruction::IsPressed => {
@@ -635,7 +707,7 @@ impl Machine {
                     frame.module
                 ),
                 Instruction::ClearText => return Ok(Step::ClearText),
-                Instruction::AppendText(text) => return Ok(Step::AppendText(text)),
+                Instruction::AppendText(text, line) => return Ok(Step::AppendText(text, line)),
                 Instruction::LineEnd => return Ok(Step::LineEnd),
                 Instruction::Activate(name) => {
                     self.variables.insert(
@@ -700,6 +772,9 @@ impl Thread {
         self.stack
             .pop()
             .context("N2System evaluation stack underflow")
+    }
+    pub fn push_call(&mut self, module: String, routine: String, result: bool) -> Result<()> {
+        self.call(module, routine, result)
     }
     fn call(&mut self, module: String, routine: String, result: bool) -> Result<()> {
         ensure!(self.frames.len() < 256, "N2System call stack limit");

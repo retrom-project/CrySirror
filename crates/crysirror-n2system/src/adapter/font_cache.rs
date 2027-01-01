@@ -88,18 +88,7 @@ impl N2SystemVm {
         let name = args.string(0)?;
         if state.glyph_preparation.is_none() {
             let requested = args.string(1)?;
-            let library = self.fonts.as_ref().unwrap();
-            let font = library
-                .resolve_alias(requested.trim_start_matches('@'))?
-                .or_else(|| {
-                    (requested.is_empty()
-                        || requested
-                            .trim_start_matches('@')
-                            .replace(' ', "")
-                            .starts_with("ＭＳ"))
-                    .then(|| self.style.font.clone())
-                })
-                .with_context(|| format!("N2System LoadFont family unavailable: {requested}"))?;
+            let font = self.resolve_font(&requested)?;
             let size = args.integer(2)?;
             // 444680 forwards zero to LOGFONT's platform font mapper. The
             // portable substituted face uses a 16 px default cell at 96 DPI;
@@ -115,13 +104,6 @@ impl N2SystemVm {
                 text.chars().count() <= 1024,
                 "N2System LoadFont character capacity"
             );
-            if self.config.encoding == "shift-jis" {
-                let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&text);
-                ensure!(
-                    !errors && encoded.len() < 2048,
-                    "N2System LoadFont native character buffer"
-                );
-            }
             let key = Key {
                 font,
                 size,

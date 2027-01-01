@@ -47,8 +47,13 @@ impl Value {
         match self.scalar() {
             Self::Number(n) => Ok(*n),
             Self::Boolean(b) => Ok(u8::from(*b) as f32),
+            Self::Null => Ok(0.),
             Self::Constant(n) => Ok(f32::from(*n)),
             Self::String(s) if s.is_empty() => Ok(0.),
+            Self::String(s) => s
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| anyhow::anyhow!("N2System numeric operand required, got {self:?}")),
             _ => bail!("N2System numeric operand required, got {self:?}"),
         }
     }
@@ -69,7 +74,10 @@ impl Value {
     pub fn string(&self) -> Result<String> {
         Ok(match self.scalar() {
             Self::Null => "null".into(),
-            Self::Number(n) => n.to_string(),
+            Self::Number(n) => {
+                let clean = if *n == 0. { 0. } else { *n };
+                clean.to_string()
+            }
             Self::Delta(n) => format!("@{n}"),
             Self::Boolean(b) => b.to_string(),
             Self::String(s) => s.clone(),
@@ -82,21 +90,25 @@ impl Value {
         })
     }
     pub fn constant(name: &str) -> Option<Self> {
-        let name = match name {
-            "Clickable" => "Enter",
-            "UnClickable" => "Erase",
-            "UnLock" => "Unlock",
-            "OverlayRender" => "AddRender",
-            other => other,
+        let canonical = match name.to_ascii_lowercase().as_str() {
+            "unlock" => "Unlock",
+            "smooting" => "Smoothing",
+            _ => name,
         };
         CONSTANTS
             .iter()
-            .position(|s| s.to_lowercase() == name.to_lowercase())
+            .position(|s| s.eq_ignore_ascii_case(canonical))
             .and_then(|n| u8::try_from(n).ok())
             .map(Self::Constant)
     }
     pub fn is_constant(&self, name: &str) -> bool {
-        matches!(self, Self::Constant(n) if CONSTANTS.get(usize::from(*n)).is_some_and(|s| s.eq_ignore_ascii_case(name)))
+        match self.scalar() {
+            Self::Constant(n) => CONSTANTS
+                .get(usize::from(*n))
+                .is_some_and(|s| s.eq_ignore_ascii_case(name)),
+            Self::String(s) => s.eq_ignore_ascii_case(name),
+            _ => false,
+        }
     }
     pub fn equivalent(&self, other: &Self) -> bool {
         if let (Ok(a), Ok(b)) = (self.number(), other.number()) {
@@ -121,13 +133,15 @@ impl Value {
             return Ok(Self::Boolean(if op == And { a && b } else { a || b }));
         }
         if op == Add {
-            if let (Self::Number(a), Self::Number(b)) = (self, other) {
-                return Ok(Self::Number(a + b));
-            }
             if let (Self::String(a), Self::Number(b)) = (self, other) {
                 if a == "@" {
                     return Ok(Self::Delta(*b));
                 }
+            }
+            if matches!(self, Self::Number(_) | Self::Boolean(_) | Self::Null)
+                && matches!(other, Self::Number(_) | Self::Boolean(_) | Self::Null)
+            {
+                return Ok(Self::Number(self.number()? + other.number()?));
             }
             return Ok(Self::String(self.string()? + &other.string()?));
         }
@@ -140,14 +154,30 @@ impl Value {
                 }
             }
         }
-        let (Self::Number(a), Self::Number(b)) = (self, other) else {
+        let (Ok(a), Ok(b)) = (self.number(), other.number()) else {
             bail!("N2System invalid binary operands for {op:?}: {self:?}, {other:?}");
         };
         Ok(match op {
             Subtract => Self::Number(a - b),
             Multiply => Self::Number(a * b),
-            Divide => Self::Number(a / b),
-            Remainder => Self::Number(a % b),
+            Divide => {
+                if b == 0. {
+                    Self::Number(0.)
+                } else if a.fract() == 0. && b.fract() == 0. {
+                    let q = (a / b).trunc();
+                    Self::Number(if q == 0. { 0. } else { q })
+                } else {
+                    Self::Number(a / b)
+                }
+            }
+            Remainder => {
+                if b == 0. {
+                    Self::Number(0.)
+                } else {
+                    let r = a % b;
+                    Self::Number(if r == 0. { 0. } else { r })
+                }
+            }
             Less => Self::Boolean(a < b),
             LessEqual => Self::Boolean(a <= b),
             Greater => Self::Boolean(a > b),

@@ -255,6 +255,25 @@ impl Machine {
                 }
                 Ok(Some(Value::Null))
             }
+            Builtin::SetAssoc => {
+                if args.len() >= 2 {
+                    let label = args[1].value.string()?;
+                    ensure!(label.len() <= 4096, "N2System SetAssoc name capacity");
+                    if let Value::Array(child_id, _) = args[0].value {
+                        if let Some(parent) = self
+                            .arrays
+                            .nodes
+                            .values_mut()
+                            .find(|node| node.items.contains(&child_id))
+                        {
+                            parent.names.insert(label, child_id);
+                        } else if let Some(node) = self.arrays.nodes.get_mut(&child_id) {
+                            node.names.insert(label, child_id);
+                        }
+                    }
+                }
+                Ok(Some(Value::Null))
+            }
             Builtin::Count => {
                 let count = if let Some(Argument {
                     value: Value::Array(id, _),
@@ -273,6 +292,22 @@ impl Machine {
                 Ok(Some(Value::Number(count as f32)))
             }
             Builtin::VariableValue => {
+                if args.len() == 1 {
+                    if let Value::String(raw) = args[0].value.scalar() {
+                        if let Some(rest) = raw.strip_prefix('#').or_else(|| raw.strip_prefix('$'))
+                            && !rest.is_empty()
+                        {
+                            let flag = raw.starts_with('#');
+                            let name = crate::source::Name {
+                                text: rest.into(),
+                                flag,
+                                explicit: true,
+                            };
+                            return Ok(Some(self.read(&name)));
+                        }
+                    }
+                    return Ok(Some(args[0].value.clone()));
+                }
                 ensure!(
                     (2..=3).contains(&args.len()),
                     "N2System VariableValue argument count"

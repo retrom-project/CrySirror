@@ -57,6 +57,76 @@ test("syncPriority orders packs/exes/fkey first, active overlays second, exclude
   ]);
 });
 
+test("openDirectSyncGroups pairs openAsyncGroup while respecting the 8-channel cap and graceful fallback", async () => {
+  // 1) Normal <= 4 chunks: 1:1 sync + async groups.
+  const syncCalls = [];
+  const asyncCalls = [];
+  const smallFiles = [
+    { path: "cg.npa", sizeBytes: 1000 },
+    { path: "sound.npa", sizeBytes: 500 },
+  ];
+  const paired = await openDirectSyncGroups(
+    {
+      syncClientURL: "https://example.test/sync.mjs",
+      openSyncGroup: async (paths) => {
+        syncCalls.push(paths);
+        return { files: paths.map((p) => ({ path: p })), port: { id: "sync0" } };
+      },
+      openAsyncGroup: async (paths) => {
+        asyncCalls.push(paths);
+        return { files: paths.map((p) => ({ path: p })), port: { id: "async0" } };
+      },
+    },
+    smallFiles,
+    [],
+  );
+  assert.equal(paired.syncGroups.length, 1);
+  assert.equal(paired.asyncGroups.length, 1);
+  assert.deepEqual(asyncCalls, syncCalls);
+
+  // 2) Huge unpacked tree (> 512 files = 8 chunks): sync + async stays strictly <= 8 channels.
+  const manyFiles = Array.from({ length: 900 }, (_, i) => ({
+    path: `loose/file_${String(i).padStart(4, "0")}.png`,
+    sizeBytes: 100,
+  }));
+  const bigSync = [];
+  const bigAsync = [];
+  const capped = await openDirectSyncGroups(
+    {
+      syncClientURL: "https://example.test/sync.mjs",
+      openSyncGroup: async (paths) => {
+        bigSync.push(paths);
+        return { files: [] };
+      },
+      openAsyncGroup: async (paths) => {
+        bigAsync.push(paths);
+        return { files: [] };
+      },
+    },
+    manyFiles,
+    [],
+  );
+  assert.ok(capped.syncGroups.length + capped.asyncGroups.length <= 8);
+  assert.ok(capped.asyncGroups.length >= 2);
+  assert.equal(capped.syncGroups.length, 6);
+  assert.equal(capped.asyncGroups.length, 2);
+
+  // 3) Failing openAsyncGroup (e.g., EAGER files) falls back cleanly to sync-only.
+  const fallback = await openDirectSyncGroups(
+    {
+      syncClientURL: "https://example.test/sync.mjs",
+      openSyncGroup: async () => ({ files: [] }),
+      openAsyncGroup: async () => {
+        throw new Error("EAGER unsupported");
+      },
+    },
+    smallFiles,
+    [],
+  );
+  assert.equal(fallback.syncGroups.length, 1);
+  assert.equal(fallback.asyncGroups.length, 0);
+});
+
 test("64-bit input mask preserves high bits (WHEEL_UP, WHEEL_DOWN, MOUSE_MIDDLE, F1..F12, ALT, DELETE)", () => {
   assert.deepEqual(bitToPair(BUTTON_BITS.MOUSE_LEFT), [1 << 16, 0]);
   assert.deepEqual(bitToPair(BUTTON_BITS.WHEEL_UP), [0, (1 << (47 - 32)) >>> 0]);

@@ -1,12 +1,13 @@
-"""Collect the selected browser dependency graph and license notices for crysirror-qlie-web."""
+"""Collect the selected browser dependency graph and license notices for CrySirror web cores."""
 import json
 from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PACKAGES = ("crysirror-qlie-web", "crysirror-n2system-web")
 
 
-def dependency_graph(env=None):
+def dependency_graph(packages=DEFAULT_PACKAGES, env=None):
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -21,31 +22,31 @@ def dependency_graph(env=None):
             env=env,
         )
     )
-    tree = (
-        subprocess.check_output(
-            [
-                "cargo",
-                "tree",
-                "--locked",
-                "-p",
-                "crysirror-qlie-web",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            cwd=ROOT,
-            env=env,
+    selected = set()
+    for pkg in packages:
+        tree = (
+            subprocess.check_output(
+                [
+                    "cargo",
+                    "tree",
+                    "--locked",
+                    "-p",
+                    pkg,
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--prefix",
+                    "none",
+                    "--format",
+                    "{p}",
+                ],
+                cwd=ROOT,
+                env=env,
+            )
+            .decode()
         )
-        .decode()
-    )
-    selected = {
-        tuple(line.removesuffix(" (*)").split()[:2])
-        for line in tree.splitlines()
-        if line.strip()
-    }
+        for line in tree.splitlines():
+            if line.strip():
+                selected.add(tuple(line.removesuffix(" (*)").split()[:2]))
     return sorted(
         (p for p in metadata["packages"] if (p["name"], "v" + p["version"]) in selected),
         key=lambda p: (p["name"], p["version"]),
@@ -65,7 +66,7 @@ def write_notices(output: Path, packages):
         local = package["source"] is None
         license_name = package["license"] or ("MPL-2.0" if local else None)
         if not license_name:
-            raise ValueError("QLIE_LICENSE_UNDECLARED: " + label)
+            raise ValueError("CRYSIRROR_LICENSE_UNDECLARED: " + label)
         source = (
             f'https://crates.io/api/v1/crates/{package["name"]}/{package["version"]}/download'
             if (package["source"] or "").startswith("registry+")
@@ -76,7 +77,10 @@ def write_notices(output: Path, packages):
             p
             for p in folder.rglob("*")
             if p.is_file()
-            and p.name.upper().startswith(("LICENSE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE"))
+            and (
+                "LICENSE" in p.name.upper()
+                or p.name.upper().startswith(("COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE"))
+            )
             and not any(
                 part in (".git", "node_modules", "target", "build", "dist") for part in p.parts
             )

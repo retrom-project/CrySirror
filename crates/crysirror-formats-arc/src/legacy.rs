@@ -8,7 +8,7 @@ use crysirror_resource::{
 };
 use std::{io::Read, sync::Arc};
 
-#[cfg(feature = "all-formats")]
+#[cfg(any(feature = "all-formats", feature = "n2system"))]
 mod a;
 #[cfg(feature = "all-formats")]
 mod afa3;
@@ -38,6 +38,7 @@ pub(crate) enum Plan {
     Zlib,
     Lzss(serde_json::Value),
     Decode(DecodeFn),
+    Reader(ReaderWrapFn),
     /// Caller-selected decrypt/decompress chain produces the logical bytes.
     Profile,
     Unsupported(&'static str),
@@ -149,10 +150,11 @@ fn finish(
     let mut plans = Vec::with_capacity(rows.len());
     for (id, row) in rows.into_iter().enumerate() {
         range(source_size, row.offset, row.stored)?;
-        // Raw rows are zero-copy source ranges; only decoded entries are
-        // bounded by the decoded-entry limit (see issue #5).
+        // Raw and streaming Reader rows stay lazy over the source; only
+        // fully-buffered decoded entries are bounded by the decoded-entry limit.
         ensure!(
-            matches!(row.plan, Plan::Raw) || row.size <= context.limits.max_entry_size,
+            matches!(row.plan, Plan::Raw | Plan::Reader(_))
+                || row.size <= context.limits.max_entry_size,
             "{format} entry byte limit"
         );
         let mut metadata = serde_json::json!({"format": format, "offset": row.offset});
@@ -182,6 +184,13 @@ fn finish(
                 offset: row.offset,
                 decode,
             },
+            Plan::Reader(wrap) => {
+                ensure!(row.stored == row.size, "{format} stored size mismatch");
+                EntryPlan::Reader {
+                    offset: row.offset,
+                    wrap,
+                }
+            }
             Plan::Profile => EntryPlan::Profile { offset: row.offset },
             Plan::Unsupported(reason) => EntryPlan::Unsupported(reason),
         });
@@ -215,7 +224,11 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
         .chain(j::FORMATS)
         .chain(e::malie::ADDITIONAL_FORMATS)
 }
-#[cfg(not(feature = "all-formats"))]
+#[cfg(all(not(feature = "all-formats"), feature = "n2system"))]
+pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
+    a::FORMATS.iter().chain(f::FORMATS)
+}
+#[cfg(all(not(feature = "all-formats"), not(feature = "n2system")))]
 pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
     f::FORMATS.iter()
 }

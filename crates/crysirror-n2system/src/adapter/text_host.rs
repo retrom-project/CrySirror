@@ -2,7 +2,118 @@
 use super::*;
 use crate::text::{self, Page, Part};
 
+const WAIT_ICON_LAYER_ID: u32 = u32::MAX - 7;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct WaitIconState {
+    pub parent: Option<u32>,
+    pattern: String,
+    frames: Vec<String>,
+    size: [u32; 2],
+    last_frame: Option<usize>,
+    last_rect: [f32; 4],
+    last_vertical: bool,
+}
+
+fn expand_icon_frames(pattern: &str, resolve: impl Fn(&str) -> Result<String>) -> Vec<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some((fmt_part, count_str)) = trimmed.rsplit_once('#')
+        && let Ok(count) = count_str.trim().parse::<usize>()
+        && (1..=256).contains(&count)
+        && let Some(pct) = fmt_part.find('%')
+        && let Some(rel_d) = fmt_part[pct + 1..].find('d')
+    {
+        let prefix = &fmt_part[..pct];
+        let spec = &fmt_part[pct + 1..pct + 1 + rel_d];
+        let suffix = &fmt_part[pct + 1 + rel_d + 1..];
+        let width = spec
+            .trim_start_matches('0')
+            .parse::<usize>()
+            .unwrap_or(0);
+        let format_idx = |idx: usize| -> String {
+            if width > 0 {
+                format!("{prefix}{idx:0width$}{suffix}")
+            } else {
+                format!("{prefix}{idx}{suffix}")
+            }
+        };
+        for start in [0usize, 1usize] {
+            if resolve(&format_idx(start)).is_ok() {
+                let mut frames = Vec::with_capacity(count);
+                for offset in 0..count {
+                    if let Ok(resolved) = resolve(&format_idx(start + offset)) {
+                        frames.push(resolved);
+                    }
+                }
+                if !frames.is_empty() {
+                    return frames;
+                }
+            }
+        }
+    }
+    if let Ok(resolved) = resolve(trimmed) {
+        return vec![resolved];
+    }
+    Vec::new()
+}
+
 impl N2SystemVm {
+    /// Resolve a requested N2System font family cleanly against the host
+    /// `FontLibrary`. When `font_priority` is active (from config or active
+    /// `RTXTTHK1` hook), prefers the host CJK default (`"default"`) ahead of
+    /// game-bundled JP-only faces so Chinese text never renders tofu. Never
+    /// bails on uninstalled Windows/JP/CN font names.
+    pub(super) fn resolve_font(&self, requested: &str) -> Result<String> {
+        let priority = self.effective_font_priority();
+        let library = self.fonts.as_ref().unwrap();
+        if priority {
+            if let Some(default_font) = library.resolve_alias("default")? {
+                return Ok(default_font);
+            }
+            return Ok(self.config.font.clone());
+        }
+        let clean = requested.trim().trim_start_matches('@').trim();
+        if !clean.is_empty()
+            && let Some(resolved) = library.resolve_alias(clean)?
+        {
+            return Ok(resolved);
+        }
+        if !self.style.font.is_empty()
+            && let Some(resolved) = library.resolve_alias(&self.style.font)?
+        {
+            return Ok(resolved);
+        }
+        if let Some(default_font) = library.resolve_alias("default")? {
+            return Ok(default_font);
+        }
+        Ok(if !self.style.font.is_empty() {
+            self.style.font.clone()
+        } else {
+            self.config.font.clone()
+        })
+    }
+
+    fn lookup_markup_value(&self, var_name: &str) -> Option<String> {
+        let trimmed = var_name.trim();
+        let (flag, key) = if let Some(rest) = trimmed.strip_prefix('#') {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('$') {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        };
+        let table = if flag {
+            &self.machine.flags
+        } else {
+            &self.machine.variables
+        };
+        let value = table.get(key)?;
+        value.string().ok()
+    }
+
     pub(super) fn native_text(
         &mut self,
         host: &mut dyn HostServices,
@@ -18,25 +129,7 @@ impl N2SystemVm {
                 let requested = args.string(0)?;
                 if !requested.is_empty() {
                     style.vertical_glyphs = requested.starts_with('@');
-                    style.font = self
-                        .fonts
-                        .as_ref()
-                        .unwrap()
-                        .resolve_alias(requested.trim_start_matches('@'))?
-                        // The native Windows font mapper substitutes missing
-                        // MS faces. Portable hosts retain their selected CJK
-                        // default rather than treating that substitution as a
-                        // malformed script or distributing Microsoft fonts.
-                        .or_else(|| {
-                            requested
-                                .trim_start_matches('@')
-                                .replace(' ', "")
-                                .starts_with("ＭＳ")
-                                .then(|| self.style.font.clone())
-                        })
-                        .with_context(|| {
-                            format!("N2System font family not installed: {requested}")
-                        })?;
+                    style.font = self.resolve_font(&requested)?;
                 }
                 let size = args.integer(1)?;
                 ensure!((1..=512).contains(&size), "N2System font size range");
@@ -50,14 +143,14 @@ impl N2SystemVm {
                 } else {
                     None
                 };
-                style.bold = matches!(args.value(4),Value::Number(n) if *n>=700.);
+                style.bold = matches!(args.value(4), Value::Number(n) if *n >= 700.);
                 self.style = style;
             }
             Builtin::CreateWindow => {
                 let w = args.integer(4)?;
                 let h = args.integer(5)?;
                 ensure!(
-                    (1..=16384).contains(&w) && (1..=16384).contains(&h),
+                    (0..=16384).contains(&w) && (0..=16384).contains(&h),
                     "N2System dialogue box extent"
                 );
                 let id = self.visual(
@@ -65,7 +158,7 @@ impl N2SystemVm {
                     current,
                     args,
                     json!({"kind":"group"}),
-                    [w as u32, h as u32],
+                    [w.max(1) as u32, h.max(1) as u32],
                     None,
                 )?;
                 self.entities.nodes.get_mut(&id).unwrap().container = Some(args.truth(6)?);
@@ -79,41 +172,73 @@ impl N2SystemVm {
                     ensure!((1..=16384).contains(&n), "N2System text dimension");
                     Ok(n as u32)
                 };
+                let auto_width = matches!(args.value(4), Value::Constant(_));
                 let bounds = [dimension(4, 0)?, dimension(5, 1)?];
-                let parts = text::parse(&args.string(6)?, self.style.clone())?;
-                ensure!(
-                    parts
-                        .iter()
-                        .all(|p| matches!(p, Part::Text(..) | Part::Ruby(..))),
-                    "N2System CreateText requires a text segment without dialogue controls"
-                );
+                let raw_text = args.string(6)?;
+                let translated = self
+                    .translate_markup(&raw_text, Some(&call.module), None, None, None)
+                    .unwrap_or(raw_text);
+                let parts = text::parse_with_lookup(&translated, self.style.clone(), &|name| {
+                    self.lookup_markup_value(name)
+                })?;
+                let visible_parts: Vec<Part> = parts
+                    .into_iter()
+                    .filter(|p| matches!(p, Part::Text(..) | Part::Ruby(..)))
+                    .collect();
                 let id = self.visual(host, current, args, json!({"kind":"group"}), bounds, None)?;
-                let shown = parts.len();
-                self.pages.insert(
-                    id,
-                    Page {
-                        vertical_glyphs: self.style.vertical_glyphs,
-                        parts,
-                        bounds,
-                        spacing: [0, 0],
-                        margin: [0, 15],
-                        shown,
-                        disable_animation: true,
-                        line_read: true,
-                        thread: None,
-                        order: args.priority(1)?,
-                        revision: 1,
-                    },
-                );
-                self.text_dirty.insert(id);
-                state.pending_text = Some((id, 1));
-                return Ok(false);
+                // Native N2System `CreateText` reserves top ruby headroom
+                // (`font_size / 2`) above the first line even when no `<RUBY>`
+                // tag is present.
+                let margin_y = i32::from(self.style.size / 2);
+                let shown = visible_parts.len();
+                let page = Page {
+                    vertical_glyphs: self.style.vertical_glyphs,
+                    auto_width,
+                    style: Some(self.style.clone()),
+                    parts: visible_parts,
+                    bounds,
+                    spacing: [0, 0],
+                    margin: [0, margin_y],
+                    shown,
+                    disable_animation: true,
+                    line_read: true,
+                    thread: None,
+                    order: self.effective_priority(id, args.priority(1)?),
+                    revision: 1,
+                };
+                if let Some(measurement) = self.measurement.clone() {
+                    let layout = text::layout(&page, measurement.as_ref())?;
+                    self.pages.insert(id, page);
+                    self.publish_text(host, id, layout)?;
+                    self.text_published.insert(id, 1);
+                } else {
+                    self.pages.insert(id, page);
+                    self.text_dirty.insert(id);
+                    state.pending_text = Some((id, 1));
+                    return Ok(false);
+                }
             }
             Builtin::LoadText => {
                 let routine = args.string(0)?;
                 let window = args.string(1)?;
-                let name = args.string(2)?;
-                let name = name.trim_start_matches('@');
+                let is_six_arg = args.len() == 6;
+                let (block_filter, w, h, spacing_x, spacing_y) = if is_six_arg {
+                    (
+                        None,
+                        args.integer(2)?,
+                        args.integer(3)?,
+                        args.integer(4)?,
+                        args.integer(5)?,
+                    )
+                } else {
+                    (
+                        Some(args.string(2)?.trim_start_matches('@').to_owned()),
+                        args.integer(3)?,
+                        args.integer(4)?,
+                        args.integer(5)?,
+                        args.integer(6)?,
+                    )
+                };
                 let module = state
                     .thread
                     .frames
@@ -126,20 +251,27 @@ impl N2SystemVm {
                             .filter(|m| m.routines.contains_key(&routine))
                             .map(|_| frame.module.clone())
                     })
-                    .context("N2System dialogue owning routine not on the call stack")?;
-                let block = self.machine.modules[&module].routines[&routine]
-                    .blocks
-                    .get(name)
-                    .context("N2System dialogue block not found")?
-                    .clone();
+                    .or_else(|| {
+                        self.machine
+                            .modules
+                            .iter()
+                            .find(|(_, m)| m.routines.contains_key(&routine))
+                            .map(|(m, _)| m.clone())
+                    });
+                let Some(module) = module else {
+                    if is_six_arg {
+                        // Legacy 6-arg LoadText called with placeholder/inactive routine name.
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    }
+                    bail!("N2System dialogue owning routine not found: {routine}");
+                };
                 let parent = self
                     .query(current, &window)?
                     .first()
                     .copied()
                     .context("N2System dialogue box not found")?;
                 let extent = self.entities.nodes[&parent].size;
-                let w = args.integer(3)?;
-                let h = args.integer(4)?;
                 let bounds = [
                     if w > 0 { w as u32 } else { extent[0] as u32 },
                     if h > 0 { h as u32 } else { extent[1] as u32 },
@@ -148,56 +280,98 @@ impl N2SystemVm {
                     bounds.iter().all(|n| (1..=16384).contains(n)),
                     "N2System dialogue page bounds"
                 );
-                if let Some(old) = self.entities.child(parent, name) {
-                    self.destroy(host, old)?;
-                }
-                let id = self.entities.add(
-                    name.into(),
-                    Some(parent),
-                    Kind::Visual,
-                    bounds.map(|n| n as f32),
-                )?;
-                self.entities.alias(id, name.into())?;
+                let target_blocks: Vec<(String, crate::program::Block)> =
+                    if let Some(name) = block_filter {
+                        let block = self.machine.modules[&module].routines[&routine]
+                            .blocks
+                            .get(&name)
+                            .context("N2System dialogue block not found")?
+                            .clone();
+                        vec![(name, block)]
+                    } else {
+                        let want_win = window.trim_start_matches('@');
+                        self.machine.modules[&module].routines[&routine]
+                            .blocks
+                            .iter()
+                            .filter(|(_, b)| {
+                                b.window.trim_start_matches('@').eq_ignore_ascii_case(want_win)
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    };
                 let order = self.layer(host, parent)?["order"][0]
                     .as_i64()
                     .context("N2System dialogue box draw order")?
                     as i32;
-                let render_parent = self.entities.render_parent(id)?;
-                let x =
-                    self.native_position(host, id, &Value::Number(0.), 0., bounds[0] as f32, 0)?;
-                let y =
-                    self.native_position(host, id, &Value::Number(0.), 0., bounds[1] as f32, 1)?;
-                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":render_parent,"rect":[x,y,bounds[0],bounds[1]],"order":[order,1],"paint":{"kind":"group"}}})],vec![])?;
-                ensure!(
-                    self.threads.len() < 255,
-                    "N2System dialogue thread capacity"
-                );
-                let thread_id = self.entities.root(format!("dialogue:{name}"))?;
-                self.submit(host, vec![self.entity_group(thread_id)?], vec![])?;
-                let mut execution =
-                    Execution::new(self.machine.start(&module, Some(&block.entry), routine)?);
-                execution.page = Some(id);
-                execution.thread.scopes = state.thread.inherited_scopes()?;
-                execution.interrupt = state.interrupt;
-                execution.enabled = false;
-                execution.retire_when_done = true;
-                self.threads.insert(thread_id, execution);
-                self.pages.insert(
-                    id,
-                    Page {
-                        vertical_glyphs: self.style.vertical_glyphs,
-                        parts: Vec::new(),
-                        bounds,
-                        spacing: [args.integer(5)?, args.integer(6)?],
-                        margin: [0, 10],
-                        shown: 0,
-                        disable_animation: false,
-                        line_read: false,
-                        thread: Some(thread_id),
-                        order,
-                        revision: 1,
-                    },
-                );
+                for (name, block) in target_blocks {
+                    if let Some(old) = self.entities.child(parent, &name) {
+                        self.destroy(host, old)?;
+                    }
+                    let id = self.entities.add(
+                        name.clone(),
+                        Some(parent),
+                        Kind::Visual,
+                        bounds.map(|n| n as f32),
+                    )?;
+                    self.entities.alias(id, name.clone())?;
+                    let render_parent = self.entities.render_parent(id)?;
+                    let x = self.native_position(
+                        host,
+                        id,
+                        &Value::Number(0.),
+                        0.,
+                        bounds[0] as f32,
+                        0,
+                    )?;
+                    let y = self.native_position(
+                        host,
+                        id,
+                        &Value::Number(0.),
+                        0.,
+                        bounds[1] as f32,
+                        1,
+                    )?;
+                    self.submit(
+                        host,
+                        vec![json!({"op":"put","layer":{"id":id,"parent":render_parent,"rect":[x,y,bounds[0],bounds[1]],"order":[order,1],"paint":{"kind":"group"}}})],
+                        vec![],
+                    )?;
+                    ensure!(
+                        self.threads.len() < 255,
+                        "N2System dialogue thread capacity"
+                    );
+                    let thread_id = self.entities.root(format!("dialogue:{name}"))?;
+                    self.submit(host, vec![self.entity_group(thread_id)?], vec![])?;
+                    let mut execution = Execution::new(self.machine.start(
+                        &module,
+                        Some(&block.entry),
+                        routine.clone(),
+                    )?);
+                    execution.page = Some(id);
+                    execution.thread.scopes = state.thread.inherited_scopes()?;
+                    execution.interrupt = state.interrupt;
+                    execution.enabled = false;
+                    execution.retire_when_done = true;
+                    self.threads.insert(thread_id, execution);
+                    self.pages.insert(
+                        id,
+                        Page {
+                            vertical_glyphs: self.style.vertical_glyphs,
+                            auto_width: false,
+                            style: Some(self.style.clone()),
+                            parts: Vec::new(),
+                            bounds,
+                            spacing: [spacing_x, spacing_y],
+                            margin: [0, 10],
+                            shown: 0,
+                            disable_animation: false,
+                            line_read: false,
+                            thread: Some(thread_id),
+                            order,
+                            revision: 1,
+                        },
+                    );
+                }
             }
             Builtin::WaitText => {
                 let ids = self.query(current, &args.string(0)?)?;
@@ -216,8 +390,13 @@ impl N2SystemVm {
         self.machine.complete(&mut state.thread, Value::Null)?;
         Ok(true)
     }
+
     pub(super) fn clear_text(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
+        if self.wait_icon.as_ref().and_then(|w| w.parent) == Some(id) {
+            self.remove_wait_icon(host)?;
+        }
         self.text_fades.remove(&id);
+        self.text_cursor_ends.remove(&id);
         let page = self
             .pages
             .get_mut(&id)
@@ -238,19 +417,38 @@ impl N2SystemVm {
         )?;
         Ok(())
     }
+
     pub(super) fn append_text(
         &mut self,
         host: &mut dyn HostServices,
         id: u32,
         markup: &str,
+        module: Option<&str>,
+        block: Option<&str>,
+        line: u32,
     ) -> Result<()> {
-        let mut style = self.style.clone();
-        style.vertical_glyphs = self
+        let page_ref = self
             .pages
             .get(&id)
-            .context("N2System missing dialogue page")?
-            .vertical_glyphs;
-        let parts = text::parse(markup, style)?;
+            .context("N2System missing dialogue page")?;
+        let mut style = page_ref
+            .style
+            .clone()
+            .unwrap_or_else(|| self.style.clone());
+        style.vertical_glyphs = page_ref.vertical_glyphs;
+        let chunk_idx = page_ref.parts.len();
+        let effective_markup = self
+            .translate_markup(
+                markup,
+                module,
+                block,
+                Some(chunk_idx),
+                (line > 0).then_some(line),
+            )
+            .unwrap_or_else(|| markup.to_owned());
+        let parts = text::parse_with_lookup(&effective_markup, style, &|name| {
+            self.lookup_markup_value(name)
+        })?;
         let page = self
             .pages
             .get_mut(&id)
@@ -264,6 +462,7 @@ impl N2SystemVm {
         self.advance_text(host, id)?;
         Ok(())
     }
+
     fn advance_text(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
         let mut voices = Vec::new();
         let mut logged = String::new();
@@ -275,6 +474,10 @@ impl N2SystemVm {
             page.shown += 1;
             match part {
                 Part::Halt => break,
+                Part::Wait(_) => {
+                    // Inline `<WAIT time=N>` / `<Waittime=N>` pauses are
+                    // consumed smoothly without stalling dialogue reveal.
+                }
                 Part::Voice {
                     character,
                     source,
@@ -302,12 +505,26 @@ impl N2SystemVm {
                     },
                 )?;
             }
-            if stop {
+            if stop || source.is_empty() {
                 continue;
             }
-            let source = resource::resolve(self.catalog.as_ref().unwrap(), &source)?;
-            let channel = if let Some(id) = self.voices.get(&character) {
-                *id
+            let Ok(source) = self.resolve_asset(&source) else {
+                log::warn!("N2System voice asset unavailable: {source:?}");
+                continue;
+            };
+            let channel = if let Some(&id) = self.voices.get(&character) {
+                if let Some(node) = self.entities.nodes.get_mut(&id)
+                    && let Kind::Sound {
+                        source: existing_src,
+                        playing,
+                        ..
+                    } = &mut node.kind
+                {
+                    *existing_src = source.clone();
+                    *playing = true;
+                }
+                self.sound_resources.entry(id).or_default();
+                id
             } else {
                 let id = self.entities.add(
                     format!("\u{1f}voice:{character}"),
@@ -322,6 +539,7 @@ impl N2SystemVm {
                     [0.; 2],
                 )?;
                 self.submit(host, vec![self.entity_group(id)?], vec![])?;
+                self.sound_resources.entry(id).or_default();
                 self.voices.insert(character, id);
                 id
             };
@@ -344,6 +562,7 @@ impl N2SystemVm {
         }
         Ok(())
     }
+
     pub(super) fn publish_text(
         &mut self,
         host: &mut dyn HostServices,
@@ -357,10 +576,15 @@ impl N2SystemVm {
         } else {
             0
         };
-        let extent = [
-            layout.size[0].min(page.bounds[0]),
-            layout.size[1].min(page.bounds[1]),
-        ];
+        // Native N2System `CreateText(..., auto, ...)` surfaces include a
+        // horizontal padding margin (~32px) reflected in `ImageHorizon(...)`,
+        // which shipped scripts subtract when computing label / ribbon widths.
+        let width = if page.auto_width && !layout.glyphs.is_empty() {
+            layout.size[0].saturating_add(32).min(page.bounds[0])
+        } else {
+            layout.size[0].min(page.bounds[0])
+        };
+        let extent = [width, layout.size[1].min(page.bounds[1])];
         let instant = page.disable_animation || page.thread.is_none();
         let paint = json!({"kind":"glyph_run","font":self.config.font,"size":self.style.size,"glyphs":layout.glyphs});
         let paint: crysirror_scene::layer::Paint = serde_json::from_value(paint)?;
@@ -371,9 +595,15 @@ impl N2SystemVm {
             vec![],
         )?;
         self.entities.nodes.get_mut(&id).unwrap().size = extent.map(|n| n as f32);
+        if let Some(end) = layout.cursor_end {
+            self.text_cursor_ends.insert(id, end);
+        } else {
+            self.text_cursor_ends.remove(&id);
+        }
         self.begin_text_fade(host, id, paint, layout.reveal_positions, initial, instant)?;
         Ok(())
     }
+
     pub(super) fn poll_text_layout(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let ids: Vec<_> = self.text_jobs.keys().copied().collect();
         for id in ids {
@@ -426,8 +656,8 @@ impl N2SystemVm {
                 AudioPreparePhase::Ready => host.release_audio(self.client, ticket)?,
                 AudioPreparePhase::Failed => {
                     host.release_audio(self.client, ticket)?;
-                    bail!(
-                        "N2System dialogue voice: {}",
+                    log::warn!(
+                        "N2System dialogue voice failed: {}",
                         status.error.unwrap_or_default()
                     );
                 }
@@ -436,11 +666,15 @@ impl N2SystemVm {
         self.voice_tickets = pending;
         Ok(())
     }
+
     pub(super) fn update_text_input(
         &mut self,
         host: &mut dyn HostServices,
         input: &InputFrame,
     ) -> Result<()> {
+        if self.skip_cancel_frame == Some(self.frame) {
+            return Ok(());
+        }
         let advance =
             input.buttons_pressed & (buttons::ENTER | buttons::SPACE | buttons::MOUSE_LEFT) != 0;
         if self.text_switch("SYSTEM_text_erase", false)? {
@@ -451,8 +685,9 @@ impl N2SystemVm {
             }
             return Ok(());
         }
-        let skip =
-            input.buttons_down & buttons::CTRL != 0 || self.text_switch("SYSTEM_skip", false)?;
+        let skip_locked = self.text_switch("SYSTEM_skip_lock", false)?;
+        let skip = (!skip_locked && input.buttons_down & buttons::CTRL != 0)
+            || self.text_switch("SYSTEM_skip", false)?;
         let auto = self.text_switch("SYSTEM_text_auto", false)?;
         let wait_key = self.text_switch("SYSTEM_text_waitkey", true)?;
         let auto_wait = self.text_number("SYSTEM_auto_wait_per_character", true, 100.)?;
@@ -503,6 +738,181 @@ impl N2SystemVm {
                 self.pages.get_mut(&id).unwrap().line_read = true;
             }
             break;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_wait_icon(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if let Some(icon) = self.wait_icon.as_mut()
+            && icon.parent.take().is_some()
+        {
+            icon.last_frame = None;
+            self.submit(
+                host,
+                vec![json!({"op":"remove","id":WAIT_ICON_LAYER_ID})],
+                vec![],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_wait_icon(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let suppressed = self.interrupt.is_some()
+            || self.native_dialog.is_some()
+            || self.text_switch("SYSTEM_skip", false)?
+            || self.text_switch("SYSTEM_text_erase", false)?
+            || self.text_switch("SYSTEM_text_icon_disable", false)?;
+        if suppressed {
+            return self.remove_wait_icon(host);
+        }
+        let mut waiting: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(id, p)| {
+                p.thread.is_some()
+                    && !p.line_read
+                    && !self.text_dirty.contains(id)
+                    && !self.text_jobs.contains_key(id)
+                    && p.thread
+                        .and_then(|tid| self.threads.get(&tid))
+                        .is_none_or(|s| s.enabled)
+                    && self
+                        .text_fades
+                        .get(id)
+                        .is_none_or(|f| f.clock.complete())
+            })
+            .map(|(&id, p)| (p.order, id))
+            .collect();
+        waiting.sort_unstable();
+        let Some((order, page_id)) = waiting
+            .into_iter()
+            .rev()
+            .find(|(_, id)| self.layer_effectively_visible(host, *id).unwrap_or(false))
+        else {
+            return self.remove_wait_icon(host);
+        };
+        let Some(cursor_end) = self.text_cursor_ends.get(&page_id).copied() else {
+            return self.remove_wait_icon(host);
+        };
+        let page = &self.pages[&page_id];
+        let vertical = page.vertical_glyphs;
+        let auto = self.text_switch("SYSTEM_text_auto", false)?;
+        let line_wait = page.shown < page.parts.len();
+        let lookup_var = |name: &str| -> Option<String> {
+            self.machine
+                .variables
+                .get(name)
+                .and_then(|v| v.string().ok())
+                .filter(|s| !s.trim().is_empty() && s != "null" && s != "false")
+        };
+        let pattern = if auto {
+            lookup_var("SYSTEM_text_icon_auto")
+                .or_else(|| lookup_var("SYSTEM_text_icon_page"))
+                .or_else(|| lookup_var("SYSTEM_text_icon_line"))
+        } else if line_wait {
+            lookup_var("SYSTEM_text_icon_line").or_else(|| lookup_var("SYSTEM_text_icon_page"))
+        } else {
+            lookup_var("SYSTEM_text_icon_page").or_else(|| lookup_var("SYSTEM_text_icon_line"))
+        };
+        let Some(pattern) = pattern else {
+            return self.remove_wait_icon(host);
+        };
+        let need_reload = self
+            .wait_icon
+            .as_ref()
+            .is_none_or(|state| state.pattern != pattern);
+        if need_reload {
+            let frames = expand_icon_frames(&pattern, |p| self.resolve_asset(p));
+            if let Some(first) = frames.first()
+                && !self.image_sizes.contains_key(first)
+                && let Some(storage) = self.storage.as_ref()
+                && let Ok(vfs_path) = VfsPath::new(Mount::Asset, first)
+                && !storage.is_asset_range_cached(&vfs_path, 4096)
+            {
+                if let Some((id, off, len)) = self.asset_prefetch_span(first, Some(64 * 1024)) {
+                    crysirror_tasks::trigger_prefetch_range(id, off, len);
+                }
+                return Ok(());
+            }
+            let size = frames
+                .first()
+                .and_then(|first| {
+                    if let Some(&cached) = self.image_sizes.get(first) {
+                        Some(cached)
+                    } else if let Some(images) = self.images.as_ref() {
+                        images.size(first).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([0, 0]);
+            if let Some(first) = frames.first()
+                && size[0] > 0
+                && size[1] > 0
+            {
+                self.cache_image_size(first, size);
+            }
+            let prev_parent = self.wait_icon.as_ref().and_then(|w| w.parent);
+            self.wait_icon = Some(WaitIconState {
+                parent: prev_parent,
+                pattern,
+                frames,
+                size,
+                last_frame: None,
+                last_rect: [0.; 4],
+                last_vertical: false,
+            });
+        }
+        let Some(icon) = self.wait_icon.as_mut() else {
+            return Ok(());
+        };
+        if icon.frames.is_empty() || icon.size[0] == 0 || icon.size[1] == 0 {
+            return self.remove_wait_icon(host);
+        }
+        let frame_idx = ((host.now_ms() / 75) as usize) % icon.frames.len();
+        let w = icon.size[0] as f32;
+        let h = icon.size[1] as f32;
+        let x = cursor_end[0] + 2.;
+        let y = (cursor_end[1] + 2.).max(0.);
+        let rect = [x, y, w, h];
+        let asset = icon.frames[frame_idx].clone();
+        let changed = icon.parent != Some(page_id)
+            || icon.last_frame != Some(frame_idx)
+            || icon.last_rect != rect
+            || icon.last_vertical != vertical;
+        if changed {
+            let need_put = icon.parent != Some(page_id)
+                || icon.last_rect != rect
+                || icon.last_vertical != vertical;
+            icon.parent = Some(page_id);
+            icon.last_frame = Some(frame_idx);
+            icon.last_rect = rect;
+            icon.last_vertical = vertical;
+            let op = if need_put {
+                let mut transform = json!({"pivot_x": w * 0.5, "pivot_y": h * 0.5});
+                if vertical {
+                    transform["rotate"] = json!((-90.0_f32).to_radians());
+                }
+                json!({
+                    "op": "put",
+                    "layer": {
+                        "id": WAIT_ICON_LAYER_ID,
+                        "parent": page_id,
+                        "order": [order, 2],
+                        "rect": rect,
+                        "blend": Self::n2_blend("normal"),
+                        "paint": {"kind": "image", "asset": asset},
+                        "transform": transform
+                    }
+                })
+            } else {
+                json!({
+                    "op": "set_paint",
+                    "id": WAIT_ICON_LAYER_ID,
+                    "paint": {"kind": "image", "asset": asset}
+                })
+            };
+            self.submit(host, vec![op], vec![])?;
         }
         Ok(())
     }

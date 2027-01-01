@@ -84,6 +84,130 @@ pub fn browser_workers() -> usize {
 static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
 thread_local! {static WORKER:Cell<u64>=const {Cell::new(0)};}
 
+/// Host-managed backing byte span `(file_id, offset, len)` eligible for
+/// non-blocking async prefetch before a cooperative browser worker job runs.
+pub type PrefetchSpan = (u32, u64, u64);
+
+/// Synchronous check whether `[offset, offset + len)` of `file_id` is already
+/// resident in the host's local cache (zero blocking I/O).
+pub type RangeCachedFn = Box<dyn Fn(u32, u64, u64) -> bool + 'static>;
+
+/// Non-blocking Future warming `[offset, offset + len)` of `file_id` into the
+/// host's local cache so subsequent reads do not block the worker thread.
+pub type RangePrefetchFn =
+    Box<dyn Fn(u32, u64, u64) -> Pin<Box<dyn Future<Output = ()> + 'static>> + 'static>;
+
+/// Browser host hooks enabling cooperative single-threaded `wasm32` task pools
+/// to await remote/WAN range prefetches before running synchronous asset jobs.
+pub struct BrowserPrefetchHooks {
+    pub is_cached: RangeCachedFn,
+    pub prefetch: RangePrefetchFn,
+}
+
+#[cfg(any(
+    all(target_arch = "wasm32", not(feature = "web-threads")),
+    test
+))]
+mod prefetch_hooks {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOKS: RefCell<Option<BrowserPrefetchHooks>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install(hooks: BrowserPrefetchHooks) {
+        HOOKS.with(|cell| {
+            *cell.borrow_mut() = Some(hooks);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear() {
+        HOOKS.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    pub(super) fn is_cached(file_id: u32, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        HOOKS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map_or(true, |h| (h.is_cached)(file_id, offset, len))
+        })
+    }
+
+    pub(super) fn begin_prefetch(
+        file_id: u32,
+        offset: u64,
+        len: u64,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        if len == 0 {
+            return None;
+        }
+        HOOKS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|h| (h.prefetch)(file_id, offset, len))
+        })
+    }
+}
+
+/// Register host-side async range-prefetch hooks for the cooperative single-
+/// threaded browser runtime. No-op on native and `web-threads` builds.
+pub fn install_browser_prefetch_hooks(hooks: BrowserPrefetchHooks) {
+    #[cfg(any(
+        all(target_arch = "wasm32", not(feature = "web-threads")),
+        test
+    ))]
+    prefetch_hooks::install(hooks);
+    #[cfg(not(any(
+        all(target_arch = "wasm32", not(feature = "web-threads")),
+        test
+    )))]
+    let _ = hooks;
+}
+
+/// Returns `true` when `[offset, offset + len)` of `file_id` is already cached
+/// locally (or when no browser prefetch hooks are installed / on native hosts).
+pub fn is_range_cached(file_id: u32, offset: u64, len: u64) -> bool {
+    #[cfg(any(
+        all(target_arch = "wasm32", not(feature = "web-threads")),
+        test
+    ))]
+    {
+        prefetch_hooks::is_cached(file_id, offset, len)
+    }
+    #[cfg(not(any(
+        all(target_arch = "wasm32", not(feature = "web-threads")),
+        test
+    )))]
+    {
+        let _ = (file_id, offset, len);
+        true
+    }
+}
+
+/// Fire-and-forget non-blocking prefetch hint for streaming consumers (such as
+/// wasm32 media lookahead or audio trailer pre-warming). No-op when already
+/// cached or on native / `web-threads` builds.
+pub fn trigger_prefetch_range(file_id: u32, offset: u64, len: u64) {
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
+    {
+        if len > 0
+            && !prefetch_hooks::is_cached(file_id, offset, len)
+            && let Some(fut) = prefetch_hooks::begin_prefetch(file_id, offset, len)
+        {
+            wasm_bindgen_futures::spawn_local(fut);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "web-threads"))))]
+    let _ = (file_id, offset, len);
+}
+
 #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
 mod browser_pump {
     use super::{Job, WORKER};
@@ -366,6 +490,18 @@ impl TaskPool {
     ) -> Result<Task<T>> {
         self.reserve()?.spawn(work)
     }
+    /// Spawn a task that reads from an optional host-backed byte range `span`.
+    /// On single-threaded `wasm32`, if `span` is not yet cached locally, the
+    /// host prefetch Future is awaited via `spawn_local` *before* enqueueing
+    /// `work` onto `browser_pump`, preventing synchronous `Atomics.wait` stalls
+    /// on the Core Worker. Zero-cost alias to `spawn` on native/threaded hosts.
+    pub fn spawn_with_prefetch<T: Send + 'static>(
+        &self,
+        span: Option<PrefetchSpan>,
+        work: impl FnOnce(Cancellation) -> Result<T> + Send + 'static,
+    ) -> Result<Task<T>> {
+        self.reserve()?.spawn_with_prefetch(span, work)
+    }
     pub fn stats(&self) -> TaskStats {
         let c = &self.0.counts;
         TaskStats {
@@ -414,7 +550,14 @@ pub struct TaskPermit {
 }
 impl TaskPermit {
     pub fn spawn<T: Send + 'static>(
+        self,
+        work: impl FnOnce(Cancellation) -> Result<T> + Send + 'static,
+    ) -> Result<Task<T>> {
+        self.spawn_with_prefetch(None, work)
+    }
+    pub fn spawn_with_prefetch<T: Send + 'static>(
         mut self,
+        span: Option<PrefetchSpan>,
         work: impl FnOnce(Cancellation) -> Result<T> + Send + 'static,
     ) -> Result<Task<T>> {
         let c = self.pool.0.counts.clone();
@@ -448,17 +591,42 @@ impl TaskPermit {
             let _ = tx.send(result);
         });
         #[cfg(not(target_arch = "wasm32"))]
-        if self.pool.0.sender.as_ref().unwrap().try_send(job).is_err() {
-            c.rejected.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("task pool is closed");
+        {
+            let _ = span;
+            if self.pool.0.sender.as_ref().unwrap().try_send(job).is_err() {
+                c.rejected.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("task pool is closed");
+            }
         }
         #[cfg(all(target_arch = "wasm32", feature = "web-threads"))]
         {
+            let _ = span;
             dispatch_browser(self.pool.0.clone(), job);
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "web-threads")))]
         {
-            browser_pump::enqueue(self.pool.0.id, job);
+            let pool_id = self.pool.0.id;
+            if let Some((file_id, offset, len)) = span
+                && len > 0
+                && !prefetch_hooks::is_cached(file_id, offset, len)
+                && let Some(fut) = prefetch_hooks::begin_prefetch(file_id, offset, len)
+            {
+                let cancel_pre = cancel.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if !cancel_pre.is_cancelled() {
+                        fut.await;
+                    }
+                    if cancel_pre.is_cancelled() {
+                        // Run cancelled fast-path immediately so `outstanding`
+                        // and `cancelled` counters settle cleanly.
+                        job();
+                    } else {
+                        browser_pump::enqueue(pool_id, job);
+                    }
+                });
+            } else {
+                browser_pump::enqueue(pool_id, job);
+            }
         }
         self.submitted = true;
         c.reserved.fetch_sub(1, Ordering::AcqRel);
@@ -665,5 +833,79 @@ mod tests {
                 .wait()
                 .is_err()
         );
+    }
+    #[test]
+    fn prefetch_hooks_warm_fast_path_and_cold_async_wait_ordering() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                prefetch_hooks::clear();
+            }
+        }
+        let _guard = HookGuard;
+        // Default (unregistered) reports all ranges cached.
+        assert!(is_range_cached(7, 1024, 4096));
+
+        let prefetch_calls = Arc::new(AtomicUsize::new(0));
+        let warm_gate = Arc::new(AtomicBool::new(false));
+        let calls_ref = prefetch_calls.clone();
+        let gate_ref = warm_gate.clone();
+        install_browser_prefetch_hooks(BrowserPrefetchHooks {
+            is_cached: Box::new(move |file_id, offset, len| {
+                // Span on file 1 is warm; file 2 is cold until gate flips.
+                file_id == 1 || (file_id == 2 && offset == 512 && len == 256 && gate_ref.load(Ordering::Acquire))
+            }),
+            prefetch: Box::new(move |file_id, offset, len| {
+                calls_ref.fetch_add(1, Ordering::AcqRel);
+                let gate = warm_gate.clone();
+                Box::pin(async move {
+                    if file_id == 2 && offset == 512 && len == 256 {
+                        gate.store(true, Ordering::Release);
+                    }
+                })
+            }),
+        });
+
+        // Warm span: cached immediately, prefetch hook must not be invoked.
+        assert!(is_range_cached(1, 0, 1024));
+        assert_eq!(prefetch_calls.load(Ordering::Acquire), 0);
+
+        // Cold span: reports uncached until its prefetch Future resolves.
+        assert!(!is_range_cached(2, 512, 256));
+        let fut = prefetch_hooks::begin_prefetch(2, 512, 256).expect("cold prefetch future");
+        assert_eq!(prefetch_calls.load(Ordering::Acquire), 1);
+        assert!(!is_range_cached(2, 512, 256));
+        futures::executor::block_on(fut);
+        assert!(is_range_cached(2, 512, 256));
+
+        // Zero-length spans are always treated as cached with no prefetch.
+        assert!(is_range_cached(2, 999, 0));
+        assert!(prefetch_hooks::begin_prefetch(2, 999, 0).is_none());
+
+        // TaskPool::spawn_with_prefetch and OperationTable::submit_deferred_with_prefetch
+        // execute cleanly and settle all accounting counters.
+        let pool = TaskPool::new("prefetch-test", 1, 4).unwrap();
+        let val = pool
+            .spawn_with_prefetch(Some((2, 512, 256)), |_| Ok(42u32))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(val, 42);
+        let mut table = crate::table::OperationTable::<u32>::default();
+        let ticket = table
+            .submit_deferred_with_prefetch(1, 0, "prefetch_op", &pool, Some((1, 0, 1024)), |_| {
+                Ok(99)
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let out = loop {
+            if let Some(v) = table.take(1, 0, ticket).unwrap() {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(out, 99);
+        assert_eq!(pool.stats().outstanding, 0);
     }
 }

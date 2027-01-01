@@ -20,7 +20,7 @@ pub(super) struct PlainEffect {
 }
 /// Native frame-callback transforms 443C10/4435C0/4439D0/4437C0. Each reads the
 /// presented frame inside the entity rectangle and leaves destination alpha.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ColorEffect {
     NegaPosi,
     Monochrome,
@@ -29,11 +29,11 @@ pub(super) enum ColorEffect {
 }
 impl ColorEffect {
     pub(super) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "NegaPosi" => Self::NegaPosi,
-            "Monochrome" => Self::Monochrome,
-            "Sepia" => Self::Sepia,
-            "KitanoBlue" => Self::KitanoBlue,
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "negaposi" => Self::NegaPosi,
+            "monochrome" => Self::Monochrome,
+            "sepia" => Self::Sepia,
+            "kitanoblue" => Self::KitanoBlue,
             _ => return None,
         })
     }
@@ -73,6 +73,34 @@ impl N2SystemVm {
     /// screen-space red matte. Rendering parents are flattened, so propagate
     /// this relationship explicitly without making the mask a drawable image.
     pub(super) fn update_alpha_masks(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.alpha_masks.is_empty() && self.applied_stencils.is_empty() {
+            return Ok(());
+        }
+        // Resolve each active alpha mask's LayerStencil once per tick (O(#masks))
+        // instead of querying the host layer for every visual entity each frame.
+        let mut mask_stencils: BTreeMap<u32, crysirror_scene::layer::LayerStencil> =
+            BTreeMap::new();
+        for (&mask_id, asset) in &self.alpha_masks {
+            let origin = if let Some(&origin) = self.stencils.get(&mask_id) {
+                origin
+            } else {
+                let summary = self
+                    .layer_summary(host, mask_id)?
+                    .context("N2System mask layer missing")?;
+                [summary.rect[0], summary.rect[1]]
+            };
+            mask_stencils.insert(
+                mask_id,
+                crysirror_scene::layer::LayerStencil {
+                    asset: asset.clone(),
+                    canvas: self.config.canvas,
+                    nearest: self.stencils.contains_key(&mask_id),
+                    rgba: self.rgba_masks.contains(&mask_id),
+                    outside_zero: self.stencils.contains_key(&mask_id),
+                    origin,
+                },
+            );
+        }
         let mut changes = Vec::new();
         for entity in self.entities.nodes.values() {
             if !matches!(entity.kind, Kind::Visual) {
@@ -80,31 +108,31 @@ impl N2SystemVm {
             }
             let mut parent = entity.parent;
             let mut stencil = None;
-            let mut depth = 0;
-            while let Some(id) = parent {
-                ensure!(depth < 128, "N2System mask ancestry depth");
-                depth += 1;
-                let ancestor = self
-                    .entities
-                    .nodes
-                    .get(&id)
-                    .context("N2System dangling mask parent")?;
-                if let Some(asset) = self.alpha_masks.get(&id) {
-                    let layer = self.layer(host, id)?;
-                    stencil = Some(crysirror_scene::layer::LayerStencil {
-                        asset: asset.clone(),
-                        canvas: self.config.canvas,
-                        nearest: self.stencils.contains_key(&id),
-                        rgba: self.rgba_masks.contains(&id),
-                        outside_zero: self.stencils.contains_key(&id),
-                        origin: self.stencils.get(&id).copied().unwrap_or([
-                            layer["rect"][0].as_f64().context("mask x")? as f32,
-                            layer["rect"][1].as_f64().context("mask y")? as f32,
-                        ]),
-                    });
-                    break;
+            if !mask_stencils.is_empty() {
+                let mut depth = 0;
+                while let Some(id) = parent {
+                    ensure!(depth < 128, "N2System mask ancestry depth");
+                    depth += 1;
+                    let ancestor = self
+                        .entities
+                        .nodes
+                        .get(&id)
+                        .context("N2System dangling mask parent")?;
+                    if let Some(found) = mask_stencils.get(&id) {
+                        stencil = Some(found.clone());
+                        break;
+                    }
+                    parent = ancestor.parent;
                 }
-                parent = ancestor.parent;
+            }
+            let prev = self.applied_stencils.get(&entity.id);
+            let stencil_changed = match (&stencil, prev) {
+                (None, None) => false,
+                (Some(next), Some(curr)) => next != curr,
+                _ => true,
+            };
+            if !stencil_changed {
+                continue;
             }
             let layer = self.layer(host, entity.id)?;
             let mut filter: LayerFilter = layer
@@ -113,9 +141,27 @@ impl N2SystemVm {
                 .map(|v| serde_json::from_value(v.clone()))
                 .transpose()?
                 .unwrap_or_default();
+            let needs_standard_blend = stencil.as_ref().is_some_and(|s| s.rgba);
             if filter.stencil != stencil {
-                filter.stencil = stencil;
+                filter.stencil = stencil.clone();
                 changes.push(json!({"op":"set_filter","id":entity.id,"filter":filter}));
+            }
+            if needs_standard_blend && layer["blend"].get("stored_byte").is_some() {
+                let mode = Self::blend_mode_name(&layer["blend"]);
+                changes.push(json!({"op":"set_blend","id":entity.id,"blend":mode}));
+            }
+            if needs_standard_blend
+                && self.particles.contains_key(&entity.id)
+                && layer["paint"]["kind"] == "projected_mesh"
+            {
+                // Component RGBA mattes require rasterized image paint; let
+                // `update_particles` fall back to the CPU tile composer.
+                changes.push(json!({"op":"set_paint","id":entity.id,"paint":{"kind":"group"}}));
+            }
+            if let Some(s) = stencil {
+                self.applied_stencils.insert(entity.id, s);
+            } else {
+                self.applied_stencils.remove(&entity.id);
             }
         }
         self.submit(host, changes, vec![])
@@ -194,26 +240,57 @@ impl N2SystemVm {
         call: &Call,
     ) -> Result<bool> {
         let effect = call.function == Builtin::CreateEffect;
-        if effect && args.string(6)?.eq_ignore_ascii_case("Lens") {
-            return self.native_create_lens(host, current, state, args);
-        }
-        if effect {
+        let effect_color = if effect {
             let name = args.string(6)?;
-            if let Some(kind) = particles::Kind::from_name(&name) {
+            if name.trim().eq_ignore_ascii_case("Lens") {
+                return self.native_create_lens(host, current, state, args);
+            }
+            if let Some(kind) = particles::Kind::from_name(name.trim()) {
                 return self.native_create_particles(host, current, state, args, kind);
             }
-        }
-        if effect {
-            ensure!(
-                args.string(6)?.eq_ignore_ascii_case("Plain"),
-                "N2System unknown capture effect"
-            );
-        }
+            if name.trim().eq_ignore_ascii_case("Plain") {
+                None
+            } else if let Some(color) = ColorEffect::from_name(&name) {
+                Some(color)
+            } else {
+                bail!("N2System unknown capture effect: {name}");
+            }
+        } else {
+            None
+        };
+        let is_video_source = !effect && {
+            let slot = match call.function {
+                Builtin::LoadImage => 1,
+                Builtin::CreateTexture => 4,
+                _ => 8,
+            };
+            args.string(slot)?.eq_ignore_ascii_case("VIDEO")
+        };
         if state.capture.is_none() {
-            state.capture = Some(host.begin_frame_capture(self.client)?);
+            let order_exclusive = if effect {
+                [
+                    self.effective_priority(current, args.integer(1)? as i32),
+                    i32::MIN,
+                ]
+            } else if is_video_source {
+                [INTERRUPT_ORDER_BASE, i32::MIN]
+            } else {
+                [i32::MAX, i32::MAX]
+            };
+            match self.begin_prefix_capture(host, order_exclusive, [0, 0, 0, 255]) {
+                Ok(job) => state.capture = Some(job),
+                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
         }
         let image = match state.capture.as_mut().unwrap().poll()? {
             ImageProcessState::Pending => return Ok(false),
+            ImageProcessState::Failed(e) if !effect => {
+                log::warn!("N2System screen/video capture unavailable, continuing: {e}");
+                state.capture = None;
+                self.machine.complete(&mut state.thread, Value::Null)?;
+                return Ok(true);
+            }
             ImageProcessState::Failed(e) => bail!("N2System screen capture: {e}"),
             ImageProcessState::Ready(image) => image,
         };
@@ -247,19 +324,12 @@ impl N2SystemVm {
         };
         if effect {
             let mut layer = self.layer(host, id)?;
-            let x = layer["rect"][0].as_f64().context("capture x")? as f32;
-            let y = layer["rect"][1].as_f64().context("capture y")? as f32;
             let [w, h] = self.config.canvas.map(|n| n as f32);
-            ensure!(
-                x >= 0. && y >= 0. && x + size[0] as f32 <= w && y + size[1] as f32 <= h,
-                "N2System Plain source rectangle outside frame"
-            );
-            layer["uv"] = json!([
-                x / w,
-                y / h,
-                (x + size[0] as f32) / w,
-                (y + size[1] as f32) / h
-            ]);
+            let x = (layer["rect"][0].as_f64().context("capture x")? as f32).clamp(0., w);
+            let y = (layer["rect"][1].as_f64().context("capture y")? as f32).clamp(0., h);
+            let x2 = (x + size[0] as f32).clamp(x, w);
+            let y2 = (y + size[1] as f32).clamp(y, h);
+            layer["uv"] = json!([x / w, y / h, x2 / w, y2 / h]);
             self.submit(host, vec![json!({"op":"put","layer":layer})], vec![])?;
         }
         self.publish_capture(host, id, image)?;
@@ -276,7 +346,7 @@ impl N2SystemVm {
                 PlainEffect {
                     passive: false,
                     pending: None,
-                    color: None,
+                    color: effect_color,
                     process: None,
                     rebuild_view: false,
                 },
@@ -297,11 +367,12 @@ impl N2SystemVm {
         if self.effects.get(&id).is_some_and(|e| e.rebuild_view) {
             let mut layer = self.layer(host, id)?;
             let [w, h] = self.config.canvas.map(|v| v as f64);
-            let x = layer["rect"][0].as_f64().context("Plain x")?;
-            let y = layer["rect"][1].as_f64().context("Plain y")?;
+            let x = layer["rect"][0].as_f64().context("Plain x")?.clamp(0., w);
+            let y = layer["rect"][1].as_f64().context("Plain y")?.clamp(0., h);
             let size = self.entities.nodes[&id].size;
-            ensure!(x >= 0. && y >= 0. && x + f64::from(size[0]) <= w && y + f64::from(size[1]) <= h, "Plain rebuild source extent");
-            layer["uv"] = json!([x / w, y / h, (x + f64::from(size[0])) / w, (y + f64::from(size[1])) / h]);
+            let x2 = (x + f64::from(size[0])).clamp(x, w);
+            let y2 = (y + f64::from(size[1])).clamp(y, h);
+            layer["uv"] = json!([x / w, y / h, x2 / w, y2 / h]);
             self.submit(host, vec![json!({"op":"put","layer":layer})], vec![])?;
             self.effects.get_mut(&id).unwrap().rebuild_view = false;
         }
@@ -352,11 +423,18 @@ impl N2SystemVm {
             }
             // Read only the lower painter prefix, so a moving Plain never
             // feeds its own previous output (or later overlays) back into itself.
-            let layer = self.layer(host, id)?;
-            let order = [layer["order"][0].as_i64().context("Plain order")? as i32,
-                layer["order"][1].as_i64().context("Plain order")? as i32];
-            self.effects.get_mut(&id).unwrap().pending = Some(host.begin_layer_prefix_image(
-                self.client, self.config.canvas, order)?);
+            if !self.layer_effectively_visible(host, id)? {
+                continue;
+            }
+            let Some(summary) = self.layer_summary(host, id)? else {
+                continue;
+            };
+            let order = summary.order;
+            match self.begin_prefix_capture(host, order, [0; 4]) {
+                Ok(job) => self.effects.get_mut(&id).unwrap().pending = Some(job),
+                Err(Error::Limit("Canvas capture jobs")) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }
@@ -408,7 +486,7 @@ impl N2SystemVm {
                 }
             }
             if !ids.is_empty() {
-                let asset = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+                let asset = self.resolve_asset(&args.string(6)?)?;
                 let from = args.value(2).number()? / 1000.;
                 let to = args.value(3).number()? / 1000.;
                 let feather = args.value(4).number()? / 1000.;
@@ -563,8 +641,18 @@ impl N2SystemVm {
                                 easing,
                             )?,
                         };
-                        for property in ["x", "y"] {
-                            changes.push(json!({"op":"end_motion","id":id,"property":property}));
+                        let motion: Json = serde_json::from_slice(
+                            &host.query_engine(self.client, EngineQuery::LayerMotion(id))?,
+                        )?;
+                        if let Some(tracks) = motion["tracks"].as_array() {
+                            for property in ["x", "y"] {
+                                if tracks
+                                    .iter()
+                                    .any(|t| t["property"].as_str() == Some(property))
+                                {
+                                    changes.push(json!({"op":"end_motion","id":id,"property":property}));
+                                }
+                            }
                         }
                         self.record_blur_path(id, &track)?;
                         self.paths.insert(id, track);
@@ -617,7 +705,7 @@ impl N2SystemVm {
             if call.function == Builtin::Rotate { self.sample_cameras(host)?; }
             if call.function == Builtin::BezierMove {
                 self.sample_paths(host)?;
-                if args.truth(4)? {
+                if args.len() > 4 && args.truth(4)? {
                     state.wait = Wait::Motion {
                         ids: ids.into_iter().collect(),
                         properties: vec!["x", "y"],

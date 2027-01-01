@@ -262,6 +262,12 @@ impl ClientStorage for ReadOnlyStorage {
     fn read(&self, p: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
         self.0.read(p)
     }
+    fn asset_backing_extent(&self, p: &VfsPath) -> Option<(u32, u64, u64)> {
+        self.0.asset_backing_extent(p)
+    }
+    fn is_asset_range_cached(&self, p: &VfsPath, max_len: u64) -> bool {
+        self.0.is_asset_range_cached(p, max_len)
+    }
     fn open_asset(&self, p: &VfsPath) -> crysirror_core::Result<Arc<dyn AssetReader>> {
         self.0.open_asset(p)
     }

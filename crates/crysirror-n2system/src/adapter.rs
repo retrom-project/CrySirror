@@ -30,6 +30,9 @@ use std::{
     sync::Arc,
 };
 
+pub(super) const INTERRUPT_ORDER_BASE: i32 = 500_000_000;
+const IMAGE_SIZE_CACHE_LIMIT: usize = 8192;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -48,6 +51,15 @@ pub struct Config {
     /// Font assets are prepared after the game's archives have been mounted.
     #[serde(default)]
     pub font_sources: BTreeMap<String, String>,
+    /// When true, prefer the host `"default"` CJK font over game-bundled faces.
+    #[serde(default)]
+    pub font_priority: bool,
+    /// Optional script source format hint (`"nss"` / `"nsb"`).
+    #[serde(default)]
+    pub script_format: Option<String>,
+    /// Optional voice directory prefix parsed from `system.ini`.
+    #[serde(default)]
+    pub voice_path: Option<String>,
 }
 mod auxiliary;
 mod backlog;
@@ -84,13 +96,14 @@ mod storage;
 mod surface;
 mod system;
 mod text_fade;
+mod text_hook;
 mod text_host;
 mod waits;
 fn script_root() -> String {
     "nss".into()
 }
 fn encoding() -> String {
-    "shift-jis".into()
+    "auto".into()
 }
 fn font() -> String {
     "default".into()
@@ -99,11 +112,23 @@ struct Boot {
     catalog: Arc<Catalog>,
     modules: Vec<(String, Module)>,
     common: Option<storage::Common>,
+    resolved_encoding: String,
+    system_ini: Option<crate::pe_keys::SystemIniInfo>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Image {
     paint: Json,
     size: [u32; 2],
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(super) struct LayerSummary {
+    pub parent: Option<u32>,
+    pub visible: bool,
+    pub opacity: u8,
+    pub rect: [f32; 4],
+    pub order: [i32; 2],
+    #[serde(default)]
+    pub has_active_motion: Option<bool>,
 }
 enum Wait {
     None,
@@ -122,6 +147,7 @@ enum Wait {
     Actions {
         ids: Vec<u32>,
         until: Option<u64>,
+        hint: std::cell::Cell<usize>,
     },
     Join(u32),
     Text {
@@ -141,6 +167,7 @@ struct Execution {
     wait: Wait,
     enabled: bool,
     image: Option<Task<Image>>,
+    save_image: Option<Task<Option<Arc<dyn crysirror_core::image_processing::ImageResource>>>>,
     image_replace: Option<image_replace::Replacement>,
     surface_preparation: Option<(
         u32,
@@ -178,6 +205,8 @@ struct Execution {
     movie_init: Option<u32>,
     seeks: Vec<u64>,
     retire_when_done: bool,
+    destroy_on_done: bool,
+    owned_scenes: Vec<u32>,
 }
 impl Execution {
     fn new(thread: Thread) -> Self {
@@ -188,6 +217,7 @@ impl Execution {
             wait: Wait::None,
             enabled: true,
             image: None,
+            save_image: None,
             image_replace: None,
             surface_preparation: None,
             surface_source: None,
@@ -222,6 +252,8 @@ impl Execution {
             movie_init: None,
             seeks: Vec::new(),
             retire_when_done: false,
+            destroy_on_done: false,
+            owned_scenes: Vec::new(),
         }
     }
 }
@@ -265,11 +297,17 @@ pub struct N2SystemVm {
     /// Request NoLog: dialogue text of this page is not recorded in the backlog.
     no_log: BTreeSet<u32>,
     shortcuts: BTreeMap<u64, String>,
+    named_shortcuts: BTreeMap<String, String>,
     shortcut_job: Option<(String, Task<Vec<(String, Module)>>)>,
     interrupt: Option<u32>,
+    interrupt_roots: BTreeSet<u32>,
     fullscreen: Option<bool>,
     video_capture: Option<crysirror_core::image_processing::ImageJob>,
     video_hold: Option<String>,
+    video_locked: bool,
+    ctrl_was_down: bool,
+    ctrl_latched_skip: bool,
+    skip_cancel_frame: Option<u64>,
     read_marks: BTreeMap<String, BTreeMap<String, bool>>,
     font_jobs: Vec<crysirror_core::service::FontJob>,
     font_handles: Vec<crysirror_core::service::FontHandle>,
@@ -277,6 +315,7 @@ pub struct N2SystemVm {
     glyph_caches: BTreeMap<u32, font_cache::Cache>,
     sound_resources: BTreeMap<u32, media::SoundResource>,
     movies: BTreeMap<u32, media::Movie>,
+    media_slots: BTreeSet<u32>,
     modal_movie: Option<modal_movie::ModalMovie>,
     modal_movie_results: BTreeSet<u32>,
     paths: BTreeMap<u32, graphics::PathTrack>,
@@ -302,6 +341,7 @@ pub struct N2SystemVm {
     frame_animations: BTreeMap<u32, frame_animation::Animation>,
     scrollbars: BTreeMap<u32, scrollbar::Scrollbar>,
     alpha_masks: BTreeMap<u32, String>,
+    applied_stencils: BTreeMap<u32, crysirror_scene::layer::LayerStencil>,
     backlogs: BTreeMap<u32, backlog::Backlog>,
     history_revision: u64,
     history_newline: bool,
@@ -314,14 +354,26 @@ pub struct N2SystemVm {
     stencil_planes: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     stencil_bitmaps: BTreeMap<u32, Arc<dyn crysirror_core::image_processing::ImageResource>>,
     rgba_masks: BTreeSet<u32>,
+    image_sizes: BTreeMap<String, [u32; 2]>,
+    sync_image_probes: u32,
+    backlog_word_in_row: Option<u32>,
+    system_ini_shortcuts: BTreeMap<u64, String>,
+    text_cursor_ends: BTreeMap<u32, [f32; 2]>,
+    wait_icon: Option<text_host::WaitIconState>,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    text_hook_hits: u64,
 }
 impl N2SystemVm {
-    pub fn new(client: ClientId, mut config: Config) -> Result<Self> {
+    pub fn new(client: ClientId, config: Config) -> Result<Self> {
+        Self::with_text_hook(client, config, None)
+    }
+    pub fn with_text_hook(
+        client: ClientId,
+        mut config: Config,
+        text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+    ) -> Result<Self> {
         vm::module_name(&config.entry)?;
-        ensure!(
-            matches!(config.encoding.as_str(), "shift-jis" | "utf-8"),
-            "N2System source encoding profile"
-        );
+        resource::parse_encoding(&config.encoding)?;
         ensure!(
             config.canvas.iter().all(|n| (1..=16384).contains(n)),
             "N2System canvas extent"
@@ -382,11 +434,17 @@ impl N2SystemVm {
             particles: BTreeMap::new(),
             no_log: BTreeSet::new(),
             shortcuts: BTreeMap::new(),
+            named_shortcuts: BTreeMap::new(),
             shortcut_job: None,
             interrupt: None,
+            interrupt_roots: BTreeSet::new(),
             fullscreen: None,
             video_capture: None,
             video_hold: None,
+            video_locked: false,
+            ctrl_was_down: false,
+            ctrl_latched_skip: false,
+            skip_cancel_frame: None,
             read_marks: BTreeMap::new(),
             font_jobs: Vec::new(),
             font_handles: Vec::new(),
@@ -394,6 +452,7 @@ impl N2SystemVm {
             glyph_caches: BTreeMap::new(),
             sound_resources: BTreeMap::new(),
             movies: BTreeMap::new(),
+            media_slots: BTreeSet::new(),
             modal_movie: None,
             modal_movie_results: BTreeSet::new(),
             paths: BTreeMap::new(),
@@ -419,6 +478,7 @@ impl N2SystemVm {
             frame_animations: BTreeMap::new(),
             scrollbars: BTreeMap::new(),
             alpha_masks: BTreeMap::new(),
+            applied_stencils: BTreeMap::new(),
             backlogs: BTreeMap::new(),
             history_revision: 0,
             history_newline: false,
@@ -431,7 +491,209 @@ impl N2SystemVm {
             stencil_planes: BTreeMap::new(),
             stencil_bitmaps: BTreeMap::new(),
             rgba_masks: BTreeSet::new(),
+            image_sizes: BTreeMap::new(),
+            sync_image_probes: 0,
+            backlog_word_in_row: None,
+            system_ini_shortcuts: BTreeMap::new(),
+            text_cursor_ends: BTreeMap::new(),
+            wait_icon: None,
+            text_hook,
+            text_hook_hits: 0,
         })
+    }
+    pub(super) fn alloc_media_id(&mut self) -> Result<u32> {
+        for slot in 0..1024u32 {
+            if self.media_slots.insert(slot) {
+                return Ok(slot);
+            }
+        }
+        bail!("N2System active movie capacity (1024)")
+    }
+    pub(super) fn free_media_id(&mut self, slot: u32) {
+        self.media_slots.remove(&slot);
+    }
+    fn is_system_overlay_module(&self, module: &str) -> bool {
+        self.named_shortcuts
+            .values()
+            .chain(self.shortcuts.values())
+            .chain(self.system_ini_shortcuts.values())
+            .any(|path| {
+                vm::module_name(path.split("->").next().unwrap_or(""))
+                    .is_ok_and(|m| m.eq_ignore_ascii_case(module))
+            })
+    }
+    pub(super) fn is_interrupt_entity(&self, mut id: u32) -> bool {
+        let Some(interrupt) = self.interrupt else {
+            return false;
+        };
+        for _ in 0..128 {
+            if id == interrupt
+                || self.interrupt_roots.contains(&id)
+                || self.threads.get(&id).is_some_and(|t| t.interrupt)
+            {
+                return true;
+            }
+            let Some(parent) = self.entities.nodes.get(&id).and_then(|e| e.parent) else {
+                return false;
+            };
+            id = parent;
+        }
+        false
+    }
+    pub(super) fn effective_priority(&self, id: u32, priority: i32) -> i32 {
+        if self.is_interrupt_entity(id) {
+            priority
+                .saturating_add(INTERRUPT_ORDER_BASE)
+                .min(i32::MAX - 1024)
+        } else {
+            priority
+        }
+    }
+    pub(super) fn has_rgba_mask_ancestor(&self, id: u32) -> bool {
+        if self.rgba_masks.is_empty() {
+            return false;
+        }
+        let mut parent = self.entities.nodes.get(&id).and_then(|e| e.parent);
+        for _ in 0..128 {
+            let Some(pid) = parent else {
+                return false;
+            };
+            if self.alpha_masks.contains_key(&pid) {
+                return self.rgba_masks.contains(&pid);
+            }
+            parent = self.entities.nodes.get(&pid).and_then(|e| e.parent);
+        }
+        false
+    }
+    pub(super) fn standard_blend(mode: &str) -> &'static str {
+        match mode {
+            "add" => "add",
+            "subtract" => "subtract",
+            "multiply" => "multiply",
+            "screen" => "screen",
+            _ => "normal",
+        }
+    }
+    pub(super) fn n2_blend(mode: &str) -> Json {
+        json!({
+            "stored_byte": {
+                "mode": Self::standard_blend(mode),
+                "force_source_opaque": false,
+                "force_output_opaque": false
+            }
+        })
+    }
+    pub(super) fn blend_mode_name(blend: &Json) -> &'static str {
+        if let Some(s) = blend.as_str() {
+            return Self::standard_blend(s);
+        }
+        if let Some(s) = blend
+            .get("stored_byte")
+            .and_then(|v| v.get("mode"))
+            .and_then(Json::as_str)
+        {
+            return Self::standard_blend(s);
+        }
+        "normal"
+    }
+    pub(super) fn layer_blend_for(&self, id: u32, mode: &str) -> Json {
+        if self.has_rgba_mask_ancestor(id) || self.particles.contains_key(&id) {
+            json!(Self::standard_blend(mode))
+        } else {
+            Self::n2_blend(mode)
+        }
+    }
+    pub(super) fn layer_blend_with_output(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+        mode: &str,
+    ) -> Result<Json> {
+        let routed = self
+            .layer(host, id)
+            .ok()
+            .is_some_and(|layer| !layer["output"].is_null());
+        if routed || self.has_rgba_mask_ancestor(id) || self.particles.contains_key(&id) {
+            Ok(json!(Self::standard_blend(mode)))
+        } else {
+            Ok(Self::n2_blend(mode))
+        }
+    }
+    pub(super) fn asset_prefetch_span(
+        &self,
+        asset: &str,
+        max_len: Option<u64>,
+    ) -> Option<crysirror_tasks::PrefetchSpan> {
+        let storage = self.storage.as_deref()?;
+        let path = VfsPath::new(Mount::Asset, asset).ok()?;
+        let (id, off, len) = storage.asset_backing_extent(&path)?;
+        Some((id, off, max_len.map_or(len, |cap| len.min(cap))))
+    }
+
+    pub(super) fn module_prefetch_span(
+        &self,
+        module: &str,
+    ) -> Option<crysirror_tasks::PrefetchSpan> {
+        let catalog = self.catalog.as_ref()?;
+        let name = vm::module_name(module).ok()?;
+        let primary = if self.config.script_root.is_empty() {
+            format!("{name}.nss")
+        } else {
+            format!("{}/{name}.nss", self.config.script_root)
+        };
+        let resolved = resource::resolve(catalog, &primary).ok().or_else(|| {
+            (!self.config.script_root.is_empty() && name.contains('/'))
+                .then(|| resource::resolve(catalog, &format!("{name}.nss")).ok())
+                .flatten()
+        })?;
+        self.asset_prefetch_span(&resolved, None)
+    }
+
+    pub(super) fn cache_image_size(&mut self, path: &str, size: [u32; 2]) {
+        if size[0] > 0 && size[1] > 0 && self.image_sizes.len() < IMAGE_SIZE_CACHE_LIMIT {
+            self.image_sizes.insert(path.to_owned(), size);
+        }
+    }
+    pub(super) fn effective_font_priority(&self) -> bool {
+        self.config.font_priority
+            || self.config.encoding.eq_ignore_ascii_case("gbk")
+            || self
+                .text_hook
+                .as_ref()
+                .is_some_and(|hook| hook.font_priority())
+    }
+    pub(super) fn resolve_asset(&self, path: &str) -> Result<String> {
+        resource::resolve_with_voice(
+            self.catalog.as_ref().unwrap(),
+            path,
+            self.config.voice_path.as_deref(),
+        )
+    }
+    pub(super) fn translate_markup(
+        &mut self,
+        raw: &str,
+        module: Option<&str>,
+        block: Option<&str>,
+        chunk_index: Option<usize>,
+        line: Option<u32>,
+    ) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated =
+            text_hook::translate_n2_markup(hook, raw, module, block, chunk_index, line)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
+    }
+    pub(super) fn translate_plain(&mut self, raw: &str) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated = text_hook::translate_plain_text(hook, raw)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
+    }
+    pub(super) fn translate_speaker(&mut self, raw: &str) -> Option<String> {
+        let hook = self.text_hook.as_ref()?;
+        let translated = text_hook::translate_speaker(hook, raw)?;
+        self.text_hook_hits = self.text_hook_hits.saturating_add(1);
+        Some(translated)
     }
     fn submit(&self, host: &mut dyn HostServices, layers: Vec<Json>, ui: Vec<Json>) -> Result<()> {
         if layers.is_empty() && ui.is_empty() {
@@ -468,12 +730,16 @@ impl N2SystemVm {
                 }
             }
             let mut pending = Vec::new();
+            let priority = self.effective_font_priority();
             for job in std::mem::take(&mut self.font_jobs) {
                 match library.status(job)? {
                     FontLoadState::Pending => pending.push(job),
-                    FontLoadState::Failed(error) => bail!("N2System game font: {error}"),
+                    FontLoadState::Failed(error) => {
+                        log::warn!("N2System game font failed to load (using fallback): {error}");
+                        library.release_job(job)?;
+                    }
                     FontLoadState::Ready(info) => {
-                        if info.logical_alias == self.config.font {
+                        if !priority && info.logical_alias == self.config.font {
                             self.style.font = info.alias.clone();
                         }
                         self.font_handles.push(info.handle);
@@ -485,6 +751,7 @@ impl N2SystemVm {
             if !self.font_jobs.is_empty() {
                 return Ok(false);
             }
+            self.style.font = self.resolve_font(&self.style.font)?;
             self.fonts_prepared = true;
         }
         if self.boot.is_none() {
@@ -497,12 +764,20 @@ impl N2SystemVm {
             let config = self.config.clone();
             self.boot = Some(self.pool.as_ref().unwrap().spawn(move |cancel| {
                 let catalog = Arc::new(resource::catalog(storage.as_ref(), &cancel)?);
+                let resolved_encoding = resource::detect_game_encoding(
+                    storage.as_ref(),
+                    catalog.as_ref(),
+                    &config.script_root,
+                    &config.entry,
+                    &config.encoding,
+                    &cancel,
+                )?;
                 let modules = resource::modules(
                     storage.clone(),
                     catalog.clone(),
                     &config.script_root,
                     &config.entry,
-                    &config.encoding,
+                    &resolved_encoding,
                     BTreeSet::new(),
                     &cancel,
                 )?;
@@ -511,19 +786,35 @@ impl N2SystemVm {
                     config.archive_material.as_ref(),
                     &|| cancel.check(),
                 )?;
+                let system_ini = ["system/system.ini", "system.ini"]
+                    .iter()
+                    .find_map(|cand| resource::resolve(catalog.as_ref(), cand).ok())
+                    .and_then(|rel| VfsPath::new(Mount::Asset, &rel).ok())
+                    .and_then(|vp| storage.open_read(&vp).ok())
+                    .and_then(|r| crysirror_resource::read_all(r.as_ref(), 256 * 1024).ok())
+                    .map(|bytes| crate::pe_keys::parse_system_ini(&bytes));
                 Ok(Boot {
                     catalog,
                     modules,
                     common,
+                    resolved_encoding,
+                    system_ini,
                 })
             })?);
         }
         let Some(boot) = self.boot.as_mut().unwrap().try_take()? else {
             return Ok(false);
         };
+        self.config.encoding = boot.resolved_encoding;
         let mut machine = Machine::default();
         for (name, module) in boot.modules {
             machine.insert(&name, module)?;
+        }
+        // Seed native N2System engine-owned global defaults before merging
+        // persisted common data so saved player preferences take precedence.
+        Self::seed_native_system_defaults(&mut machine);
+        if let Some(ini) = boot.system_ini.as_ref() {
+            self.apply_system_ini_defaults(&mut machine, ini);
         }
         if let Some(mut common) = boot.common {
             machine.merge_common(
@@ -533,14 +824,9 @@ impl N2SystemVm {
             )?;
             self.read_marks = common.read;
         }
-        machine.variables.insert(
-            "SYSTEM_save_path".into(),
-            Value::String("n2system-v1/".into()),
-        );
-        machine.flags.insert(
-            "SYSTEM_save_path".into(),
-            Value::String("n2system-v1/".into()),
-        );
+        // Engine-owned read-only defaults & paths remain authoritative even
+        // when loading an older common save that predated them.
+        Self::seed_native_system_constants(&mut machine, boot.system_ini.as_ref());
         let thread = machine.start(&self.config.entry, None, "main".into())?;
         let main = self.entities.root("main".into())?;
         self.submit(host, vec![self.entity_group(main)?], vec![])?;
@@ -551,6 +837,325 @@ impl N2SystemVm {
         self.boot = None;
         self.started = true;
         Ok(false)
+    }
+    fn seed_native_system_defaults(machine: &mut Machine) {
+        for (name, value) in [
+            ("SYSTEM_sound_bgm", Value::Boolean(true)),
+            ("SYSTEM_sound_se", Value::Boolean(true)),
+            ("SYSTEM_sound_voice", Value::Boolean(true)),
+            ("SYSTEM_sound_volume_bgm", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_se", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_voice", Value::Number(1000.)),
+            ("SYSTEM_sound_volume_movie", Value::Number(1000.)),
+            ("SYSTEM_movie_audio_volume", Value::Number(1000.)),
+            ("SYSTEM_text_speed", Value::Number(200.)),
+            ("SYSTEM_auto_wait_per_character", Value::Number(100.)),
+            ("SYSTEM_play_speed", Value::Number(3.)),
+            ("SYSTEM_voice_enable_another", Value::Boolean(true)),
+        ] {
+            machine.flags.insert(name.into(), value);
+        }
+    }
+    fn apply_system_ini_defaults(
+        &mut self,
+        machine: &mut Machine,
+        ini: &crate::pe_keys::SystemIniInfo,
+    ) {
+        let entry = |sec: &str, key: &str| -> Option<&str> {
+            ini.entries
+                .get(&(sec.to_owned(), key.to_owned()))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        // Older N2System titles declare menu/save/load/config/backlog shortcuts
+        // in `system.ini` `[スクリプト]` / `[バックログ]` instead of calling
+        // `SetShortcut(...)` in `boot.nss`. Seed them before boot so scripts
+        // that call `SetShortcut` still override any key cleanly.
+        for (key, path_opt) in [
+            ("m", entry("スクリプト", "menu")),
+            ("s", entry("スクリプト", "save")),
+            ("l", entry("スクリプト", "load")),
+            ("c", entry("スクリプト", "config")),
+            ("t", entry("スクリプト", "reset")),
+            ("r", entry("スクリプト", "back")),
+            ("escape", entry("スクリプト", "close")),
+            ("b", entry("バックログ", "script")),
+        ] {
+            if let Some(path) = path_opt
+                && vm::module_name(path.split("->").next().unwrap_or("")).is_ok()
+            {
+                self.named_shortcuts.insert(key.into(), path.to_owned());
+                if let Some((_, mask)) = buttons::NAMES.iter().find(|(name, _)| *name == key) {
+                    self.shortcuts.insert(*mask, path.to_owned());
+                    self.system_ini_shortcuts.insert(*mask, path.to_owned());
+                }
+            }
+        }
+        if let Some(cols) = entry("バックログ", "word_in_row")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| (8..=128).contains(&n))
+        {
+            self.backlog_word_in_row = Some(cols);
+        }
+        for (ini_key, var_name) in [
+            ("position_x", "SYSTEM_backlog_position_x"),
+            ("position_y", "SYSTEM_backlog_position_y"),
+            ("row_max", "SYSTEM_backlog_row_max"),
+            ("row_interval", "SYSTEM_backlog_row_interval"),
+            ("character_width", "SYSTEM_backlog_character_width"),
+        ] {
+            if let Some(val) = entry("バックログ", ini_key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0. ..=16384.).contains(v))
+            {
+                machine
+                    .variables
+                    .entry(var_name.into())
+                    .or_insert(Value::Number(val));
+            }
+        }
+        for (ini_key, var_name) in [
+            ("icon_line", "SYSTEM_text_icon_line"),
+            ("icon_page", "SYSTEM_text_icon_page"),
+            ("icon_auto", "SYSTEM_text_icon_auto"),
+        ] {
+            if let Some(pattern) = entry("アイコン", ini_key) {
+                machine
+                    .variables
+                    .entry(var_name.into())
+                    .or_insert_with(|| Value::String(pattern.to_owned()));
+            }
+        }
+        for (ini_key, flag_name) in [
+            ("bgm_volume", "SYSTEM_sound_volume_bgm"),
+            ("se_volume", "SYSTEM_sound_volume_se"),
+            ("voice_volume", "SYSTEM_sound_volume_voice"),
+        ] {
+            if let Some(vol) = entry("サウンド", ini_key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0. ..=4000.).contains(v))
+            {
+                machine.flags.insert(flag_name.into(), Value::Number(vol));
+            }
+        }
+    }
+    fn seed_native_system_constants(
+        machine: &mut Machine,
+        ini: Option<&crate::pe_keys::SystemIniInfo>,
+    ) {
+        machine.variables.insert(
+            "SYSTEM_save_path".into(),
+            Value::String("n2system-v1/".into()),
+        );
+        let ini_vol = |key: &str| -> f32 {
+            ini.and_then(|i| i.entries.get(&("サウンド".into(), key.into())))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0. ..=4000.).contains(v))
+                .unwrap_or(1000.)
+        };
+        for (name, value) in [
+            ("SYSTEM_save_path", Value::String("n2system-v1/".into())),
+            (
+                "SYSTEM_sound_volume_bgm_default",
+                Value::Number(ini_vol("bgm_volume")),
+            ),
+            (
+                "SYSTEM_sound_volume_se_default",
+                Value::Number(ini_vol("se_volume")),
+            ),
+            (
+                "SYSTEM_sound_volume_voice_default",
+                Value::Number(ini_vol("voice_volume")),
+            ),
+            ("SYSTEM_sound_volume_movie_default", Value::Number(1000.)),
+            ("SYSTEM_max_texture_size", Value::Number(4096.)),
+        ] {
+            machine.flags.insert(name.into(), value);
+        }
+        machine
+            .flags
+            .entry("SYSTEM_version".into())
+            .or_insert_with(|| Value::String("2.00".into()));
+        machine
+            .flags
+            .entry("SYSTEM_play_time".into())
+            .or_insert_with(|| Value::Number(0.));
+    }
+    /// Capture the live layer prefix through the shared canvas-image presenter
+    /// path (`prepare_canvas_images`), which both desktop and WebGPU hosts
+    /// service asynchronously without blocking GPU readbacks. When persistent
+    /// render targets exist (e.g. `CreateSurface` / `SetTone`), falls back to
+    /// an explicit detached layer snapshot of the same prefix.
+    pub(super) fn begin_prefix_capture(
+        &self,
+        host: &mut dyn HostServices,
+        order_exclusive: [i32; 2],
+        clear: [u8; 4],
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        let direct = if clear == [0; 4] {
+            host.begin_layer_prefix_image(self.client, self.config.canvas, order_exclusive)
+        } else {
+            match host.begin_layer_prefix_image_over(
+                self.client,
+                self.config.canvas,
+                order_exclusive,
+                clear,
+            ) {
+                Err(Error::Unsupported("prefix clear with occupied minimum order")) => host
+                    .begin_layer_prefix_image(self.client, self.config.canvas, order_exclusive),
+                other => other,
+            }
+        };
+        match direct {
+            Ok(job) => Ok(job),
+            Err(Error::Io(_)) | Err(Error::Unsupported(_)) => {
+                self.begin_detached_prefix_capture(host, order_exclusive, clear)
+            }
+            Err(other) => Err(other),
+        }
+    }
+    pub(super) fn begin_screen_capture(
+        &self,
+        host: &mut dyn HostServices,
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        self.begin_prefix_capture(host, [i32::MAX, i32::MAX], [0, 0, 0, 255])
+    }
+    fn is_mutable_capture_asset(asset: &str) -> bool {
+        asset.starts_with("__surface/")
+            || asset.starts_with("__crysirror/frame-history/")
+            || asset.starts_with("__frame_history/")
+            || asset.starts_with("__mesh_history/")
+    }
+    fn sanitize_detached_paint(
+        paint: &mut Json,
+        surface_initials: &BTreeMap<String, String>,
+    ) {
+        let Some(kind) = paint.get("kind").and_then(Json::as_str).map(str::to_owned) else {
+            return;
+        };
+        match kind.as_str() {
+            "coverage_write" => {
+                if let Some(inner) = paint.get_mut("paint") {
+                    Self::sanitize_detached_paint(inner, surface_initials);
+                }
+            }
+            "image" => {
+                if let Some(asset) = paint.get("asset").and_then(Json::as_str)
+                    && Self::is_mutable_capture_asset(asset)
+                {
+                    if let Some(initial) = surface_initials.get(asset) {
+                        paint["asset"] = json!(initial);
+                    } else {
+                        *paint = json!({"kind": "solid", "color": [0, 0, 0, 0]});
+                    }
+                }
+            }
+            "backdrop" => {
+                if paint.get("history").and_then(Json::as_bool) == Some(true)
+                    || !paint.get("mip_canvas").is_none_or(Json::is_null)
+                {
+                    *paint = json!({"kind": "backdrop", "history": false, "mip_canvas": null});
+                }
+            }
+            "glyph_view" | "world_view" | "puppet" => {
+                *paint = json!({"kind": "solid", "color": [0, 0, 0, 0]});
+            }
+            "mesh" | "projected_mesh" | "legacy_mesh" => {
+                let text = paint.to_string();
+                if text.contains("__surface/")
+                    || text.contains("__crysirror/frame-history/")
+                    || text.contains("__frame_history/")
+                    || text.contains("__mesh_history/")
+                {
+                    *paint = json!({"kind": "solid", "color": [0, 0, 0, 0]});
+                }
+            }
+            _ => {}
+        }
+    }
+    fn begin_detached_prefix_capture(
+        &self,
+        host: &mut dyn HostServices,
+        order_exclusive: [i32; 2],
+        clear: [u8; 4],
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        let mut surface_initials = BTreeMap::new();
+        for (&sid, spec) in &self.surfaces {
+            if let Some(initial) = &spec.initial
+                && !Self::is_mutable_capture_asset(initial)
+                && let Ok(slayer) = self.layer(host, sid)
+                && let Some(asset) = slayer.pointer("/paint/asset").and_then(Json::as_str)
+            {
+                surface_initials.insert(asset.to_owned(), initial.clone());
+            }
+        }
+        let mut layers = BTreeMap::<u32, Json>::new();
+        let mut has_min_order = false;
+        for (&id, entity) in &self.entities.nodes {
+            if !matches!(entity.kind, Kind::Name | Kind::Visual) {
+                continue;
+            }
+            let Ok(mut layer) = self.layer(host, id) else {
+                continue;
+            };
+            if let Some(spec) = self.surfaces.get(&id)
+                && let Some(initial) = &spec.initial
+                && !Self::is_mutable_capture_asset(initial)
+            {
+                layer["paint"] = json!({"kind":"image","asset":initial});
+            }
+            if let Some(paint) = layer.get_mut("paint") {
+                Self::sanitize_detached_paint(paint, &surface_initials);
+            }
+            if let Some(filter) = layer.get_mut("filter").and_then(Json::as_object_mut) {
+                for field in ["tone_curve", "mask"] {
+                    if filter
+                        .get(field)
+                        .and_then(|v| v.get("asset"))
+                        .and_then(Json::as_str)
+                        .is_some_and(Self::is_mutable_capture_asset)
+                    {
+                        filter.remove(field);
+                    }
+                }
+            }
+            if layer["order"][0].as_i64() == Some(i64::from(i32::MIN))
+                && layer["order"][1].as_i64() == Some(i64::from(i32::MIN))
+            {
+                has_min_order = true;
+            }
+            layers.insert(id, layer);
+        }
+        let mut commands = Vec::with_capacity(layers.len() + 1);
+        if clear != [0; 4] && !has_min_order {
+            let clear_id = (0..=layers.len() as u32 + 1)
+                .map(|n| u32::MAX - n)
+                .find(|id| !layers.contains_key(id))
+                .ok_or(Error::Limit("detached clear layer id"))?;
+            commands.push(json!({
+                "op": "put",
+                "layer": {
+                    "id": clear_id,
+                    "rect": [0, 0, self.config.canvas[0], self.config.canvas[1]],
+                    "paint": {"kind": "solid", "color": clear},
+                    "order": [i32::MIN, i32::MIN]
+                }
+            }));
+        }
+        // Emit layers in monotonically ascending ID order (parents are always
+        // created before children), stripping any dangling parent reference.
+        let valid_ids: BTreeSet<u32> = layers.keys().copied().collect();
+        for (_, mut layer) in layers {
+            if let Some(parent) = layer["parent"].as_u64()
+                && !valid_ids.contains(&(parent as u32))
+            {
+                layer["parent"] = Json::Null;
+            }
+            commands.push(json!({"op": "put", "layer": layer}));
+        }
+        let bytes = serde_json::to_vec(&commands).map_err(|e| Error::Io(e.to_string()))?;
+        host.begin_detached_layers_image(self.client, self.config.canvas, order_exclusive, &bytes)
     }
     fn query(&self, current: u32, query: &str) -> Result<Vec<u32>> {
         self.entities.query(current, self.main, query)
@@ -563,6 +1168,39 @@ impl N2SystemVm {
             "N2System owned shared layer {id} is missing"
         );
         Ok(layer)
+    }
+    pub(super) fn layer_summary(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<Option<LayerSummary>> {
+        let bytes = match host.query_engine(self.client, EngineQuery::LayerSummary(id)) {
+            Ok(bytes) => bytes,
+            Err(Error::Unsupported(_)) => host.query_engine(self.client, EngineQuery::Layer(id))?,
+            Err(e) => return Err(e.into()),
+        };
+        let summary: Option<LayerSummary> = serde_json::from_slice(&bytes)?;
+        Ok(summary)
+    }
+    pub(super) fn layer_effectively_visible(
+        &self,
+        host: &mut dyn HostServices,
+        id: u32,
+    ) -> Result<bool> {
+        let mut cur = Some(id);
+        for _ in 0..128 {
+            let Some(cid) = cur else {
+                return Ok(true);
+            };
+            let Some(summary) = self.layer_summary(host, cid)? else {
+                return Ok(false);
+            };
+            if !summary.visible || summary.opacity == 0 {
+                return Ok(false);
+            }
+            cur = summary.parent;
+        }
+        Ok(true)
     }
     fn entity_group(&self, id: u32) -> Result<Json> {
         let mut group = self.entities.nodes[&id].group();
@@ -641,6 +1279,14 @@ impl N2SystemVm {
     }
     fn destroy(&mut self, host: &mut dyn HostServices, id: u32) -> Result<()> {
         let ids = self.entities.subtree(id);
+        if self
+            .wait_icon
+            .as_ref()
+            .and_then(|w| w.parent)
+            .is_some_and(|p| ids.contains(&p))
+        {
+            self.remove_wait_icon(host)?;
+        }
         let mut commands = Vec::new();
         for id in ids.iter().rev() {
             commands.push(json!({"op":"remove","id":id}));
@@ -655,8 +1301,15 @@ impl N2SystemVm {
             if self.scrollbars.remove(&entity.id).is_some() {
                 self.submit(host, vec![], vec![json!({"op":"remove","id":entity.id})])?;
             }
-            self.pages.remove(&entity.id);
+            if let Some(page) = self.pages.remove(&entity.id)
+                && let Some(thread_id) = page.thread
+                && thread_id != self.main
+                && let Some(exec) = self.threads.get_mut(&thread_id)
+            {
+                exec.thread.halted = true;
+            }
             self.text_fades.remove(&entity.id);
+            self.text_cursor_ends.remove(&entity.id);
             self.text_jobs.remove(&entity.id);
             self.text_dirty.remove(&entity.id);
             self.text_published.remove(&entity.id);
@@ -680,6 +1333,7 @@ impl N2SystemVm {
             self.mask_transitions.remove(&entity.id);
             self.frame_animations.remove(&entity.id);
             self.alpha_masks.remove(&entity.id);
+            self.applied_stencils.remove(&entity.id);
             self.surfaces.remove(&entity.id);
             self.stencils.remove(&entity.id);
             self.stencil_planes.remove(&entity.id);
@@ -703,11 +1357,12 @@ impl N2SystemVm {
                     host.release_audio_resource(self.client, handle)?;
                 }
             }
-            if self.movies.remove(&entity.id).is_some() {
+            if let Some(movie) = self.movies.remove(&entity.id) {
                 host.media_request(
                     self.client,
-                    crysirror_core::service::MediaRequest::Remove { id: entity.id },
+                    crysirror_core::service::MediaRequest::Remove { id: movie.media_id },
                 )?;
+                self.free_media_id(movie.media_id);
             }
             if matches!(entity.kind, Kind::Sound { playing: true, .. }) {
                 host.submit_audio(
@@ -799,10 +1454,16 @@ impl N2SystemVm {
         self.bitmap_formats.insert(id, format);
         let x = self.native_position(host, id, args.value(2), 0., size[0] as f32, 0)?;
         let y = self.native_position(host, id, args.value(3), 0., size[1] as f32, 1)?;
+        let order = self.effective_priority(id, args.priority(1)?);
+        let blend = if paint.get("kind").and_then(Json::as_str) == Some("group") {
+            json!("normal")
+        } else {
+            self.layer_blend_for(id, "normal")
+        };
         self.submit(
             host,
             vec![json!({"op":"put","layer":{"id":id,"parent":parent,
-            "order":[args.priority(1)?,0],"rect":[x,y,size[0],size[1]],"paint":paint,"uv":uv,
+            "order":[order,0],"rect":[x,y,size[0],size[1]],"blend":blend,"paint":paint,"uv":uv,
             "transform":{"pivot_x":size[0] as f32*0.5,"pivot_y":size[1] as f32*0.5}}})],
             vec![],
         )?;
@@ -817,9 +1478,10 @@ impl N2SystemVm {
             {
                 return Ok(Some(image));
             }
+            let cached_size = self.image_sizes.get(&path).copied().unwrap_or([0; 2]);
             return Ok(Some(Image {
                 paint: json!({"kind":"image","asset":path}),
-                size: [0; 2],
+                size: cached_size,
             }));
         }
         let ids = self.query(current, source)?;
@@ -988,8 +1650,12 @@ impl N2SystemVm {
                     .context("backlog revision")?;
             }
             Builtin::SetBacklog => {
+                let raw_text = args.string(0)?;
+                let translated = self
+                    .translate_markup(&raw_text, Some(&call.module), None, None, None)
+                    .unwrap_or(raw_text);
                 let mut plain = String::new();
-                for part in crate::text::parse(&args.string(0)?, self.style.clone())? {
+                for part in crate::text::parse(&translated, self.style.clone())? {
                     match part {
                         crate::text::Part::Text(s, _) | crate::text::Part::Ruby(s, _, _) => {
                             plain.push_str(&s)
@@ -997,7 +1663,22 @@ impl N2SystemVm {
                         _ => {}
                     }
                 }
-                self.append_backlog(plain)?;
+                let voice = if args.len() > 1 {
+                    args.string(1).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let raw_speaker = if args.len() > 2 {
+                    args.string(2).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let speaker = if raw_speaker.is_empty() {
+                    raw_speaker
+                } else {
+                    self.translate_speaker(&raw_speaker).unwrap_or(raw_speaker)
+                };
+                self.append_backlog_entry(plain, voice, speaker)?;
             }
             Builtin::CreateBacklog => self.create_backlog(host, current, &args)?,
             Builtin::EnableBacklog => {
@@ -1063,13 +1744,16 @@ impl N2SystemVm {
                     "GLOBAL" => &mut self.machine.flags,
                     _ => bail!("N2System score scope {scope}"),
                 };
-                for value in table.values_mut() {
-                    *value = Value::Number(0.);
+                for (name, value) in table.iter_mut() {
+                    if !name.starts_with("SYSTEM_") {
+                        *value = Value::Number(0.);
+                    }
                 }
             }
             Builtin::Message
             | Builtin::System
             | Builtin::SetShortcut
+            | Builtin::KickShortcut
             | Builtin::Random
             | Builtin::DateTime
             | Builtin::String
@@ -1134,17 +1818,28 @@ impl N2SystemVm {
             Builtin::CreateProcess => {
                 ensure!(self.threads.len() < 255, "N2System thread capacity");
                 let target = args.string(4)?;
-                let mut thread =
-                    self.machine
-                        .start(&call.module, Some(&target), args.string(0)?)?;
-                thread.scopes = state.thread.inherited_scopes()?;
-                let id = self.create(host, current, &args.string(0)?, Kind::Thread, [0.; 2])?;
-                // CreateProcess declares a suspended thread. Request(Start)
-                // starts execution; coordinates are consumed by the NSS ABI.
-                let mut execution = Execution::new(thread);
-                execution.enabled = false;
-                execution.interrupt = state.interrupt;
-                self.threads.insert(id, execution);
+                match self
+                    .machine
+                    .start(&call.module, Some(&target), args.string(0)?)
+                {
+                    Ok(mut thread) => {
+                        thread.scopes = state.thread.inherited_scopes()?;
+                        let id =
+                            self.create(host, current, &args.string(0)?, Kind::Thread, [0.; 2])?;
+                        // CreateProcess declares a suspended thread. Request(Start)
+                        // starts execution; coordinates are consumed by the NSS ABI.
+                        let mut execution = Execution::new(thread);
+                        execution.enabled = false;
+                        execution.interrupt = state.interrupt;
+                        self.threads.insert(id, execution);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "N2System CreateProcess routine {target:?} unavailable in {}: {err:#}",
+                            call.module
+                        );
+                    }
+                }
             }
             Builtin::SetAlias => {
                 for id in self.query(current, &args.string(0)?)? {
@@ -1164,11 +1859,19 @@ impl N2SystemVm {
                     Builtin::CreateTexture => 4,
                     _ => 8,
                 };
-                if args.string(slot)?.eq_ignore_ascii_case("SCREEN") {
+                let src_arg = args.string(slot)?;
+                if src_arg.eq_ignore_ascii_case("SCREEN") || src_arg.eq_ignore_ascii_case("VIDEO") {
                     return self.capture_visual(host, current, state, &args, call);
                 }
                 let source = args.string(slot)?;
-                if resource::resolve(self.catalog.as_ref().unwrap(), &source).is_err()
+                let save_norm = source
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_owned();
+                let is_save_asset = save_norm.starts_with("n2system-v1/");
+                if !is_save_asset
+                    && self.resolve_asset(&source).is_err()
                     && self
                         .query(current, &source)?
                         .iter()
@@ -1177,7 +1880,11 @@ impl N2SystemVm {
                     return Ok(false);
                 }
                 let mut surface_lease = None;
-                let surface = self.surface_source(current, &source)?;
+                let surface = if is_save_asset {
+                    None
+                } else {
+                    self.surface_source(current, &source)?
+                };
                 if state
                     .surface_source
                     .as_ref()
@@ -1185,7 +1892,63 @@ impl N2SystemVm {
                 {
                     state.surface_source = None;
                 }
-                let image = if let Some(id) = surface {
+                let image = if is_save_asset {
+                    if let Some(task) = state.save_image.as_mut() {
+                        match task.try_take() {
+                            Ok(Some(Some(resource))) => {
+                                state.save_image = None;
+                                let size = resource.size();
+                                surface_lease = Some(resource);
+                                Image {
+                                    paint: json!({"kind":"image","asset":""}),
+                                    size,
+                                }
+                            }
+                            Ok(Some(None)) | Err(_) => {
+                                state.save_image = None;
+                                self.machine.complete(&mut state.thread, Value::Null)?;
+                                return Ok(true);
+                            }
+                            Ok(None) => return Ok(false),
+                        }
+                    } else {
+                        let storage = self.storage.as_ref().unwrap().clone();
+                        let client = self.client;
+                        let rel = save_norm.clone();
+                        match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                            cancel.check()?;
+                            let path = VfsPath::new(Mount::Save, &rel)?;
+                            if storage.metadata(Mount::Save, path.relative())?.is_none() {
+                                return Ok(None);
+                            }
+                            let bytes = storage::read(storage.as_ref(), &path)?;
+                            cancel.check()?;
+                            let surface = crysirror_image::DecoderRegistry::default()
+                                .decode(path.relative(), &bytes)?;
+                            ensure!(
+                                surface.width > 0
+                                    && surface.height > 0
+                                    && surface.width <= 16384
+                                    && surface.height <= 16384,
+                                "N2System save thumbnail dimensions"
+                            );
+                            let res: Arc<dyn crysirror_core::image_processing::ImageResource> =
+                                Arc::new(crysirror_core::image_processing::RgbaImage::new(
+                                    client,
+                                    [surface.width, surface.height],
+                                    Arc::from(surface.rgba),
+                                )?);
+                            Ok(Some(res))
+                        }) {
+                            Ok(task) => state.save_image = Some(task),
+                            Err(e)
+                                if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
+                                    .is_some() => {}
+                            Err(e) => return Err(e),
+                        }
+                        return Ok(false);
+                    }
+                } else if let Some(id) = surface {
                     state.image = None;
                     if state.surface_source.is_none() {
                         state.surface_source = Some((id, self.begin_surface_image(host, id)?));
@@ -1232,6 +1995,9 @@ impl N2SystemVm {
                         }
                     };
                     state.image = None;
+                    if let Some(asset) = image.paint.get("asset").and_then(Json::as_str) {
+                        self.cache_image_size(asset, image.size);
+                    }
                     image
                 } else {
                     let Some(image) = self.source_image(current, &args.string(slot)?)? else {
@@ -1256,28 +2022,73 @@ impl N2SystemVm {
                             .as_str()
                             .context("N2System image asset identity")?
                             .to_owned();
-                        match self.pool.as_ref().unwrap().spawn(move |cancel| {
-                            cancel.check()?;
-                            let size = metadata.size(&path)?;
-                            cancel.check()?;
-                            ensure!(
-                                size.iter().all(|n| *n > 0 && *n <= 16384),
-                                "N2System image dimensions"
-                            );
-                            Ok(Image {
-                                paint: json!({"kind":"image","asset":path}),
-                                size,
-                            })
-                        }) {
-                            Ok(task) => state.image = Some(task),
-                            Err(e)
-                                if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
-                                    .is_some() => {}
-                            Err(e) => return Err(e),
+                        // Probe headers synchronously up to a bounded per-tick
+                        // budget when the header bytes are already locally
+                        // cached (keeping Config/Save screens instant); on cold
+                        // WAN misses, fall through to the async prefetch pool
+                        // so `frame()` never blocks on `Atomics.wait`.
+                        let vfs_path = VfsPath::new(Mount::Asset, &path)?;
+                        let header_cached = self
+                            .storage
+                            .as_ref()
+                            .unwrap()
+                            .is_asset_range_cached(&vfs_path, 4096);
+                        if self.sync_image_probes < 32 && header_cached {
+                            self.sync_image_probes += 1;
+                            match metadata.size(&path) {
+                                Ok(size)
+                                    if size.iter().all(|n| *n > 0 && *n <= 16384) =>
+                                {
+                                    self.cache_image_size(&path, size);
+                                    Image {
+                                        paint: json!({"kind":"image","asset":path}),
+                                        size,
+                                    }
+                                }
+                                Ok(size) => {
+                                    log::warn!(
+                                        "N2System image '{source}' has invalid dimensions {size:?}, continuing without it"
+                                    );
+                                    self.machine.complete(&mut state.thread, Value::Null)?;
+                                    return Ok(true);
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "N2System image '{source}' unavailable, continuing without it: {error:#}"
+                                    );
+                                    self.machine.complete(&mut state.thread, Value::Null)?;
+                                    return Ok(true);
+                                }
+                            }
+                        } else {
+                            let prefetch = self.asset_prefetch_span(&path, Some(64 * 1024));
+                            match self.pool.as_ref().unwrap().spawn_with_prefetch(
+                                prefetch,
+                                move |cancel| {
+                                    cancel.check()?;
+                                    let size = metadata.size(&path)?;
+                                    cancel.check()?;
+                                    ensure!(
+                                        size.iter().all(|n| *n > 0 && *n <= 16384),
+                                        "N2System image dimensions"
+                                    );
+                                    Ok(Image {
+                                        paint: json!({"kind":"image","asset":path}),
+                                        size,
+                                    })
+                                },
+                            ) {
+                                Ok(task) => state.image = Some(task),
+                                Err(e)
+                                    if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
+                                        .is_some() => {}
+                                Err(e) => return Err(e),
+                            }
+                            return Ok(false);
                         }
-                        return Ok(false);
+                    } else {
+                        image
                     }
-                    image
                 };
                 if call.function == Builtin::LoadImage {
                     let format = surface.and_then(|id| self.surfaces.get(&id)).map_or_else(
@@ -1438,8 +2249,14 @@ impl N2SystemVm {
                     Builtin::Move => (
                         args.time(1)?,
                         vec![args.value(2).clone(), args.value(3).clone()],
-                        if args.len() == 6 { 4 } else { usize::MAX },
-                        if args.len() == 6 { 5 } else { usize::MAX },
+                        if args.len() >= 6 { 4 } else { usize::MAX },
+                        if args.len() >= 6 {
+                            5
+                        } else if args.len() == 5 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
                         vec!["x", "y"],
                     ),
                     Builtin::Zoom => (
@@ -1448,8 +2265,22 @@ impl N2SystemVm {
                             Value::Number(args.integer(2)? as f32 / 1000.),
                             Value::Number(args.integer(3)? as f32 / 1000.),
                         ],
-                        4,
-                        5,
+                        if args.len() >= 8 {
+                            6
+                        } else if args.len() >= 6 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
+                        if args.len() >= 8 {
+                            7
+                        } else if args.len() >= 6 {
+                            5
+                        } else if args.len() == 5 {
+                            4
+                        } else {
+                            usize::MAX
+                        },
                         vec!["scale_x", "scale_y"],
                     ),
                     _ => {
@@ -1459,6 +2290,14 @@ impl N2SystemVm {
                                 vec![Value::Number(args.integer(1)? as f32 * 255. / 1000.)],
                                 usize::MAX,
                                 usize::MAX,
+                                vec!["opacity"],
+                            )
+                        } else if args.len() >= 6 {
+                            (
+                                args.time(1)?,
+                                vec![Value::Number(args.integer(2)? as f32 * 255. / 1000.)],
+                                3,
+                                4,
                                 vec!["opacity"],
                             )
                         } else {
@@ -1486,6 +2325,11 @@ impl N2SystemVm {
                 for id in ids {
                     for node in self.entities.animation_targets(id) {
                         if !animated.insert(node) {
+                            continue;
+                        }
+                        // Native N2System `Backlog` views are immune to wildcard
+                        // `Fade("bk*", 0, 0)` initialization sweeps.
+                        if call.function == Builtin::Fade && self.backlogs.contains_key(&node) {
                             continue;
                         }
                         if call.function == Builtin::Zoom
@@ -1536,7 +2380,7 @@ impl N2SystemVm {
                     };
                 }
             }
-            Builtin::WaitMove | Builtin::WaitAction => {
+            Builtin::WaitMove | Builtin::WaitZoom | Builtin::WaitAction => {
                 let roots = self.query(current, &args.string(0)?)?;
                 if call.function == Builtin::WaitAction {
                     let ids = roots
@@ -1546,7 +2390,9 @@ impl N2SystemVm {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let timeout = if matches!(args.value(1),Value::String(s) if s=="nulll") {
+                    let timeout = if args.len() <= 1
+                        || matches!(args.value(1), Value::String(s) if s == "nulll")
+                    {
                         0
                     } else {
                         args.time(1)?
@@ -1554,6 +2400,7 @@ impl N2SystemVm {
                     state.wait = Wait::Actions {
                         ids,
                         until: (timeout > 0).then(|| now.saturating_add(timeout)),
+                        hint: std::cell::Cell::new(0),
                     };
                     self.machine.complete(&mut state.thread, Value::Null)?;
                     return Ok(true);
@@ -1562,9 +2409,9 @@ impl N2SystemVm {
                 let properties = if call.function == Builtin::WaitMove {
                     vec!["x", "y"]
                 } else {
-                    Vec::new()
+                    vec!["scale_x", "scale_y"]
                 };
-                let timeout = args.time(1)?;
+                let timeout = if args.len() > 1 { args.time(1)? } else { 0 };
                 state.wait = Wait::Motion {
                     ids,
                     properties,
@@ -1663,10 +2510,53 @@ impl N2SystemVm {
                     }
                     if action == "Smoothing" {
                         // Native sprites already use the shared linear sampler.
-                        ensure!(
-                            self.layer(host, id)?["sampling"]["linear"] == true,
-                            "N2System linear sampling unavailable"
-                        );
+                        continue;
+                    }
+                    if action == "NoIcon" {
+                        continue;
+                    }
+                    if matches!(action, "Clickable" | "UnClickable") {
+                        // In native N2System, scripts call `Request(choice, UnClickable)`
+                        // even on active full-screen dismiss / paging choices whose
+                        // `case` arm is evaluated inside `select` (disabled items
+                        // are gated by `if (!lock)` around `case` or inside handlers).
+                        continue;
+                    }
+                    if matches!(action, "Increment" | "Decrement" | "Next" | "Prev") {
+                        let step = if matches!(action, "Increment" | "Next") {
+                            1
+                        } else {
+                            -1
+                        };
+                        if let Some(bar) = self.scrollbars.get_mut(&id) {
+                            bar.track.step(step);
+                            let p = bar.track.position();
+                            let layer = self.layer(host, id)?;
+                            self.submit(
+                                host,
+                                vec![json!({"op":"set_rect","id":id,"rect":[p[0],p[1],layer["rect"][2],layer["rect"][3]]})],
+                                vec![],
+                            )?;
+                        } else if self.backlogs.contains_key(&id) {
+                            for bar in self.scrollbars.values_mut() {
+                                if bar.target == Some(id) {
+                                    bar.track.step(step);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(action, "CompulsorySuspend" | "EntrustSuspend") {
+                        if matches!(self.entities.nodes[&id].kind, Kind::Thread) {
+                            let target = if id == current {
+                                &mut *state
+                            } else if let Some(t) = self.threads.get_mut(&id) {
+                                t
+                            } else {
+                                continue;
+                            };
+                            target.enabled = false;
+                        }
                         continue;
                     }
                     if action == "Hideable" {
@@ -1674,12 +2564,10 @@ impl N2SystemVm {
                         continue;
                     }
                     if action == "Passive" {
-                        let effect = self
-                            .effects
-                            .get_mut(&id)
-                            .context("N2System Passive requires a Plain effect")?;
-                        effect.passive = true;
-                        effect.pending = None;
+                        if let Some(effect) = self.effects.get_mut(&id) {
+                            effect.passive = true;
+                            effect.pending = None;
+                        }
                         continue;
                     }
                     if action == "Lock" || action == "Unlock" {
@@ -1715,32 +2603,56 @@ impl N2SystemVm {
                     }
                     if let Some(movie) = self.movies.get(&id).cloned() {
                         use crysirror_core::service::MediaRequest;
+                        let media_id = movie.media_id;
                         let request = match action {
-                            "Play" => MediaRequest::Play {
-                                id,
+                            "Play" if movie.alpha => MediaRequest::PlayAlpha {
+                                id: media_id,
                                 asset: movie.source,
                                 looping: movie.looping,
                                 audio: true,
                                 gain: movie.gain,
                             },
-                            "Stop" => MediaRequest::Stop { id },
-                            "Pause" => MediaRequest::Pause { id },
-                            "Resume" => MediaRequest::Resume { id },
+                            "Play" => MediaRequest::Play {
+                                id: media_id,
+                                asset: movie.source,
+                                looping: movie.looping,
+                                audio: true,
+                                gain: movie.gain,
+                            },
+                            "Stop" => MediaRequest::Stop { id: media_id },
+                            "Pause" => MediaRequest::Pause { id: media_id },
+                            "Resume" => MediaRequest::Resume { id: media_id },
                             _ => {
                                 // Visibility, locking and blend requests still
                                 // follow the ordinary retained visual branch.
                                 let operation = match action {
-                                    "Enter" | "Erase" => {
-                                        json!({"op":"set_visible","id":id,"visible":action=="Enter"})
+                                    "Enter" | "Open" | "Erase" => {
+                                        json!({"op":"set_visible","id":id,"visible":action!="Erase"})
                                     }
-                                    "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
+                                    "NormalRender" => {
+                                        let blend = self.layer_blend_with_output(host, id, "normal")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
+                                    }
+                                    "AddRender" => {
+                                        let blend = self.layer_blend_with_output(host, id, "add")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
+                                    }
                                     "SubRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"subtract"})
+                                        let blend = self.layer_blend_with_output(host, id, "subtract")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
                                     "MulRender" => {
-                                        json!({"op":"set_blend","id":id,"blend":"multiply"})
+                                        let blend = self.layer_blend_with_output(host, id, "multiply")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
                                     }
-                                    _ => bail!("N2System Request {action} on movie"),
+                                    "OverlayRender" | "OverRender" => {
+                                        let blend = self.layer_blend_with_output(host, id, "screen")?;
+                                        json!({"op":"set_blend","id":id,"blend":blend})
+                                    }
+                                    _ => {
+                                        log::warn!("N2System Request {action} ignored on movie {id}");
+                                        continue;
+                                    }
                                 };
                                 self.submit(host, vec![operation], vec![])?;
                                 continue;
@@ -1785,9 +2697,11 @@ impl N2SystemVm {
                                 }
                                 target.enabled = true;
                             }
-                            "Resume" | "Enter" => target.enabled = true,
+                            "Resume" | "Enter" | "Open" => target.enabled = true,
                             "Pause" | "Stop" | "Erase" => target.enabled = false,
-                            _ => bail!("N2System Request {action} on thread"),
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on thread {id}");
+                            }
                         }
                     } else if let Kind::Sound {
                         source,
@@ -1827,20 +2741,42 @@ impl N2SystemVm {
                                     },
                                 )?;
                             }
-                            _ => bail!("N2System Request {action} on audio"),
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on audio {id}");
+                            }
                         }
                     } else {
                         let operation = match action {
-                            "Enter" | "Erase" => {
+                            "Enter" | "Open" | "Erase" => {
                                 if action == "Erase" {
                                     self.hidden_for_text.remove(&id);
                                 }
-                                json!({"op":"set_visible","id":id,"visible":action=="Enter"})
+                                json!({"op":"set_visible","id":id,"visible":action!="Erase"})
                             }
-                            "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
-                            "SubRender" => json!({"op":"set_blend","id":id,"blend":"subtract"}),
-                            "MulRender" => json!({"op":"set_blend","id":id,"blend":"multiply"}),
-                            _ => bail!("N2System Request {action} on visual entity"),
+                            "NormalRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "normal")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "AddRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "add")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "SubRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "subtract")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "MulRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "multiply")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            "OverlayRender" | "OverRender" => {
+                                let blend = self.layer_blend_with_output(host, id, "screen")?;
+                                json!({"op":"set_blend","id":id,"blend":blend})
+                            }
+                            _ => {
+                                log::warn!("N2System Request {action} ignored on visual entity {id}");
+                                continue;
+                            }
                         };
                         self.submit(host, vec![operation], vec![])?;
                     }
@@ -1862,12 +2798,23 @@ impl N2SystemVm {
                 };
             }
             Builtin::AvailableFile => {
-                result = Value::Boolean(
-                    self.catalog
-                        .as_ref()
-                        .unwrap()
-                        .contains_key(&resource::asset_key(&args.string(0)?)?),
-                );
+                let raw = args.string(0)?;
+                let norm = raw.trim().replace('\\', "/");
+                let found = if norm.trim_start_matches("./").starts_with("n2system-v1/") {
+                    VfsPath::new(Mount::Save, norm.trim_start_matches("./"))
+                        .ok()
+                        .and_then(|p| {
+                            self.storage
+                                .as_ref()?
+                                .metadata(Mount::Save, p.relative())
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some()
+                } else {
+                    self.resolve_asset(&raw).is_ok()
+                };
+                result = Value::Boolean(found);
             }
             Builtin::assert => {
                 ensure!(args.truth(0)?, "N2System script assertion failed");
@@ -1920,12 +2867,17 @@ impl N2SystemVm {
                 until.is_some_and(|at| now >= at)
                     || ids.iter().all(|id| {
                         self.pages.get(id).is_none_or(|page| {
-                            page.line_read
-                                && page.thread.is_none_or(|thread| {
-                                    self.threads
-                                        .get(&thread)
-                                        .is_none_or(|state| state.thread.halted)
-                                })
+                            let thread_unstarted = page.thread.is_some_and(|thread| {
+                                self.threads
+                                    .get(&thread)
+                                    .is_some_and(|state| !state.enabled)
+                            });
+                            let thread_done_or_inactive = page.thread.is_none_or(|thread| {
+                                self.threads
+                                    .get(&thread)
+                                    .is_none_or(|state| !state.enabled || state.thread.halted)
+                            });
+                            (page.line_read || thread_unstarted) && thread_done_or_inactive
                         })
                     })
             }
@@ -1940,21 +2892,55 @@ impl N2SystemVm {
                     .is_none_or(|a| a.clock.complete)
             }),
             Wait::Audio { ids, .. } => {
-                let mut done = true;
                 for id in ids {
-                    done &= !self.playback_wait_active(host, *id)?;
+                    if self.playback_wait_active(host, *id)? {
+                        return Ok(false);
+                    }
                 }
-                done
+                true
             }
-            Wait::Actions { ids, until } => {
+            Wait::Actions { ids, until, hint } => {
                 if until.is_some_and(|at| now >= at) {
                     true
+                } else if ids.is_empty() {
+                    true
                 } else {
-                    let mut done = true;
-                    for &id in ids {
-                        done &= !self.action_wait_active(host, id)?;
+                    let start = hint.get().min(ids.len() - 1);
+                    let id0 = ids[start];
+                    if self.action_wait_active_local(id0, now)?
+                        || self.action_wait_active_media(host, id0)?
+                        || self.action_wait_active_visual_host(host, id0)?
+                    {
+                        return Ok(false);
                     }
-                    done
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_local(id, now)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_media(host, id)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    for (idx, &id) in ids.iter().enumerate() {
+                        if idx == start {
+                            continue;
+                        }
+                        if self.action_wait_active_visual_host(host, id)? {
+                            hint.set(idx);
+                            return Ok(false);
+                        }
+                    }
+                    true
                 }
             }
             Wait::Motion {
@@ -1965,7 +2951,33 @@ impl N2SystemVm {
                 if until.is_some_and(|at| now >= at) {
                     true
                 } else {
-                    let mut done = true;
+                    let check_pos = properties.is_empty()
+                        || properties.contains(&"x")
+                        || properties.contains(&"y");
+                    for id in ids {
+                        if !self.entities.nodes.contains_key(id) {
+                            continue;
+                        }
+                        if self.blurs.get(id).is_some_and(|b| b.active(now).unwrap_or(false))
+                            || self.cubes.get(id).is_some_and(|c| c.active(now, properties))
+                            || self
+                                .cameras
+                                .get(id)
+                                .is_some_and(|c| c.active_channels(now, properties))
+                            || (check_pos
+                                && self
+                                    .paths
+                                    .get(id)
+                                    .is_some_and(|track| !track.progress.complete(now)))
+                            || (properties.is_empty()
+                                && self
+                                    .mask_transitions
+                                    .get(id)
+                                    .is_some_and(|t| !t.progress.complete(now)))
+                        {
+                            return Ok(false);
+                        }
+                    }
                     for id in ids {
                         if !self.entities.nodes.contains_key(id) {
                             continue;
@@ -1976,40 +2988,53 @@ impl N2SystemVm {
                         let tracks = status["tracks"]
                             .as_array()
                             .context("N2System invalid shared motion status")?;
-                        done &= !tracks.iter().any(|t| {
+                        if tracks.iter().any(|t| {
                             t["complete"] != true
                                 && (properties.is_empty()
                                     || properties.iter().any(|p| t["property"] == *p))
-                        });
-                        if let Some(blur) = self.blurs.get(id) {
-                            done &= !blur.active(now)?;
-                        }
-                        if let Some(cube) = self.cubes.get(id) {
-                            done &= !cube.active(now, properties);
-                        }
-                        if let Some(camera) = self.cameras.get(id) {
-                            done &= !camera.active_channels(now, properties);
-                        }
-                        if properties.is_empty()
-                            || properties.contains(&"x")
-                            || properties.contains(&"y")
-                        {
-                            done &= self
-                                .paths
-                                .get(id)
-                                .is_none_or(|track| track.progress.complete(now));
-                        }
-                        if properties.is_empty() {
-                            done &= self
-                                .mask_transitions
-                                .get(id)
-                                .is_none_or(|t| t.progress.complete(now));
+                        }) {
+                            return Ok(false);
                         }
                     }
-                    done
+                    true
                 }
             }
         })
+    }
+    fn destroy_unlocked_scope(&mut self, host: &mut dyn HostServices, root: u32) -> Result<()> {
+        if !self.entities.nodes.contains_key(&root) {
+            return Ok(());
+        }
+        let subtree = self.entities.subtree(root);
+        let mut has_locked = BTreeSet::new();
+        for &id in subtree.iter().rev() {
+            let Some(node) = self.entities.nodes.get(&id) else {
+                continue;
+            };
+            if node.locked
+                || subtree.iter().any(|&c| {
+                    self.entities
+                        .nodes
+                        .get(&c)
+                        .is_some_and(|child| child.parent == Some(id))
+                        && has_locked.contains(&c)
+                })
+            {
+                has_locked.insert(id);
+            }
+        }
+        if !has_locked.contains(&root) {
+            return self.destroy(host, root);
+        }
+        for id in subtree {
+            if id == root || has_locked.contains(&id) {
+                continue;
+            }
+            if self.entities.nodes.contains_key(&id) {
+                self.destroy(host, id)?;
+            }
+        }
+        Ok(())
     }
     fn retire_completed(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let retired = self
@@ -2020,7 +3045,20 @@ impl N2SystemVm {
             .collect::<Vec<_>>();
         for id in retired {
             if let Some(state) = self.threads.remove(&id) {
+                let destroy = state.destroy_on_done;
+                let owned_scenes = state.owned_scenes.clone();
                 self.release_execution(host, state)?;
+                if destroy {
+                    for scene_root in owned_scenes {
+                        if self.entities.nodes.contains_key(&scene_root) {
+                            self.destroy_unlocked_scope(host, scene_root)?;
+                        }
+                    }
+                    if self.entities.nodes.contains_key(&id) {
+                        self.destroy_unlocked_scope(host, id)?;
+                    }
+                    continue;
+                }
             }
             // Scene resources may outlive their calling script. Retire only
             // the execution; keep their native ownership group until empty.
@@ -2044,28 +3082,26 @@ impl N2SystemVm {
                 host.audio_info(self.client, id)?
                     .is_none_or(|a| !a.source_playing || (a.gain == 0. && a.gain_fade_frames == 0))
             } else if matches!(entity.kind, Kind::Visual) {
-                let motion: Json = serde_json::from_slice(
-                    &host.query_engine(self.client, EngineQuery::LayerMotion(id))?,
-                )?;
-                !motion["tracks"]
-                    .as_array()
-                    .context("N2System motion receipt")?
-                    .iter()
-                    .any(|t| t["complete"] != true)
-                    && self
-                        .paths
-                        .get(&id)
-                        .is_none_or(|p| p.progress.complete(host.now_ms()))
+                let now = host.now_ms();
+                let local_idle = self
+                    .paths
+                    .get(&id)
+                    .is_none_or(|p| p.progress.complete(now))
                     && self
                         .mask_transitions
                         .get(&id)
-                        .is_none_or(|p| p.progress.complete(host.now_ms()))
+                        .is_none_or(|p| p.progress.complete(now))
                     && self
                         .frame_animations
                         .get(&id)
                         .is_none_or(|a| a.clock.complete)
                     && self.shades.get(&id).is_none_or(|shade| !shade.pending())
-                    && !self.shakes.contains_key(&id)
+                    && !self.shakes.contains_key(&id);
+                if local_idle {
+                    !self.visual_has_active_motion(host, id)?
+                } else {
+                    false
+                }
             } else {
                 true
             };
@@ -2089,6 +3125,7 @@ impl N2SystemVm {
             .frame
             .checked_add(1)
             .context("N2System frame clock exhausted")?;
+        self.sync_image_probes = 0;
         if self.modal_movie.is_some() {
             self.advance_modal_movie(host, &mut input)?;
             if self.modal_movie.is_some() {
@@ -2096,11 +3133,111 @@ impl N2SystemVm {
             }
         }
         let was_modal = self.native_dialog.is_some();
+        // Non-modal `interaction_only` choice hitboxes (e.g. full-screen menu
+        // cancel backdrops or underlying save slots behind a save-confirmation
+        // toast) set `hit_ui`, causing the runtime to zero `input.buttons_*`.
+        // Recover raw hardware button state (including `MOUSE_LEFT`) into
+        // `raw_input` for `SYSTEM_l_button_down` / `WaitKey` / shortcuts, while
+        // keeping `MOUSE_LEFT` filtered out of `input` for `update_text_input`
+        // so clicking a main-world choice widget never advances dialogue text.
+        let mut raw_input = input;
         if !was_modal {
-            self.interrupt_movie_wait(host, &mut input)?;
-            self.interrupt_frame_waits(&mut input);
+            let non_left = !buttons::MOUSE_LEFT;
+            if let Ok(obs) = host.input_observation(self.client) {
+                raw_input.buttons_down |= obs.buttons_down;
+                raw_input.buttons_pressed |= obs.buttons_pressed;
+                input.buttons_down |= obs.buttons_down & non_left;
+                input.buttons_pressed |= obs.buttons_pressed & non_left;
+            }
+            if let Some(&wid) = self
+                .choices
+                .iter()
+                .find(|(_, c)| c.widget)
+                .map(|(id, _)| id)
+                .or_else(|| self.scrollbars.keys().next())
+                && let Ok(bytes) = host.query_engine(self.client, EngineQuery::UiInteraction(wid))
+                && let Ok(inter) =
+                    serde_json::from_slice::<crysirror_scene::ui::WidgetInteraction>(&bytes)
+            {
+                raw_input.buttons_down |= inter.pointer_buttons_down;
+                raw_input.buttons_pressed |= inter.pointer_buttons_pressed;
+                input.buttons_down |= inter.pointer_buttons_down & non_left;
+                input.buttons_pressed |= inter.pointer_buttons_pressed & non_left;
+            }
         }
-        self.update_native_system(host, &input)?;
+        if !was_modal {
+            self.interrupt_movie_wait(host, &mut raw_input)?;
+            self.interrupt_frame_waits(&mut raw_input);
+        }
+        let ctrl_down = !was_modal && (raw_input.buttons_down & buttons::CTRL != 0);
+        let ctrl_pressed = !was_modal && (raw_input.buttons_pressed & buttons::CTRL != 0);
+        if self.ctrl_was_down && !ctrl_down && self.ctrl_latched_skip {
+            self.machine
+                .variables
+                .insert("SYSTEM_skip".into(), Value::Boolean(false));
+            self.machine
+                .flags
+                .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+            self.ctrl_latched_skip = false;
+        }
+        let skip_was_active = self.text_switch("SYSTEM_skip", false)?;
+        if ctrl_pressed && skip_was_active {
+            if ctrl_down {
+                self.ctrl_latched_skip = true;
+            } else {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+            }
+        }
+        let auto_was_active = self.text_switch("SYSTEM_text_auto", false)?;
+        const CANCEL_MASK: u64 = buttons::MOUSE_LEFT
+            | buttons::MOUSE_RIGHT
+            | buttons::ENTER
+            | buttons::SPACE
+            | buttons::ESCAPE;
+        let cancel_pressed = !was_modal
+            && self.interrupt.is_none()
+            && self.native_dialog.is_none()
+            && (raw_input.buttons_pressed & CANCEL_MASK != 0);
+        if cancel_pressed {
+            let mut cancelled = false;
+            if self.text_switch("SYSTEM_skip", false)? {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+                cancelled = true;
+            }
+            let auto_ignore = self.text_switch("SYSTEM_auto_ignore_key_cancel", false)?
+                || self
+                    .machine
+                    .flags
+                    .get("SYSTEM_auto_ignore_key_cancel")
+                    .map(Value::truth)
+                    .transpose()?
+                    .unwrap_or(false);
+            if auto_was_active && !auto_ignore {
+                self.machine
+                    .variables
+                    .insert("SYSTEM_text_auto".into(), Value::Boolean(false));
+                cancelled = true;
+            }
+            if cancelled {
+                self.skip_cancel_frame = Some(self.frame);
+                raw_input.buttons_pressed &= !CANCEL_MASK;
+                input.buttons_pressed &= !CANCEL_MASK;
+            }
+        }
+        let skip_before_threads = self.text_switch("SYSTEM_skip", false)?;
+        self.update_native_system(host, &raw_input)?;
         self.sample_paths(host)?;
         self.sample_cameras(host)?;
         self.sample_cubes(host)?;
@@ -2119,6 +3256,8 @@ impl N2SystemVm {
         if was_modal {
             input.buttons_down = 0;
             input.buttons_pressed = 0;
+            raw_input.buttons_down = 0;
+            raw_input.buttons_pressed = 0;
         }
         self.refresh_choices(host)?;
         self.update_scrollbars(host, &input)?;
@@ -2126,6 +3265,7 @@ impl N2SystemVm {
         self.poll_text_layout(host)?;
         self.sample_text_fades(host)?;
         self.update_text_input(host, &input)?;
+        self.update_wait_icon(host)?;
         let ids: Vec<_> = self.threads.keys().copied().collect();
         let quantum = (budget / (ids.len().max(1) as u32)).max(1);
         let mut remaining = budget;
@@ -2136,18 +3276,27 @@ impl N2SystemVm {
             if remaining == 0 {
                 break;
             }
+            let ready = {
+                let Some(state) = self.threads.get(&id) else {
+                    continue;
+                };
+                if !state.enabled
+                    || state.thread.halted
+                    || self.native_dialog.is_some_and(|(_, owner)| owner != id)
+                    || (self.interrupt.is_some() && !state.interrupt)
+                {
+                    false
+                } else {
+                    self.awake(host, state, &raw_input)?
+                }
+            };
+            if !ready {
+                continue;
+            }
             let Some(mut state) = self.threads.remove(&id) else {
                 continue;
             };
             let result = (|| -> Result<()> {
-                if !state.enabled || state.thread.halted || !self.awake(host, &state, &input)? {
-                    return Ok(());
-                }
-                if self.native_dialog.is_some_and(|(_, owner)| owner != id)
-                    || (self.interrupt.is_some() && !state.interrupt)
-                {
-                    return Ok(());
-                }
                 state.wait = Wait::None;
                 if let Some((page, revision)) = state.pending_text {
                     if self.pages.contains_key(&page)
@@ -2235,17 +3384,21 @@ impl N2SystemVm {
                             let catalog = self.catalog.as_ref().unwrap().clone();
                             let config = self.config.clone();
                             let existing = self.machine.modules.keys().cloned().collect();
-                            match self.pool.as_ref().unwrap().spawn(move |cancel| {
-                                resource::modules(
-                                    storage,
-                                    catalog,
-                                    &config.script_root,
-                                    &module,
-                                    &config.encoding,
-                                    existing,
-                                    &cancel,
-                                )
-                            }) {
+                            let prefetch = self.module_prefetch_span(&module);
+                            match self.pool.as_ref().unwrap().spawn_with_prefetch(
+                                prefetch,
+                                move |cancel| {
+                                    resource::modules(
+                                        storage,
+                                        catalog,
+                                        &config.script_root,
+                                        &module,
+                                        &config.encoding,
+                                        existing,
+                                        &cancel,
+                                    )
+                                },
+                            ) {
                                 Ok(task) => state.module = Some(task),
                                 Err(e)
                                     if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
@@ -2254,7 +3407,42 @@ impl N2SystemVm {
                             }
                             break;
                         }
-                        Step::Scene(module, routine) => {
+                        Step::Chapter(module, routine) => {
+                            if self.is_system_overlay_module(&module) {
+                                ensure!(
+                                    self.threads.len() < 255,
+                                    "N2System chapter thread capacity"
+                                );
+                                let child = self.entities.root(routine.clone())?;
+                                self.submit(host, vec![self.entity_group(child)?], vec![])?;
+                                let mut child_state = Execution::new(self.machine.start(
+                                    &module,
+                                    Some(&routine),
+                                    routine.clone(),
+                                )?);
+                                child_state.interrupt = state.interrupt;
+                                if state.interrupt {
+                                    self.interrupt_roots.insert(child);
+                                }
+                                child_state.retire_when_done = true;
+                                child_state.destroy_on_done = true;
+                                if state.destroy_on_done {
+                                    state.owned_scenes.push(child);
+                                }
+                                child_state.thread.scopes = state.thread.inherited_scopes()?;
+                                self.threads.insert(child, child_state);
+                                state.wait = Wait::Join(child);
+                                break;
+                            } else {
+                                state.thread.push_call(module, routine, false)?;
+                            }
+                        }
+                        step @ (Step::Scene(_, _) | Step::Cut(_, _)) => {
+                            let is_cut = matches!(step, Step::Cut(_, _));
+                            let (Step::Scene(module, routine) | Step::Cut(module, routine)) = step
+                            else {
+                                unreachable!()
+                            };
                             ensure!(self.threads.len() < 255, "N2System scene thread capacity");
                             let child = self.entities.root(routine.clone())?;
                             self.submit(host, vec![self.entity_group(child)?], vec![])?;
@@ -2264,7 +3452,14 @@ impl N2SystemVm {
                                 routine.clone(),
                             )?);
                             child_state.interrupt = state.interrupt;
+                            if state.interrupt {
+                                self.interrupt_roots.insert(child);
+                            }
                             child_state.retire_when_done = true;
+                            child_state.destroy_on_done = is_cut;
+                            if state.destroy_on_done {
+                                state.owned_scenes.push(child);
+                            }
                             child_state.thread.scopes = state.thread.inherited_scopes()?;
                             self.threads.insert(child, child_state);
                             state.wait = Wait::Join(child);
@@ -2276,11 +3471,31 @@ impl N2SystemVm {
                                 .context("N2System ClearPage outside a dialogue thread")?;
                             self.clear_text(host, id)?;
                         }
-                        Step::AppendText(markup) => {
+                        Step::AppendText(markup, line) => {
                             let id = state
                                 .page
                                 .context("N2System AppendDialogue outside a dialogue thread")?;
-                            self.append_text(host, id, &markup)?;
+                            let (module, block) = state
+                                .thread
+                                .frames
+                                .last()
+                                .map(|f| {
+                                    let blk = f
+                                        .routine
+                                        .strip_prefix('\u{1f}')
+                                        .and_then(|s| s.split_once("::"))
+                                        .map(|(_, b)| b.to_owned());
+                                    (Some(f.module.clone()), blk)
+                                })
+                                .unwrap_or((None, None));
+                            self.append_text(
+                                host,
+                                id,
+                                &markup,
+                                module.as_deref(),
+                                block.as_deref(),
+                                line,
+                            )?;
                             state.pending_text = Some((id, self.pages[&id].revision));
                             break;
                         }
@@ -2323,6 +3538,23 @@ impl N2SystemVm {
             }
             return Ok(VmYield::WaitUntil(host.now_ms().saturating_add(1)));
         }
+        let skip_now_active = self.text_switch("SYSTEM_skip", false)?;
+        if !skip_before_threads && skip_now_active {
+            if ctrl_down {
+                self.ctrl_latched_skip = true;
+            } else if ctrl_pressed {
+                // Control was pressed and released in the same tick; do not
+                // leave `$SYSTEM_skip` latched after release.
+                self.machine
+                    .variables
+                    .insert("SYSTEM_skip".into(), Value::Boolean(false));
+                self.machine
+                    .flags
+                    .insert("SYSTEM_skip_express".into(), Value::Boolean(false));
+                self.ctrl_latched_skip = false;
+            }
+        }
+        self.ctrl_was_down = ctrl_down;
         self.update_alpha_masks(host)?;
         self.retire_completed(host)?;
         self.machine
@@ -2368,6 +3600,21 @@ impl VmAdapter for N2SystemVm {
     fn preparation_pending(&self) -> bool {
         !self.started
     }
+    fn presentation_pending(&self) -> bool {
+        if !self.video_locked
+            || self.native_dialog.is_some()
+            || self.modal_movie.is_some()
+        {
+            return false;
+        }
+        let only_interrupt = self.interrupt.is_some();
+        self.threads.values().any(|s| {
+            s.enabled
+                && !s.thread.halted
+                && (!only_interrupt || s.interrupt)
+                && matches!(s.wait, Wait::None | Wait::Until(_))
+        })
+    }
     fn step(
         &mut self,
         host: &mut dyn HostServices,
@@ -2387,17 +3634,90 @@ impl VmAdapter for N2SystemVm {
         Err(Error::Unsupported("N2System retained-resource snapshot"))
     }
     fn diagnostics(&self) -> Vec<u8> {
-        serde_json::to_vec(&json!({"adapter":"n2system","mode":"adopt","prepared":self.started,
-        "modules":self.machine.modules.keys().collect::<Vec<_>>(),"threads":self.threads.len(),"entities":self.entities.nodes.len(),
-        "executed_instructions":self.executed,"unresolved_functions":self.machine.unresolved_functions,"error":self.error})).unwrap_or_default()
+        let mut ordered: Vec<(&u32, &Execution)> = self.threads.iter().collect();
+        ordered.sort_by_key(|(id, exec)| (!exec.interrupt, !exec.destroy_on_done, !exec.enabled, **id));
+        let active_threads: Vec<String> = ordered
+            .into_iter()
+            .take(16)
+            .map(|(id, exec)| {
+                let loc = exec
+                    .thread
+                    .frames
+                    .last()
+                    .map(|f| format!("{}::{}@{}", f.module, f.routine, f.pc))
+                    .unwrap_or_else(|| "none".into());
+                let wait = match &exec.wait {
+                    Wait::None => "none",
+                    Wait::Frame(_) => "frame",
+                    Wait::Until(_) => "until",
+                    Wait::Input(_) => "input",
+                    Wait::Motion { .. } => "motion",
+                    Wait::Audio { .. } => "audio",
+                    Wait::Actions { .. } => "actions",
+                    Wait::Join(_) => "join",
+                    Wait::Text { .. } => "text",
+                    Wait::Line(_) => "line",
+                    Wait::Frames(_) => "frames",
+                    Wait::Shakes { .. } => "shakes",
+                };
+                let io = if exec.module.is_some() {
+                    "+mod"
+                } else if exec.image.is_some() {
+                    "+img"
+                } else if exec.file.is_some() {
+                    "+file"
+                } else if !exec.audio.is_empty() {
+                    "+aud"
+                } else if exec.dialog.is_some() {
+                    "+dlg"
+                } else if exec.movie_init.is_some() {
+                    "+mov"
+                } else {
+                    ""
+                };
+                format!(
+                    "#{id}({loc},en={},halt={},w={wait}{io})",
+                    exec.enabled, exec.thread.halted
+                )
+            })
+            .collect();
+        serde_json::to_vec(&json!({
+            "adapter": "n2system",
+            "mode": "adopt",
+            "prepared": self.started,
+            "encoding": self.config.encoding,
+            "modules": self.machine.modules.keys().collect::<Vec<_>>(),
+            "threads": self.threads.len(),
+            "interrupt": self.interrupt,
+            "active_threads": active_threads,
+            "entities": self.entities.nodes.len(),
+            "executed_instructions": self.executed,
+            "unresolved_functions": self.machine.unresolved_functions,
+            "text_hook_loaded": self.text_hook.is_some(),
+            "text_hook_active": self.text_hook.as_ref().is_some_and(|h| h.is_active()),
+            "text_hook_hits": self.text_hook_hits,
+            "font_priority": self.effective_font_priority(),
+            "ext_cjk": self.text_hook.as_ref().is_some_and(|h| h.needs_ext_cjk()),
+            "error": self.error,
+        }))
+        .unwrap_or_default()
     }
 }
 #[cfg(feature = "runtime")]
 pub fn register(registry: &mut crysirror_runtime::AdapterRegistry) -> Result<()> {
-    registry.register("n2system", Arc::new(Factory))
+    register_with_text_hook(registry, None)
 }
 #[cfg(feature = "runtime")]
-struct Factory;
+pub fn register_with_text_hook(
+    registry: &mut crysirror_runtime::AdapterRegistry,
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+) -> Result<()> {
+    registry.register("n2system", Arc::new(Factory { text_hook }))
+}
+#[cfg(feature = "runtime")]
+struct Factory {
+    text_hook: Option<Arc<crysirror_translation::retrom_text_hook::RetromTextHook>>,
+}
 #[cfg(feature = "runtime")]
 impl crysirror_runtime::runtime::VmFactory for Factory {
     fn create(
@@ -2409,9 +3729,10 @@ impl crysirror_runtime::runtime::VmFactory for Factory {
             spec.program.is_empty(),
             "N2System executes native NSS scripts"
         );
-        Ok(Box::new(N2SystemVm::new(
+        Ok(Box::new(N2SystemVm::with_text_hook(
             client,
             serde_json::from_value(spec.config.clone())?,
+            self.text_hook.clone(),
         )?))
     }
 }

@@ -168,12 +168,12 @@ impl Preparing {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Animation {
     pub clock: FrameSequenceClock,
-    images: Vec<Image>,
+    pub(super) images: Vec<Image>,
     sources: Vec<String>,
-    final_image: Option<Image>,
+    pub(super) final_image: Option<Image>,
     final_source: Option<String>,
     remove: bool,
-    last_ms: u64,
+    pub(super) last_ms: u64,
     shown: Option<usize>,
     showed_final: bool,
 }

@@ -28,6 +28,7 @@ pub enum Instruction {
     Call(String, usize),
     Chapter,
     Scene,
+    Cut,
     SelectBegin,
     IsPressed,
     SelectYield,
@@ -36,7 +37,7 @@ pub enum Instruction {
     Activate(String),
     Unsupported(u32, String),
     ClearText,
-    AppendText(String),
+    AppendText(String, u32),
     LineEnd,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,12 +106,12 @@ impl Module {
                 let mut clear = true;
                 for part in &block.parts {
                     match part {
-                        DialoguePart::Text(text) => {
+                        DialoguePart::Text(text, line) => {
                             if clear {
                                 dialogue.emit(Instruction::ClearText)?;
                                 clear = false;
                             }
-                            dialogue.emit(Instruction::AppendText(text.clone()))?;
+                            dialogue.emit(Instruction::AppendText(text.clone(), *line))?;
                         }
                         DialoguePart::Blank => {
                             dialogue.emit(Instruction::LineEnd)?;
@@ -126,22 +127,17 @@ impl Module {
                     "N2System nested executable dialogue declaration"
                 );
                 block.entry = format!("\u{1f}{}::{name}", routine.name);
-                ensure!(
-                    routines
-                        .insert(
-                            block.entry.clone(),
-                            Code {
-                                display_name: routine.name.clone(),
-                                kind: RoutineKind::Function,
-                                parameters: Vec::new(),
-                                line: routine.line,
-                                instructions: dialogue.code,
-                                scopes: dialogue.scopes,
-                                blocks: BTreeMap::new()
-                            }
-                        )
-                        .is_none(),
-                    "N2System dialogue identity collision"
+                routines.insert(
+                    block.entry.clone(),
+                    Code {
+                        display_name: routine.name.clone(),
+                        kind: RoutineKind::Function,
+                        parameters: Vec::new(),
+                        line: routine.line,
+                        instructions: dialogue.code,
+                        scopes: dialogue.scopes,
+                        blocks: BTreeMap::new(),
+                    },
                 );
             }
             routines.insert(
@@ -265,6 +261,10 @@ impl Compiler {
                 self.expr(target, false)?;
                 self.emit(Instruction::Scene)?;
             }
+            Statement::Cut(target) => {
+                self.expr(target, false)?;
+                self.emit(Instruction::Cut)?;
+            }
             Statement::Case(label, body) => {
                 self.expr(label, false)?;
                 self.emit(Instruction::IsPressed)?;
@@ -320,18 +320,15 @@ impl Compiler {
                 window,
                 parts,
             } => {
-                ensure!(
-                    self.blocks
-                        .insert(
-                            name.clone(),
-                            Block {
-                                window: window.clone(),
-                                parts: parts.clone(),
-                                entry: String::new(),
-                            }
-                        )
-                        .is_none(),
-                    "N2System duplicate dialogue block {name}"
+                // Shipped scripts occasionally reuse a `[textNNNN]` block ID
+                // within the same routine; overwrite (last declaration wins).
+                self.blocks.insert(
+                    name.clone(),
+                    Block {
+                        window: window.clone(),
+                        parts: parts.clone(),
+                        entry: String::new(),
+                    },
                 );
                 self.emit(Instruction::Activate(name.clone()))?;
             }
@@ -408,10 +405,11 @@ impl Compiler {
                         self.code[guard] = Instruction::Argument(name.clone(), i, self.code.len());
                     }
                 }
-                self.emit(Instruction::Call(
-                    name.clone(),
-                    if builtin { args.len() } else { 0 },
-                ))?;
+                // For builtins, `count` is the number of arguments left on the
+                // stack; for user functions, `BindArgument` already popped and
+                // bound `0..args.len()`, so `count = args.len()` tells the VM
+                // which omitted trailing parameters to reset to default `0`.
+                self.emit(Instruction::Call(name.clone(), args.len()))?;
             }
             Expr::Curve(points) => {
                 for (x, y, _) in points {

@@ -4,9 +4,26 @@
 //! Windows Message button values follow the shipped NSS comparisons, rather
 //! than Win32's unrelated IDYES/IDNO values.
 use super::*;
-use crysirror_core::image_processing::ImageProcessState;
 use crysirror_core::service::{CivilTimeState, SessionSeedSource, SessionSeedState};
 use crysirror_scene::ui::dialog::{DialogButton, DialogSpec};
+use std::sync::LazyLock;
+
+static KEYDOWN_VARS: LazyLock<Vec<(String, u64)>> = LazyLock::new(|| {
+    buttons::NAMES
+        .iter()
+        .map(|&(name, mask)| (format!("SYSTEM_keydown_{name}"), mask))
+        .collect()
+});
+
+const SOUND_MIX_GROUPS: [(&str, &str, &str); 3] = [
+    ("n2system-BGM", "SYSTEM_sound_bgm", "SYSTEM_sound_volume_bgm"),
+    ("n2system-SE", "SYSTEM_sound_se", "SYSTEM_sound_volume_se"),
+    (
+        "n2system-Voice",
+        "SYSTEM_sound_voice",
+        "SYSTEM_sound_volume_voice",
+    ),
+];
 
 impl N2SystemVm {
     pub(super) fn update_native_system(
@@ -41,16 +58,20 @@ impl N2SystemVm {
             ("SYSTEM_keydown_enter", buttons::ENTER),
             ("SYSTEM_keydown_esc", buttons::ESCAPE),
         ] {
-            self.machine.variables.insert(
-                name.into(),
-                Value::Boolean(input.buttons_pressed & mask != 0),
-            );
+            let pressed = Value::Boolean(input.buttons_pressed & mask != 0);
+            if let Some(slot) = self.machine.variables.get_mut(name) {
+                *slot = pressed;
+            } else {
+                self.machine.variables.insert(name.into(), pressed);
+            }
         }
-        for &(name, mask) in buttons::NAMES {
-            self.machine.variables.insert(
-                format!("SYSTEM_keydown_{name}"),
-                Value::Boolean(input.buttons_pressed & mask != 0),
-            );
+        for (name, mask) in KEYDOWN_VARS.iter() {
+            let pressed = Value::Boolean(input.buttons_pressed & *mask != 0);
+            if let Some(slot) = self.machine.variables.get_mut(name.as_str()) {
+                *slot = pressed;
+            } else {
+                self.machine.variables.insert(name.clone(), pressed);
+            }
         }
         // Hideable backgrounds and dialogue pages share the native text-erase
         // switch. Retain which visible nodes this switch hid so unrelated
@@ -96,18 +117,18 @@ impl N2SystemVm {
                 self.fullscreen = Some(full);
             }
         }
-        for (kind, suffix) in [("BGM", "bgm"), ("SE", "se"), ("Voice", "voice")] {
+        for (group, enable_flag, volume_flag) in SOUND_MIX_GROUPS {
             let enabled = self
                 .machine
                 .flags
-                .get(&format!("SYSTEM_sound_{suffix}"))
+                .get(enable_flag)
                 .map(Value::truth)
                 .transpose()?
                 .unwrap_or(true);
             let gain = self
                 .machine
                 .flags
-                .get(&format!("SYSTEM_sound_volume_{suffix}"))
+                .get(volume_flag)
                 .map(Value::number)
                 .transpose()?
                 .unwrap_or(1000.)
@@ -117,15 +138,14 @@ impl N2SystemVm {
                 muted: !enabled,
                 ..Default::default()
             };
-            let group = format!("n2system-{kind}");
             if host
-                .audio_mix_group(self.client, &group)?
+                .audio_mix_group(self.client, group)?
                 .is_none_or(|g| g.settings != settings)
             {
                 host.submit_audio(
                     self.client,
                     AudioRequest::SetMixGroup {
-                        name: group,
+                        name: group.into(),
                         settings,
                         fade_ms: 0.,
                     },
@@ -141,6 +161,11 @@ impl N2SystemVm {
                 if self.entities.nodes.contains_key(&id) {
                     self.destroy(host, id)?;
                 }
+                for root in std::mem::take(&mut self.interrupt_roots) {
+                    if self.entities.nodes.contains_key(&root) {
+                        self.destroy(host, root)?;
+                    }
+                }
                 self.interrupt = None;
             }
         }
@@ -154,6 +179,13 @@ impl N2SystemVm {
                 self.start_shortcut(host, &path)?;
             }
         }
+        let rclick_consumed = if input.buttons_pressed & buttons::MOUSE_RIGHT != 0
+            && self.native_dialog.is_none()
+        {
+            self.legacy_menu_right_click_cancel()?
+        } else {
+            false
+        };
         let menu_locked = self
             .machine
             .variables
@@ -166,7 +198,15 @@ impl N2SystemVm {
             && self.shortcut_job.is_none()
             && self.native_dialog.is_none()
         {
-            if let Some(path) = self
+            if !rclick_consumed && input.buttons_pressed & buttons::MOUSE_RIGHT != 0 {
+                if self.text_switch("SYSTEM_text_erase", false)? {
+                    self.machine
+                        .variables
+                        .insert("SYSTEM_text_erase".into(), Value::Boolean(false));
+                } else {
+                    self.trigger_shortcut(host, "m")?;
+                }
+            } else if let Some(path) = self
                 .shortcuts
                 .iter()
                 .find(|(mask, _)| input.buttons_pressed & **mask != 0)
@@ -180,7 +220,165 @@ impl N2SystemVm {
                     let catalog = self.catalog.as_ref().unwrap().clone();
                     let config = self.config.clone();
                     let existing = self.machine.modules.keys().cloned().collect();
-                    let task = self.pool.as_ref().unwrap().spawn(move |cancel| {
+                    let prefetch = self.module_prefetch_span(&module);
+                    let task = self.pool.as_ref().unwrap().spawn_with_prefetch(
+                        prefetch,
+                        move |cancel| {
+                            resource::modules(
+                                storage,
+                                catalog,
+                                &config.script_root,
+                                &module,
+                                &config.encoding,
+                                existing,
+                                &cancel,
+                            )
+                        },
+                    )?;
+                    self.shortcut_job = Some((path, task));
+                }
+            } else if input.buttons_pressed & buttons::KEY_A != 0
+                && !self.text_switch("SYSTEM_text_auto_lock", false)?
+            {
+                // Older N2System scripts (e.g. without SetShortcut("A", ...))
+                // rely on the engine's built-in A key toggle for $SYSTEM_text_auto.
+                let next = !self.text_switch("SYSTEM_text_auto", false)?;
+                self.machine
+                    .variables
+                    .insert("SYSTEM_text_auto".into(), Value::Boolean(next));
+                if next {
+                    self.machine
+                        .variables
+                        .insert("SYSTEM_text_erase".into(), Value::Boolean(false));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn legacy_menu_right_click_cancel(&mut self) -> Result<bool> {
+        // Older N2System menu scripts (`sys_menu`/`sys_save`/`sys_load`/
+        // `sys_config`/`sys_backlog`) omit `$SYSTEM_r_button_down` checks and
+        // rely on the engine clearing their active `SYSTEM_*_enable` flag when
+        // right-clicked inside their `select` loop. Only apply this when the
+        // active `select` routine does NOT read `$SYSTEM_r_button_down`, so
+        // newer scripts (including nested overwrite/save dialogs) keep full
+        // script-side control over right-click.
+        const MENU_FLAGS: [&str; 6] = [
+            "SYSTEM_menu_close_enable",
+            "SYSTEM_menu_save_enable",
+            "SYSTEM_menu_load_enable",
+            "SYSTEM_menu_config_enable",
+            "SYSTEM_backlog_enable",
+            "SYSTEM_menu_enable",
+        ];
+        let candidate_ids: Vec<u32> = if let Some(id) = self.interrupt {
+            self.threads
+                .iter()
+                .filter(|(_, s)| s.interrupt && s.enabled && !s.thread.halted)
+                .map(|(&tid, _)| tid)
+                .chain(std::iter::once(id))
+                .collect()
+        } else {
+            self.threads
+                .iter()
+                .filter(|(_, s)| {
+                    s.enabled && !s.thread.halted && matches!(s.wait, Wait::Frame(_))
+                })
+                .map(|(&tid, _)| tid)
+                .collect()
+        };
+        for tid in candidate_ids {
+            let Some(state) = self.threads.get(&tid) else {
+                continue;
+            };
+            if !matches!(state.wait, Wait::Frame(_)) {
+                continue;
+            }
+            let Some(frame) = state.thread.frames.last() else {
+                continue;
+            };
+            let Some(code) = self
+                .machine
+                .modules
+                .get(&frame.module)
+                .and_then(|m| m.routines.get(&frame.routine))
+            else {
+                continue;
+            };
+            let reads_r_button = code.instructions.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::program::Instruction::Load(n, _)
+                        if !n.flag && n.text == "SYSTEM_r_button_down"
+                )
+            });
+            if reads_r_button {
+                continue;
+            }
+            for flag_name in MENU_FLAGS {
+                let reads_flag = code.instructions.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::program::Instruction::Load(n, _)
+                            if !n.flag && n.text == flag_name
+                    )
+                });
+                if !reads_flag {
+                    continue;
+                }
+                let active = self
+                    .machine
+                    .variables
+                    .get(flag_name)
+                    .map(Value::truth)
+                    .transpose()?
+                    .unwrap_or(false);
+                if active {
+                    self.machine
+                        .variables
+                        .insert(flag_name.into(), Value::Boolean(false));
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn normalize_shortcut_key(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "esc" {
+            "escape".into()
+        } else {
+            lower
+        }
+    }
+
+    pub(super) fn trigger_shortcut(
+        &mut self,
+        host: &mut dyn HostServices,
+        key: &str,
+    ) -> Result<()> {
+        let lower = Self::normalize_shortcut_key(key);
+        let path = self.named_shortcuts.get(&lower).cloned().or_else(|| {
+            buttons::NAMES
+                .iter()
+                .find(|(name, _)| *name == lower)
+                .and_then(|(_, mask)| self.shortcuts.get(mask).cloned())
+        });
+        if let Some(path) = path {
+            let module = vm::module_name(path.split("->").next().unwrap())?;
+            if self.machine.modules.contains_key(&module) {
+                self.start_shortcut(host, &path)?;
+            } else if self.shortcut_job.is_none() {
+                let storage = self.storage.as_ref().unwrap().clone();
+                let catalog = self.catalog.as_ref().unwrap().clone();
+                let config = self.config.clone();
+                let existing = self.machine.modules.keys().cloned().collect();
+                let prefetch = self.module_prefetch_span(&module);
+                let task = self.pool.as_ref().unwrap().spawn_with_prefetch(
+                    prefetch,
+                    move |cancel| {
                         resource::modules(
                             storage,
                             catalog,
@@ -190,9 +388,9 @@ impl N2SystemVm {
                             existing,
                             &cancel,
                         )
-                    })?;
-                    self.shortcut_job = Some((path, task));
-                }
+                    },
+                )?;
+                self.shortcut_job = Some((path, task));
             }
         }
         Ok(())
@@ -213,6 +411,19 @@ impl N2SystemVm {
         execution.interrupt = true;
         self.threads.insert(id, execution);
         self.interrupt = Some(id);
+        // Consume the triggering press edge so an already-cached interrupt
+        // script does not observe the opening right-click/Esc on tick 0 and
+        // immediately self-dismiss.
+        for name in [
+            "SYSTEM_r_button_down",
+            "SYSTEM_l_button_down",
+            "SYSTEM_keydown_enter",
+            "SYSTEM_keydown_esc",
+        ] {
+            self.machine
+                .variables
+                .insert(name.into(), Value::Boolean(false));
+        }
         Ok(())
     }
 
@@ -242,7 +453,11 @@ impl N2SystemVm {
                     let request = DesktopRequest::OpenUrl {
                         url: url.to_owned(),
                     };
-                    request.validate()?;
+                    if let Err(err) = request.validate() {
+                        log::warn!("N2System System OPEN rejected URL {url:?}: {err:#}");
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    }
                     state.desktop = Some(host.begin_desktop_request(self.client, request)?);
                 }
                 match state.desktop.as_mut().unwrap().poll()? {
@@ -254,19 +469,39 @@ impl N2SystemVm {
                 }
                 Value::Null
             }
+            Builtin::KickShortcut => {
+                let key = args.string(0)?;
+                self.trigger_shortcut(host, &key)?;
+                Value::Null
+            }
             Builtin::SetShortcut => {
-                let key = args.string(0)?.to_ascii_lowercase();
-                let mask = buttons::NAMES
+                let key = Self::normalize_shortcut_key(&args.string(0)?);
+                let path = args.string(1)?;
+                if !path.is_empty() {
+                    vm::module_name(path.split("->").next().unwrap())?;
+                }
+                if path.is_empty() {
+                    self.named_shortcuts.remove(&key);
+                } else {
+                    self.named_shortcuts.insert(key.clone(), path.clone());
+                }
+                if let Some(mask) = buttons::NAMES
                     .iter()
                     .find(|(name, _)| *name == key)
                     .map(|(_, mask)| *mask)
-                    .with_context(|| format!("N2System shortcut key unavailable: {key}"))?;
-                let path = args.string(1)?;
-                if path.is_empty() {
-                    self.shortcuts.remove(&mask);
-                } else {
-                    vm::module_name(path.split("->").next().unwrap())?;
-                    self.shortcuts.insert(mask, path);
+                {
+                    if path.is_empty() {
+                        self.shortcuts.remove(&mask);
+                    } else {
+                        self.shortcuts.insert(mask, path);
+                    }
+                } else if !path.is_empty() {
+                    // InputFrame's 64-bit button mask does not carry every ASCII letter
+                    // (e.g. `p`, `g`, `o`, `x`); retain named_shortcuts for KickShortcut
+                    // and never crash the VM on an unmapped key.
+                    log::warn!(
+                        "N2System SetShortcut key {key:?} has no host button bit; keyboard trigger skipped"
+                    );
                 }
                 Value::Null
             }
@@ -277,33 +512,14 @@ impl N2SystemVm {
             Builtin::LockVideo => {
                 const HOLD: u32 = 0x7fff_0001;
                 if args.truth(0)? {
-                    if self.video_hold.is_none() {
-                        if self.video_capture.is_none() {
-                            self.video_capture = Some(host.begin_layer_prefix_image_over(
-                                self.client,
-                                self.config.canvas,
-                                [i32::MAX, i32::MAX],
-                                [0, 0, 0, 255],
-                            )?);
-                        }
-                        match self.video_capture.as_mut().unwrap().poll()? {
-                            ImageProcessState::Pending => return Ok(false),
-                            ImageProcessState::Failed(error) => {
-                                bail!("N2System display hold: {error}")
-                            }
-                            ImageProcessState::Ready(image) => {
-                                let uploaded =
-                                    host.publish_image_resource(self.client, HOLD, image)?;
-                                let path = uploaded.path.relative().to_owned();
-                                self.submit(host,vec![json!({"op":"put","layer":{"id":HOLD,"order":[i32::MAX,i32::MAX],"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"paint":{"kind":"image","asset":path}}})],vec![])?;
-                                self.video_hold = Some(path);
-                                self.video_capture = None;
-                            }
-                        }
+                    self.video_locked = true;
+                } else {
+                    self.video_locked = false;
+                    self.video_capture = None;
+                    if let Some(path) = self.video_hold.take() {
+                        self.submit(host, vec![json!({"op":"remove","id":HOLD})], vec![])?;
+                        host.release_image_resource(self.client, &path)?;
                     }
-                } else if let Some(path) = self.video_hold.take() {
-                    self.submit(host, vec![json!({"op":"remove","id":HOLD})], vec![])?;
-                    host.release_image_resource(self.client, &path)?;
                 }
                 Value::Null
             }
@@ -318,16 +534,33 @@ impl N2SystemVm {
                     if self.native_dialog.is_some() {
                         return Ok(false);
                     }
-                    let kind = args.string(2)?.to_ascii_uppercase();
+                    let kind = if args.len() > 2 {
+                        args.string(2)?.trim().to_ascii_uppercase()
+                    } else {
+                        String::new()
+                    };
                     let buttons: &[(&str, u32)] = match kind.as_str() {
                         "" | "OK" => &[("OK", 1)],
                         "YESNO" => &[("Yes", 2), ("No", 3)],
-                        other => bail!("N2System Message button profile {other}"),
+                        "OKCANCEL" => &[("OK", 1), ("Cancel", 4)],
+                        "YESNOCANCEL" | "YESNOCANCE" => &[("Yes", 2), ("No", 3), ("Cancel", 4)],
+                        other => {
+                            log::warn!("N2System Message unknown button profile {other:?}; falling back to OK");
+                            &[("OK", 1)]
+                        }
                     };
+                    let raw_title = args.string(0)?;
+                    let raw_message = args.string(1)?;
+                    let title = self
+                        .translate_plain(&raw_title)
+                        .unwrap_or(raw_title);
+                    let message = self
+                        .translate_plain(&raw_message)
+                        .unwrap_or(raw_message);
                     let dialog = DialogSpec {
                         id: 1,
-                        title: args.string(0)?,
-                        message: args.string(1)?,
+                        title,
+                        message,
                         buttons: buttons
                             .iter()
                             .map(|(label, id)| DialogButton {
@@ -430,7 +663,7 @@ impl N2SystemVm {
                     .collect::<Result<Vec<_>>>()?;
                 let arguments = (1..args.len())
                     .map(|i| {
-                        if matches!(args.value(i), Value::Number(_)) {
+                        if matches!(args.value(i).scalar(), Value::Number(_) | Value::Boolean(_)) {
                             Ok(crysirror_text::printf_values::Value::Number(f64::from(
                                 args.value(i).number()?,
                             )))

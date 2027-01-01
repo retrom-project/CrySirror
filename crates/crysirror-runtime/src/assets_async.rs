@@ -361,12 +361,13 @@ impl AsyncAssets {
             return Err(crysirror_tasks::CapacityExceeded.into());
         }
         let source = source(self.storage.get(&client).cloned())?;
+        let prefetch = source.backing_extent(&path);
         let decoders = decoders.clone();
         let name = path.clone();
         let profiler = profiler.clone();
         let image_memory = self.image_memory.clone();
         let frame = profiler.frame();
-        let job = self.io.spawn(move |cancel| {
+        let job = self.io.spawn_with_prefetch(prefetch, move |cancel| {
             let _span = profiler.span(frame, format!("asset.{kind:?}.read_prepare"));
             let bytes = source.read(&name, &cancel)?;
             match kind {
@@ -523,6 +524,14 @@ struct Source {
     cache: BTreeMap<String, Arc<[u8]>>,
 }
 impl Source {
+    fn backing_extent(&self, path: &str) -> Option<(u32, u64, u64)> {
+        let p = VfsPath::new(Mount::Asset, path).ok()?;
+        if self.cache.contains_key(p.relative()) {
+            return None;
+        }
+        let store = self.storage.as_deref().unwrap_or(self.dir.as_ref());
+        store.asset_backing_extent(&p)
+    }
     fn read(&self, path: &str, cancel: &Cancellation) -> Result<Arc<[u8]>> {
         cancel.check()?;
         let p = VfsPath::new(Mount::Asset, path)?;

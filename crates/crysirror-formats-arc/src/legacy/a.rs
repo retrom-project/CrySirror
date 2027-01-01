@@ -1,34 +1,41 @@
 // alice-soft/{ald,afa,alk,dat}, kid/lnk, will/{arc-will,arc-pulltop},
 // nitroplus/pak, fvp/bin.
 use super::*;
+#[cfg(feature = "all-formats")]
 use anyhow::bail;
 
 pub(crate) static FORMATS: &[Legacy] = &[
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "alice-soft/ald",
         probe: None,
         open: ald,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "alice-soft/afa",
         probe: Some(afa_probe),
         open: afa,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "alice-soft/alk",
         probe: Some(|s| magic(s, 0, b"ALK0")),
         open: alk,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "alice-soft/dat",
         probe: None,
         open: alice_dat,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "kid/lnk",
         probe: Some(|s| magic(s, 0, b"LNK\0")),
         open: lnk,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "will/arc-will",
         probe: Some(|s| {
@@ -39,6 +46,7 @@ pub(crate) static FORMATS: &[Legacy] = &[
         }),
         open: arc_will,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "will/arc-pulltop",
         probe: Some(pulltop_probe),
@@ -49,6 +57,7 @@ pub(crate) static FORMATS: &[Legacy] = &[
         probe: Some(nitro_probe),
         open: nitro_pak,
     },
+    #[cfg(feature = "all-formats")]
     Legacy {
         id: "fvp/bin",
         probe: None,
@@ -62,9 +71,13 @@ pub(crate) fn probe_context() -> DecodeContext {
     context
 }
 
+#[cfg(feature = "all-formats")]
+mod other {
+use super::*;
+
 /// Alice Soft ALD: 24-bit sector offsets (value << 8); the first one is the
 /// byte size of the offset table itself. A zero offset ends the list.
-fn ald(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn ald(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     crate::ald_catalog::physical_files(s, cx)?
         .into_iter()
         .map(|entry| {
@@ -76,10 +89,10 @@ fn ald(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         .collect()
 }
 
-fn afa_probe(s: &dyn AssetReader) -> Result<bool> {
+pub(super) fn afa_probe(s: &dyn AssetReader) -> Result<bool> {
     Ok(magic(s, 0, b"AFAH")? && (magic(s, 8, b"AlicArch")? || magic(s, 8, &[3, 0, 0, 0])?))
 }
-fn afa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn afa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     if magic(s, 8, &[3, 0, 0, 0])? {
         return super::afa3::rows(s, cx);
     }
@@ -135,7 +148,7 @@ fn afa_has_numbers(table: &[u8], count: usize) -> bool {
     at == table.len()
 }
 
-fn alk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn alk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     crate::alk::physical_files(s, cx)?
         .into_iter()
         .enumerate()
@@ -151,7 +164,7 @@ fn alk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
 /// Alice Soft System1-3 DAT: 256-byte sector table. Upstream also picked an
 /// extension from the archive filename (cg→vsp, dis→sco, ...); this API only
 /// sees bytes, so names keep the neutral `.dat` and callers may rename.
-fn alice_dat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn alice_dat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let size = length(s)?;
     let sectors = u64::from(u16::from_le_bytes(bytes(s, 0, 2, 2)?.try_into().unwrap()));
     ensure!(sectors >= 2, "Alice DAT header too small");
@@ -190,7 +203,7 @@ fn alice_dat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
 
 /// KID LNK: per-extension 256-byte subtractive keystream seeded by the sum of
 /// the name bytes, then optional "lnd" RLE/LZ compression.
-fn lnk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn lnk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let count = u64::from(le32(&bytes(s, 4, 4, 4)?, 0)?);
     limits(cx, count as usize)?;
     let table = index(s, cx, 16, count * 32)?;
@@ -316,7 +329,7 @@ fn lnd(input: &[u8], size: usize) -> Result<Vec<u8>> {
 
 /// Will ARC: per-extension directories with 9- or 13-byte names. Scripts
 /// (`wsc`, `scr`) are stored rotated left by two bits.
-fn arc_will(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn arc_will(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let dir_count = u64::from(le32(&bytes(s, 0, 4, 4)?, 0)?);
     ensure!(dir_count <= 100, "Bad data size");
     let table = index(s, cx, 4, dir_count * 12)?;
@@ -375,7 +388,7 @@ fn utf16z(c: &mut Cursor) -> Result<String> {
     raw.truncate(raw.len() & !1);
     utf16(&raw)
 }
-fn pulltop_probe(s: &dyn AssetReader) -> Result<bool> {
+pub(super) fn pulltop_probe(s: &dyn AssetReader) -> Result<bool> {
     // Voice banks index ~20k UTF-16 names (~1 MiB); the probe still reads
     // only the index, never entry bodies.
     let mut cx = probe_context();
@@ -384,7 +397,7 @@ fn pulltop_probe(s: &dyn AssetReader) -> Result<bool> {
     let end = rows.iter().map(|row| row.offset + row.stored).max().context("empty")?;
     Ok(end == length(s)?)
 }
-fn pulltop(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+pub(super) fn pulltop(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let h = bytes(s, 0, 8, 8)?;
     let (count, table_size) = (le32(&h, 0)? as usize, u64::from(le32(&h, 4)?));
     limits(cx, count)?;
@@ -398,6 +411,45 @@ fn pulltop(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     }
     Ok(rows)
 }
+
+/// FVP (RFVP's original engine) BIN: name offsets into a string pool that
+/// follows the 12-byte records; the pool ends at the first file's data.
+pub(super) fn fvp_bin(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
+    let count = u64::from(le32(&bytes(s, 0, 4, 4)?, 0)?);
+    limits(cx, count as usize)?;
+    let names_start = count * 12 + 8;
+    let table = index(s, cx, 8, count * 12)?;
+    let records: Vec<_> = table
+        .chunks_exact(12)
+        .map(|r| {
+            (
+                le32(r, 0).unwrap() as usize,
+                u64::from(le32(r, 4).unwrap()),
+                u64::from(le32(r, 8).unwrap()),
+            )
+        })
+        .collect();
+    let pool_end = records
+        .iter()
+        .map(|r| r.1)
+        .filter(|o| *o >= names_start)
+        .min()
+        .unwrap_or(length(s)?);
+    let pool = index(s, cx, names_start, pool_end - names_start)?;
+    records
+        .into_iter()
+        .map(|(name, offset, size)| {
+            let raw = pool
+                .get(name..)
+                .context("FVP name offset outside string pool")?;
+            ensure!(raw.contains(&0), "unterminated FVP name");
+            Ok(Row::raw(sjis(zstr(raw))?, offset, size))
+        })
+        .collect()
+}
+}
+#[cfg(feature = "all-formats")]
+use other::*;
 
 fn nitro_probe(s: &dyn AssetReader) -> Result<bool> {
     Ok(magic(s, 0, b"\x02\0\0\0")? && !nitro_pak(s, &probe_context())?.is_empty())
@@ -430,40 +482,4 @@ fn nitro_pak(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         });
     }
     Ok(rows)
-}
-
-/// FVP (RFVP's original engine) BIN: name offsets into a string pool that
-/// follows the 12-byte records; the pool ends at the first file's data.
-fn fvp_bin(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let count = u64::from(le32(&bytes(s, 0, 4, 4)?, 0)?);
-    limits(cx, count as usize)?;
-    let names_start = count * 12 + 8;
-    let table = index(s, cx, 8, count * 12)?;
-    let records: Vec<_> = table
-        .chunks_exact(12)
-        .map(|r| {
-            (
-                le32(r, 0).unwrap() as usize,
-                u64::from(le32(r, 4).unwrap()),
-                u64::from(le32(r, 8).unwrap()),
-            )
-        })
-        .collect();
-    let pool_end = records
-        .iter()
-        .map(|r| r.1)
-        .filter(|o| *o >= names_start)
-        .min()
-        .unwrap_or(length(s)?);
-    let pool = index(s, cx, names_start, pool_end - names_start)?;
-    records
-        .into_iter()
-        .map(|(name, offset, size)| {
-            let raw = pool
-                .get(name..)
-                .context("FVP name offset outside string pool")?;
-            ensure!(raw.contains(&0), "unterminated FVP name");
-            Ok(Row::raw(sjis(zstr(raw))?, offset, size))
-        })
-        .collect()
 }

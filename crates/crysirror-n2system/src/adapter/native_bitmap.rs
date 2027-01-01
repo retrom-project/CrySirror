@@ -110,7 +110,7 @@ impl N2SystemVm {
         name: &str,
     ) -> Result<Option<NativeBitmap>> {
         if name.eq_ignore_ascii_case("SCREEN") {
-            let capture = match host.begin_frame_capture(self.client) {
+            let capture = match self.begin_screen_capture(host) {
                 Ok(job) => job,
                 Err(Error::Limit("Canvas capture jobs")) => return Ok(None),
                 Err(e) => return Err(e.into()),

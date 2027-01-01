@@ -2,7 +2,7 @@
 //! Bounded asynchronous bitmap leases for native destructive operations.
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState, ImageResource};
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct BitmapFormat {
     pub origin: Option<String>,
     pub alpha: Option<bool>,
@@ -145,7 +145,10 @@ impl BitmapRead {
                 .context("N2System bitmap source")?
                 .clone();
             let images = images.clone();
-            match pool.spawn(move |cancel| {
+            let prefetch = images
+                .asset_backing_extent(&path)
+                .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+            match pool.spawn_with_prefetch(prefetch, move |cancel| {
                 cancel.check()?;
                 let size = images.size(&path)?;
                 cancel.check()?;

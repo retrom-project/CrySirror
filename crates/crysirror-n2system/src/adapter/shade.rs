@@ -5,27 +5,62 @@
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState, ImageResource};
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ShadeCp {
+    pub source_paint: Json,
+    pub resource: bool,
+    pub surface: bool,
+    pub original_alias: Option<String>,
+    pub source_uv: Option<[f32; 4]>,
+    pub crop_extent: Option<[u32; 2]>,
+    pub passes: u8,
+    pub queued: Vec<u8>,
+    pub output: Option<String>,
+}
+
 pub(super) struct Shade {
-    source_paint: Json,
-    resource: bool,
-    surface: bool,
-    surface_readback: Option<ImageJob>,
-    original_alias: Option<String>,
-    source_uv: Option<[f32; 4]>,
-    crop_extent: Option<[u32; 2]>,
-    input: Option<ImageInput>,
-    preparing: Option<Task<ImageInput>>,
-    pending: Option<(u64, ImageJob)>,
-    passes: u8,
-    generation: u64,
-    queued: std::collections::VecDeque<u8>,
-    output: Option<String>,
+    pub(super) source_paint: Json,
+    pub(super) resource: bool,
+    pub(super) surface: bool,
+    pub(super) surface_readback: Option<ImageJob>,
+    pub(super) original_alias: Option<String>,
+    pub(super) source_uv: Option<[f32; 4]>,
+    pub(super) crop_extent: Option<[u32; 2]>,
+    pub(super) input: Option<ImageInput>,
+    pub(super) preparing: Option<Task<ImageInput>>,
+    pub(super) pending: Option<(u64, bool, ImageJob)>,
+    pub(super) passes: u8,
+    pub(super) active_total: u8,
+    pub(super) active_remaining: u8,
+    pub(super) active_cropped: Option<([u32; 2], [u32; 2], [u32; 2])>,
+    pub(super) generation: u64,
+    pub(super) queued: std::collections::VecDeque<u8>,
+    pub(super) output: Option<String>,
 }
 impl Shade {
+    pub(super) fn snapshot(&self) -> ShadeCp {
+        let mut queued = Vec::with_capacity(self.queued.len() + usize::from(self.active_total > 0));
+        if self.active_total > 0 {
+            queued.push(self.active_total);
+        }
+        queued.extend(self.queued.iter().copied());
+        ShadeCp {
+            source_paint: self.source_paint.clone(),
+            resource: self.resource,
+            surface: self.surface,
+            original_alias: self.original_alias.clone(),
+            source_uv: self.source_uv,
+            crop_extent: self.crop_extent,
+            passes: self.passes,
+            queued,
+            output: self.output.clone(),
+        }
+    }
     pub(super) fn pending(&self) -> bool {
         self.surface_readback.is_some()
             || self.pending.is_some()
             || self.preparing.is_some()
+            || self.active_remaining > 0
             || !self.queued.is_empty()
     }
 }
@@ -40,25 +75,37 @@ impl N2SystemVm {
         // Even unrecognised strings are accepted: 46F860 explicitly returns 0
         // without changing the bitmap. Do not turn them into guessed strengths.
         let strength = args.value(1).string()?;
-        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&strength);
-        ensure!(
-            !errors && encoded.len() <= 4096,
-            "N2System shade strength encoding/length"
-        );
-        let hash: u32 = encoded
-            .iter()
-            .map(|&b| u32::from(if b >= 0x5a { b - 32 } else { b }))
-            .sum();
-        let passes = match hash {
-            592 | 315 => 0,
-            764 => 1,
-            376 => 2,
-            449 => 4,
-            683 => 8,
-            381 => 16,
-            769 => 24,
-            464 => 32,
-            _ => return Ok(()),
+        let normalized = strength.trim().to_ascii_uppercase();
+        let passes = match normalized.as_str() {
+            "" | "NULL" | "NONE" | "NOMORE" => 0,
+            "EXTRALIGHT" => 1,
+            "LIGHT" | "LIGHIT" => 2,
+            "SEMILIGHT" => 4,
+            "MEDIUM" | "MEIDUM" | "MIDEUM" | "MIDDLE" => 8,
+            "SEMIHEAVY" => 16,
+            "HEAVY" => 24,
+            "EXTRAHEAVY" => 32,
+            _ => {
+                let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(&strength);
+                if errors || encoded.len() > 4096 {
+                    return Ok(());
+                }
+                let hash: u32 = encoded
+                    .iter()
+                    .map(|&b| u32::from(if b >= 0x5a { b - 32 } else { b }))
+                    .sum();
+                match hash {
+                    592 | 315 => 0,
+                    764 => 1,
+                    376 => 2,
+                    449 => 4,
+                    683 => 8,
+                    381 => 16,
+                    769 => 24,
+                    464 => 32,
+                    _ => return Ok(()),
+                }
+            }
         };
         let mut targets = BTreeSet::new();
         for root in self.query(current, &args.string(0)?)? {
@@ -185,6 +232,9 @@ impl N2SystemVm {
                     preparing: None,
                     pending: None,
                     passes,
+                    active_total: 0,
+                    active_remaining: 0,
+                    active_cropped: None,
                     generation: 1,
                     queued: std::collections::VecDeque::from([passes]),
                     output: None,
@@ -227,6 +277,9 @@ impl N2SystemVm {
             .generation
             .checked_add(1)
             .context("N2System shade generation")?;
+        shade.active_total = 0;
+        shade.active_remaining = 0;
+        shade.active_cropped = None;
         shade.queued.clear();
         shade.queued.push_back(shade.passes);
         // Keep the admitted job. A changing Plain source coalesces its newest
@@ -269,55 +322,62 @@ impl N2SystemVm {
                     }
                 }
             }
-            if let Some((generation, job)) = &mut shade.pending {
+            if let Some((generation, is_final, job)) = &mut shade.pending {
                 match job.poll()? {
                     ImageProcessState::Pending => continue,
                     ImageProcessState::Failed(error) => bail!("N2System SetShade: {error}"),
                     ImageProcessState::Ready(image) => {
-                        // A new capture may supersede the job's input. It must
-                        // not be replaced with that older result for the next job.
-                        if *generation == shade.generation {
-                            shade.input = Some(ImageInput::Resource(image.clone()));
-                        }
-                        let uploaded = host.publish_image_resource(self.client, id, image)?;
-                        let path = uploaded.path.relative().to_owned();
-                        if let Some(old) = shade.output.replace(path.clone()) {
-                            release.push(old);
-                        }
-                        let mut paint = shade.source_paint.clone();
-                        if paint["kind"] == "solid" {
-                            paint = json!({"kind":"image","asset":path});
-                        } else {
-                            paint["asset"] = json!(path);
-                        }
-                        if shade.surface {
-                            let mut spec = self
-                                .surfaces
-                                .get(&id)
-                                .context("N2System shaded surface identity")?
-                                .clone();
-                            spec.initial = Some(path.clone());
-                            changes.push(json!({"op":"create_render_target","id":id,"spec":spec}));
-                            surface_updates.push((id, spec));
-                        } else if shade.resource {
-                            let Kind::Image { paint: current, .. } = &mut self
-                                .entities
-                                .nodes
-                                .get_mut(&id)
-                                .context("N2System shaded image owner missing")?
-                                .kind
-                            else {
-                                bail!("N2System shaded image changed identity");
-                            };
-                            *current = paint;
-                        } else {
-                            changes.push(json!({"op":"set_paint","id":id,"paint":paint}));
-                        }
+                        let same_gen = *generation == shade.generation;
+                        let completed_final = *is_final;
                         shade.pending = None;
+                        if same_gen {
+                            shade.input = Some(ImageInput::Resource(image.clone()));
+                            if completed_final {
+                                shade.active_total = 0;
+                                shade.active_cropped = None;
+                                let uploaded =
+                                    host.publish_image_resource(self.client, id, image)?;
+                                let path = uploaded.path.relative().to_owned();
+                                if let Some(old) = shade.output.replace(path.clone()) {
+                                    release.push(old);
+                                }
+                                let mut paint = shade.source_paint.clone();
+                                if paint["kind"] == "solid" {
+                                    paint = json!({"kind":"image","asset":path});
+                                } else {
+                                    paint["asset"] = json!(path);
+                                }
+                                if shade.surface {
+                                    let mut spec = self
+                                        .surfaces
+                                        .get(&id)
+                                        .context("N2System shaded surface identity")?
+                                        .clone();
+                                    spec.initial = Some(path.clone());
+                                    changes.push(
+                                        json!({"op":"create_render_target","id":id,"spec":spec}),
+                                    );
+                                    surface_updates.push((id, spec));
+                                } else if shade.resource {
+                                    let Kind::Image { paint: current, .. } = &mut self
+                                        .entities
+                                        .nodes
+                                        .get_mut(&id)
+                                        .context("N2System shaded image owner missing")?
+                                        .kind
+                                    else {
+                                        bail!("N2System shaded image changed identity");
+                                    };
+                                    *current = paint;
+                                } else {
+                                    changes.push(json!({"op":"set_paint","id":id,"paint":paint}));
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if shade.queued.is_empty() {
+            if shade.active_remaining == 0 && shade.queued.is_empty() {
                 continue;
             }
             if let Some(task) = &mut shade.preparing {
@@ -333,7 +393,14 @@ impl N2SystemVm {
                     .context("N2System shade source asset")?
                     .to_owned();
                 let metadata = self.images.as_ref().unwrap().clone();
-                match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                let prefetch = metadata
+                    .asset_backing_extent(&asset)
+                    .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+                match self
+                    .pool
+                    .as_ref()
+                    .unwrap()
+                    .spawn_with_prefetch(prefetch, move |cancel| {
                     cancel.check()?;
                     let size = metadata.size(&asset)?;
                     cancel.check()?;
@@ -349,10 +416,18 @@ impl N2SystemVm {
                 }
                 continue;
             }
+            let is_first = shade.active_remaining == 0;
+            let total = if is_first {
+                shade.queued.front().copied().unwrap()
+            } else {
+                shade.active_remaining
+            };
             let mut effects = Vec::new();
             let input = shade.input.as_ref().unwrap().clone();
-            let mut crop = None;
-            if let Some(extent) = shade.crop_extent {
+            let mut crop = if is_first { None } else { shade.active_cropped };
+            if is_first
+                && let Some(extent) = shade.crop_extent
+            {
                 let ImageInput::Resource(image) = &input else {
                     bail!("N2System Plain shade requires a completed capture");
                 };
@@ -370,8 +445,35 @@ impl N2SystemVm {
                     "sample":"floor","copy_alpha":true}}));
                 crop = Some((size, [x, y], extent));
             }
-            effects.push(json!({"kind":"feedback_box_blur","spec":{"passes":shade.queued.front().copied().unwrap()}}));
-            if let Some((size, [x, y], extent)) = crop {
+            // Slice heavy multi-pass feedback blurs across frames so cooperative
+            // single-threaded hosts (wasm32) stay well within frame budgets while
+            // keeping interior passes bit-exact via `skip_border_repair`.
+            const SHADE_PIXEL_PASS_BUDGET: u64 = 2_500_000;
+            let work_size = if let Some((_, _, extent)) = crop {
+                extent
+            } else {
+                match &input {
+                    ImageInput::Resource(img) => img.size(),
+                    ImageInput::Asset { size, .. } | ImageInput::Solid { size, .. } => *size,
+                    _ => [1024, 1024],
+                }
+            };
+            let pixels = u64::from(work_size[0])
+                .saturating_mul(u64::from(work_size[1]))
+                .max(1);
+            let chunk = (SHADE_PIXEL_PASS_BUDGET / pixels).clamp(1, u64::from(total)) as u8;
+            let remaining_after = total - chunk;
+            let is_final = remaining_after == 0;
+            effects.push(json!({
+                "kind": "feedback_box_blur",
+                "spec": {
+                    "passes": chunk,
+                    "skip_border_repair": !is_final
+                }
+            }));
+            if is_final
+                && let Some((size, [x, y], extent)) = crop
+            {
                 effects.push(json!({"kind":"rect_map","spec":{"output_size":size,"clear":[0,0,0,0],
                     "regions":[{"source":[0,0,extent[0],extent[1]],"destination":[x,y,extent[0],extent[1]]}],
                     "sample":"floor","copy_alpha":true}}));
@@ -383,8 +485,13 @@ impl N2SystemVm {
                 .begin_process(input, Arc::from(serde_json::to_vec(&effects)?))
             {
                 Ok(job) => {
-                    shade.queued.pop_front();
-                    shade.pending = Some((shade.generation, job));
+                    if is_first {
+                        shade.queued.pop_front();
+                        shade.active_total = total;
+                        shade.active_cropped = if is_final { None } else { crop };
+                    }
+                    shade.active_remaining = remaining_after;
+                    shade.pending = Some((shade.generation, is_final, job));
                 }
                 Err(Error::Limit("image preparation task capacity")) => {}
                 Err(error) => return Err(error.into()),

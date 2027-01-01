@@ -68,10 +68,10 @@ pub mod xor_recovery;
 pub use context::{DecodeContext, DecodeLimits, PipelineRules, PipelineSelector};
 #[cfg(feature = "full-resource")]
 pub use crypto::rsa_public_decrypt;
+#[cfg(any(feature = "full-resource", feature = "aes"))]
+pub use crypto::{aes256_cbc_decrypt, aes_cbc_decrypt};
 #[cfg(feature = "full-resource")]
-pub use crypto::{
-    aes256_cbc_decrypt, aes_cbc_decrypt, blowfish_le_decrypt, blowfish_le_encrypt,
-};
+pub use crypto::{blowfish_le_decrypt, blowfish_le_encrypt};
 pub use crypto::{md5_with_iv, rc4_crypt};
 pub use file::{DecodedFile, DependencyResolver, FileFormat, FileKind, FileRegistry};
 pub use io::{concat, read_all, read_exact_at, subrange, AssetIo};
@@ -119,6 +119,12 @@ pub trait Archive: Send + Sync {
             .find(|e| e.id == entry_id)
             .map(|e| e.metadata.clone())
             .unwrap_or_default()
+    }
+    /// Optional zero-I/O lookup of the host-managed backing extent
+    /// `(file_id, offset, stored_len)` for an archive entry (covering both
+    /// streaming and compressed entries without opening or decoding them).
+    fn entry_backing_extent(&self, _entry_id: u32) -> Option<(u32, u64, u64)> {
+        None
     }
 }
 pub trait ArchiveFormat: Send + Sync {

@@ -161,6 +161,11 @@ impl N2SystemVm {
             self.destroy(host, id)?;
         }
         self.video_capture = None;
+        self.video_locked = false;
+        self.ctrl_was_down = false;
+        self.ctrl_latched_skip = false;
+        self.skip_cancel_frame = None;
+        self.applied_stencils.clear();
         if let Some(path) = self.video_hold.take() {
             self.submit(
                 host,
@@ -169,9 +174,17 @@ impl N2SystemVm {
             )?;
             host.release_image_resource(self.client, &path)?;
         }
-        self.shortcuts.clear();
+        self.shortcuts = self.system_ini_shortcuts.clone();
+        self.named_shortcuts.clear();
+        for (&mask, path) in &self.shortcuts {
+            if let Some((name, _)) = buttons::NAMES.iter().find(|(_, m)| *m == mask) {
+                self.named_shortcuts.insert((*name).to_owned(), path.clone());
+            }
+        }
         self.shortcut_job = None;
         self.interrupt = None;
+        self.interrupt_roots.clear();
+        self.media_slots.clear();
         self.history.clear();
         self.history_newline = false;
         self.history_revision = self
@@ -184,8 +197,9 @@ impl N2SystemVm {
     pub(super) fn reboot_native_session(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let client = self.client;
         let config = self.config.clone();
+        let text_hook = self.text_hook.clone();
         // Allocate/validate the replacement before clearing the current world.
-        let fresh = Self::new(client, config)?;
+        let fresh = Self::with_text_hook(client, config, text_hook)?;
         self.clear_native_world(host)?;
         self.clear_preloaded(host)?;
         if let Some(library) = &self.fonts {

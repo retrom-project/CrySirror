@@ -28,6 +28,10 @@ use std::{
 const RESOURCE_BYTES: usize = 128 * 1024 * 1024;
 const HOST_BYTES: usize = 512 * 1024 * 1024;
 const SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Uncompressed/untransformed audio assets larger than 256 KiB stream directly
+/// from their immutable `AssetReader` instead of copying the entire track into
+/// memory up front (avoiding multi-megabyte synchronous Range reads on BGM).
+const STREAM_AUDIO_THRESHOLD: usize = 256 * 1024;
 struct Charge {
     budget: Arc<AtomicUsize>,
     bytes: usize,
@@ -74,11 +78,26 @@ impl AssetReader for Snapshot {
         Ok(n)
     }
 }
+enum AudioBacking {
+    Snapshot(Arc<Snapshot>),
+    Stream {
+        reader: Arc<dyn AssetReader>,
+        _charge: Charge,
+    },
+}
+impl AudioBacking {
+    fn reader(&self) -> Arc<dyn AssetReader> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.clone(),
+            Self::Stream { reader, .. } => reader.clone(),
+        }
+    }
+}
 /// An immutable source lease; opening a decoder belongs on a worker. Instances
 /// share encoded storage while retaining independent decoder/cursor state.
 pub struct PreparedSound {
     decode: AudioDecodePolicy,
-    snapshot: Arc<Snapshot>,
+    backing: AudioBacking,
     /// Short, repeatedly played compressed sounds share immutable PCM.
     /// Every voice and visualization query still owns its own cursor.
     short_pcm: Option<crysirror_core::service::PcmAudio>,
@@ -164,6 +183,9 @@ impl PreparedSound {
     pub fn info(&self) -> AudioResourceInfo {
         self.info
     }
+    pub fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        self.backing.reader().backing_extent()
+    }
     pub fn open(self: &Arc<Self>) -> Result<Box<dyn AudioSource>> {
         if let Some(pcm) = &self.short_pcm {
             return Ok(Box::new(Instance {
@@ -181,7 +203,7 @@ impl PreparedSound {
                 _resource: self.clone(),
             }));
         }
-        let mut inner = decoder::open_asset(self.snapshot.clone(), self.extension.as_deref())?;
+        let mut inner = decoder::open_asset(self.backing.reader(), self.extension.as_deref())?;
         inner.configure_output(self.decode);
         let inner =
             crate::channels::wrap_source(inner, self.info.source_frames.or(self.frame_limit), 1.)?;
@@ -240,6 +262,9 @@ impl AudioSource for Instance {
     }
     fn buffer_status(&self) -> Option<SourceBufferStatus> {
         self.inner.buffer_status()
+    }
+    fn read_backing_prefetch_span(&self, seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        self.inner.read_backing_prefetch_span(seek_ratio)
     }
 }
 enum Product {
@@ -373,6 +398,24 @@ impl AudioResources {
                     < 256,
             "prepared audio handle capacity exceeded"
         );
+        let prefetch = if nonblocking {
+            let streaming_candidate = compression.is_none() && multitrack.is_none();
+            storage.asset_backing_extent(&asset.path).map(|(id, off, len)| {
+                if streaming_candidate && len as usize > STREAM_AUDIO_THRESHOLD {
+                    // Warm both the header (~256 KiB) and the Ogg/container
+                    // trailer (~64 KiB) so open_asset's frame_count scan runs
+                    // without blocking on WAN.
+                    let tail_len = len.min(64 * 1024);
+                    let tail_off = off.saturating_add(len.saturating_sub(tail_len));
+                    crysirror_tasks::trigger_prefetch_range(id, tail_off, tail_len);
+                    (id, off, len.min(256 * 1024))
+                } else {
+                    (id, off, len)
+                }
+            })
+        } else {
+            None
+        };
         let budget = self.budget.clone();
         let work = move |cancel: Cancellation| -> Result<Product> {
             cancel.check()?;
@@ -384,6 +427,66 @@ impl AudioResources {
                 len > 0 && len <= RESOURCE_BYTES,
                 "prepared audio snapshot exceeds 128 MiB or is empty"
             );
+            let mut extension = asset
+                .path
+                .relative()
+                .rsplit_once('.')
+                .map(|v| v.1.to_owned());
+            if compression.is_none() && multitrack.is_none() && len > STREAM_AUDIO_THRESHOLD {
+                let mut charge = Charge::new(budget.clone(), SCRATCH_BYTES)?;
+                let mut source = decoder::open_asset(reader.clone(), extension.as_deref())?;
+                source.configure_output(decode);
+                let mut has_replay_gain = source.has_replay_gain();
+                let rate = source.sample_rate();
+                let mut frames = source.frame_count();
+                ensure!(
+                    (8000..=192000).contains(&rate),
+                    "prepared audio sample rate"
+                );
+                if frames.is_none() && measure_frames {
+                    let mut count = 0u64;
+                    let mut block = vec![[0.; 2]; 4096];
+                    loop {
+                        cancel.check()?;
+                        let n = source.read(&mut block)?;
+                        ensure!(n <= block.len(), "invalid prepared audio read");
+                        if n == 0 {
+                            break;
+                        }
+                        count = count
+                            .checked_add(n as u64)
+                            .context("audio frame count overflow")?;
+                    }
+                    frames = Some(count);
+                }
+                has_replay_gain |= source.has_replay_gain();
+                drop(source);
+                frames = match (asset.frame_limit, frames) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(_), None) => None,
+                    (None, b) => b,
+                };
+                ensure!(frames != Some(0), "empty prepared audio source");
+                cancel.check()?;
+                charge.shrink(8192);
+                return Ok(Product::Prepared(Arc::new(PreparedSound {
+                    decode,
+                    backing: AudioBacking::Stream {
+                        reader,
+                        _charge: charge,
+                    },
+                    short_pcm: None,
+                    extension,
+                    frame_limit: asset.frame_limit,
+                    info: AudioResourceInfo {
+                        source_rate: rate,
+                        source_frames: frames,
+                        encoded_bytes: len as u64,
+                        has_replay_gain,
+                    },
+                    stems: None,
+                })));
+            }
             let scratch = if compression.is_some() {
                 128 * 1024 * 1024
             } else {
@@ -414,11 +517,6 @@ impl AudioResources {
                 bytes,
                 _charge: charge,
             });
-            let mut extension = asset
-                .path
-                .relative()
-                .rsplit_once('.')
-                .map(|v| v.1.to_owned());
             if let Some(stems) = multitrack {
                 if let Some(s) = Arc::get_mut(&mut snapshot) {
                     s._charge.shrink(len + 8192);
@@ -490,7 +588,7 @@ impl AudioResources {
                 ensure!(longest > 0, "empty prepared audio source");
                 return Ok(Product::Prepared(Arc::new(PreparedSound {
                     decode,
-                    snapshot,
+                    backing: AudioBacking::Snapshot(snapshot),
                     short_pcm: None,
                     extension,
                     frame_limit: None,
@@ -676,7 +774,7 @@ impl AudioResources {
                 .shrink(stored_len + 8192);
             Ok(Product::Prepared(Arc::new(PreparedSound {
                 decode,
-                snapshot,
+                backing: AudioBacking::Snapshot(snapshot),
                 short_pcm,
                 extension,
                 frame_limit,
@@ -690,12 +788,13 @@ impl AudioResources {
             })))
         };
         let ticket = if nonblocking {
-            self.jobs.submit_deferred(
+            self.jobs.submit_deferred_with_prefetch(
                 client,
                 0,
                 "audio_resource",
                 pool.as_ref()
                     .context("configure workers before prepared audio loading")?,
+                prefetch,
                 work,
             )?
         } else {

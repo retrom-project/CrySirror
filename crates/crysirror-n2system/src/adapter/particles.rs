@@ -9,8 +9,33 @@
 //! `tile_compose` operations.
 use super::*;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState};
+use crysirror_scene::projected_mesh::{MeshFrame, Part, Vertex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Direct typed submission batch for GPU particle meshes so updating 256
+/// sprites skips building an intermediate `serde_json::Value` DOM tree.
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum ParticleLayerOp {
+    SetBlend {
+        id: u32,
+        blend: &'static str,
+    },
+    SetPaint {
+        id: u32,
+        paint: crysirror_scene::layer::Paint,
+    },
+}
+#[derive(Serialize)]
+struct ParticleSubmitBatch<'a> {
+    layers: &'a [ParticleLayerOp],
+    ui: [u8; 0],
+}
+
+/// Linear RGB value corresponding to sRGB byte `173` (`0xAD`), used by native
+/// rain streaks (`((e+20)<<24)|0xADADAD`).
+const RAIN_LINEAR_RGB: f32 = 0.417_885_07;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     Rain,
     Drop,
@@ -31,7 +56,8 @@ impl Kind {
         })
     }
 }
-struct Particle {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Particle {
     from: [i32; 2],
     to: [i32; 2],
     points: i32,
@@ -54,6 +80,14 @@ impl Particle {
         ]
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ParticlesCp {
+    pub kind: Kind,
+    pub size: [u32; 2],
+    pub particles: Vec<Particle>,
+    pub sprite: Option<(String, [u32; 2])>,
+    pub lookup_angle: i32,
+}
 pub(super) struct Particles {
     kind: Kind,
     size: [u32; 2],
@@ -62,6 +96,217 @@ pub(super) struct Particles {
     last: u64,
     job: Option<ImageJob>,
     lookup_angle: i32,
+    gpu_published: bool,
+    gpu_blend_checked: bool,
+}
+impl Particles {
+    pub(super) fn snapshot(&self) -> ParticlesCp {
+        ParticlesCp {
+            kind: self.kind,
+            size: self.size,
+            particles: self.particles.clone(),
+            sprite: self.sprite.clone(),
+            lookup_angle: self.lookup_angle,
+        }
+    }
+    pub(super) fn from_cp(cp: ParticlesCp) -> Self {
+        Self {
+            kind: cp.kind,
+            size: cp.size,
+            particles: cp.particles,
+            sprite: cp.sprite,
+            last: 0,
+            job: None,
+            lookup_angle: cp.lookup_angle,
+            gpu_published: false,
+            gpu_blend_checked: false,
+        }
+    }
+    /// Build a single-part GPU `ProjectedMesh` representing all currently
+    /// visible particles clipped to `[0..w, 0..h]`, matching `tile_compose` /
+    /// `streak_field` geometry with 1 GPU draw call and zero CPU rasterization.
+    fn build_mesh(&self) -> Result<Option<MeshFrame>> {
+        let [w, h] = self.size;
+        let (wf, hf) = (w as f32, h as f32);
+        let (v_cap, i_cap) = match self.kind {
+            Kind::Drop | Kind::Bubble => (self.particles.len() * 4, self.particles.len() * 6),
+            Kind::Rain => (self.particles.len() * 8, self.particles.len() * 12),
+            Kind::Lookup => (4, 6),
+        };
+        let mut vertices = Vec::with_capacity(v_cap);
+        let mut indices = Vec::with_capacity(i_cap);
+        let texture;
+        let linear;
+        let mut push_quad = |x0: f32,
+                             y0: f32,
+                             x1: f32,
+                             y1: f32,
+                             u0: f32,
+                             v0: f32,
+                             u1: f32,
+                             v1: f32,
+                             c_top: [f32; 4],
+                             c_bot: [f32; 4]| {
+            let base = vertices.len() as u32;
+            vertices.push(Vertex {
+                position: [x0, y0, 0., 1.],
+                uv: [u0, v0],
+                color: c_top,
+                varyings: Vec::new(),
+            });
+            vertices.push(Vertex {
+                position: [x1, y0, 0., 1.],
+                uv: [u1, v0],
+                color: c_top,
+                varyings: Vec::new(),
+            });
+            vertices.push(Vertex {
+                position: [x1, y1, 0., 1.],
+                uv: [u1, v1],
+                color: c_bot,
+                varyings: Vec::new(),
+            });
+            vertices.push(Vertex {
+                position: [x0, y1, 0., 1.],
+                uv: [u0, v1],
+                color: c_bot,
+                varyings: Vec::new(),
+            });
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        match self.kind {
+            Kind::Drop | Kind::Bubble => {
+                let (path, [sw, sh]) = self
+                    .sprite
+                    .as_ref()
+                    .context("N2System particle sprite")?;
+                texture = Some(path.clone());
+                linear = true;
+                let (sw_i, sh_i) = (*sw as i64, *sh as i64);
+                for p in &self.particles {
+                    let [px, py] = p.at((p.index >> 16) as i32);
+                    let k = p.scale * 256 / 1000;
+                    let flip = |degrees: i32| {
+                        (f64::from(degrees).to_radians().cos() * f64::from(k)) as i64
+                    };
+                    let kx = flip(p.angle[1]);
+                    let ky = flip(p.angle[0]);
+                    let dw = sw_i * kx.abs() / 256;
+                    let dh = sh_i * ky.abs() / 256;
+                    if dw == 0 || dh == 0 {
+                        continue;
+                    }
+                    let dst_x = i64::from(px) - sw_i / 2;
+                    let dst_y = i64::from(py) - sh_i / 2;
+                    let left = ((dst_x * 2 + sw_i - dw) / 2) as f32;
+                    let top = ((dst_y * 2 + sh_i - dh) / 2) as f32;
+                    let right = left + dw as f32;
+                    let bottom = top + dh as f32;
+                    if right <= 0. || bottom <= 0. || left >= wf || top >= hf {
+                        continue;
+                    }
+                    let (raw_u0, raw_u1) = if kx < 0 { (1., 0.) } else { (0., 1.) };
+                    let (raw_v0, raw_v1) = if ky < 0 { (1., 0.) } else { (0., 1.) };
+                    let cx0 = left.max(0.);
+                    let cy0 = top.max(0.);
+                    let cx1 = right.min(wf);
+                    let cy1 = bottom.min(hf);
+                    if cx1 <= cx0 || cy1 <= cy0 {
+                        continue;
+                    }
+                    let tx0 = (cx0 - left) / (right - left);
+                    let tx1 = (cx1 - left) / (right - left);
+                    let ty0 = (cy0 - top) / (bottom - top);
+                    let ty1 = (cy1 - top) / (bottom - top);
+                    let u0 = raw_u0 + (raw_u1 - raw_u0) * tx0;
+                    let u1 = raw_u0 + (raw_u1 - raw_u0) * tx1;
+                    let v0 = raw_v0 + (raw_v1 - raw_v0) * ty0;
+                    let v1 = raw_v0 + (raw_v1 - raw_v0) * ty1;
+                    push_quad(cx0, cy0, cx1, cy1, u0, v0, u1, v1, [1.; 4], [1.; 4]);
+                }
+            }
+            Kind::Rain => {
+                texture = None;
+                linear = false;
+                const A0: f32 = 20. / 255.;
+                const A_MID: f32 = 130. / 255.;
+                const A1: f32 = 32. / 255.;
+                let mut push_segment = |x: f32, y0: f32, y1: f32, a0: f32, a1: f32| {
+                    let cy0 = y0.max(0.);
+                    let cy1 = y1.min(hf);
+                    if cy1 <= cy0 {
+                        return;
+                    }
+                    let len = (y1 - y0).max(1.);
+                    let ca0 = a0 + (a1 - a0) * ((cy0 - y0) / len);
+                    let ca1 = a0 + (a1 - a0) * ((cy1 - y0) / len);
+                    push_quad(
+                        x,
+                        cy0,
+                        x + 1.,
+                        cy1,
+                        0.,
+                        0.,
+                        1.,
+                        1.,
+                        [RAIN_LINEAR_RGB, RAIN_LINEAR_RGB, RAIN_LINEAR_RGB, ca0],
+                        [RAIN_LINEAR_RGB, RAIN_LINEAR_RGB, RAIN_LINEAR_RGB, ca1],
+                    );
+                };
+                for p in &self.particles {
+                    let [sx, sy] = p.at((p.index >> 16) as i32);
+                    if sx < 0 || sx >= w as i32 {
+                        continue;
+                    }
+                    let x = sx as f32;
+                    let y = sy as f32;
+                    if y + 196. <= 0. || y >= hf {
+                        continue;
+                    }
+                    push_segment(x, y, y + 97., A0, A_MID);
+                    push_segment(x, y + 97., y + 196., A_MID, A1);
+                }
+            }
+            Kind::Lookup => {
+                texture = None;
+                linear = false;
+                let (sin, cos) = f64::from(self.lookup_angle).to_radians().sin_cos();
+                let (sin, cos) = (sin as f32, cos as f32);
+                let cx = wf * 0.5;
+                let cy = hf * 0.5;
+                let corners = [(-2.0f32, -8.0f32), (2.0, -8.0), (2.0, 8.0), (-2.0, 8.0)];
+                let base = vertices.len() as u32;
+                for (lx, ly) in corners {
+                    let rx = cx + cos * lx - sin * ly;
+                    let ry = cy + sin * lx + cos * ly;
+                    vertices.push(Vertex {
+                        position: [rx, ry, 0., 1.],
+                        uv: [0.5, 0.5],
+                        color: [1.; 4],
+                        varyings: Vec::new(),
+                    });
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(MeshFrame {
+            size: [wf, hf],
+            parts: vec![Part {
+                vertices,
+                indices,
+                texture,
+                blend: None,
+                add: [0.; 3],
+                linear,
+                program: None,
+                depth_test: false,
+                depth_write: false,
+            }],
+        }))
+    }
 }
 pub(super) struct Rng(u64);
 impl Rng {
@@ -124,11 +369,23 @@ impl N2SystemVm {
             _ => None,
         };
         let mut sprite = None;
-        if let Some(path) = sprite_path {
+        if let Some(raw_path) = sprite_path {
+            let path = self.resolve_asset(&raw_path).unwrap_or_else(|_| {
+                raw_path
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_owned()
+            });
             if state.particle_sprite.is_none() {
                 let metadata = self.images.as_ref().unwrap().clone();
                 let probe = path.clone();
-                match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                let prefetch = self.asset_prefetch_span(&probe, Some(64 * 1024));
+                match self
+                    .pool
+                    .as_ref()
+                    .unwrap()
+                    .spawn_with_prefetch(prefetch, move |cancel| {
                     cancel.check()?;
                     Ok(metadata.size(&probe)?)
                 }) {
@@ -163,6 +420,11 @@ impl N2SystemVm {
             sprite = Some((path, measured));
         }
         let id = self.visual(host, current, args, json!({"kind":"group"}), size, None)?;
+        self.submit(
+            host,
+            vec![json!({"op":"set_clip","id":id,"clip":[0., 0., size[0] as f32, size[1] as f32]})],
+            vec![],
+        )?;
         self.bitmap_formats.insert(
             id,
             bitmap_read::BitmapFormat {
@@ -187,6 +449,8 @@ impl N2SystemVm {
                 last: 0,
                 job: None,
                 lookup_angle,
+                gpu_published: false,
+                gpu_blend_checked: true,
             },
         );
         self.machine.complete(&mut state.thread, Value::Null)?;
@@ -313,8 +577,74 @@ impl N2SystemVm {
     pub(super) fn update_particles(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let now = host.now_ms();
         let ids = self.particles.keys().copied().collect::<Vec<_>>();
+        let mut gpu_ops: Vec<ParticleLayerOp> = Vec::new();
         for id in ids {
+            if !self.layer_effectively_visible(host, id)? {
+                let fx = self.particles.get_mut(&id).unwrap();
+                if fx.last != 0 {
+                    fx.last = now;
+                }
+                continue;
+            }
+            let use_gpu = !self.has_rgba_mask_ancestor(id) && !self.shades.contains_key(&id);
+            if use_gpu {
+                let need_blend_check = !self.particles[&id].gpu_blend_checked;
+                if need_blend_check {
+                    let layer = self.layer(host, id)?;
+                    if layer["blend"].get("stored_byte").is_some() {
+                        let mode = Self::blend_mode_name(&layer["blend"]);
+                        gpu_ops.push(ParticleLayerOp::SetBlend { id, blend: mode });
+                    }
+                    self.particles.get_mut(&id).unwrap().gpu_blend_checked = true;
+                }
+                let fx = self.particles.get_mut(&id).unwrap();
+                fx.job = None;
+                // LookupRain is a static rotated strip after its first draw.
+                if fx.kind == Kind::Lookup && fx.gpu_published {
+                    continue;
+                }
+                let interval = match fx.kind {
+                    Kind::Rain | Kind::Drop => 42,
+                    Kind::Lookup => 32,
+                    _ => 16,
+                };
+                if fx.last != 0 && now.saturating_sub(fx.last) < interval {
+                    continue;
+                }
+                let elapsed = if fx.last == 0 {
+                    16
+                } else {
+                    now.saturating_sub(fx.last).min(250)
+                };
+                fx.last = now;
+                for p in &mut fx.particles {
+                    p.index += (i64::from(p.speed) * elapsed as i64 * 65536 / 16) as u64;
+                    if (p.index >> 16) as i32 >= p.points {
+                        p.index = 0;
+                    }
+                    for axis in 0..3 {
+                        p.angle[axis] = (p.angle[axis] + p.rotation[axis] * 3) % 360;
+                    }
+                }
+                let paint = match fx.build_mesh()? {
+                    Some(frame) => crysirror_scene::layer::Paint::ProjectedMesh {
+                        frame: Arc::new(frame),
+                        tint: [255; 4],
+                    },
+                    None => crysirror_scene::layer::Paint::Group {
+                        tint: [255; 4],
+                        add: [0.; 3],
+                    },
+                };
+                fx.gpu_published = true;
+                gpu_ops.push(ParticleLayerOp::SetPaint { id, paint });
+                if let Some(old) = self.captured_images.remove(&id) {
+                    host.release_image_resource(self.client, &old)?;
+                }
+                continue;
+            }
             let fx = self.particles.get_mut(&id).unwrap();
+            fx.gpu_published = false;
             if let Some(job) = &mut fx.job {
                 match job.poll()? {
                     ImageProcessState::Pending => continue,
@@ -335,7 +665,11 @@ impl N2SystemVm {
             if now.saturating_sub(fx.last) < interval {
                 continue;
             }
-            let elapsed = if fx.last == 0 { 16 } else { now - fx.last };
+            let elapsed = if fx.last == 0 {
+                16
+            } else {
+                now.saturating_sub(fx.last).min(250)
+            };
             fx.last = now;
             for p in &mut fx.particles {
                 p.index += (i64::from(p.speed) * elapsed as i64 * 65536 / 16) as u64;
@@ -414,6 +748,13 @@ impl N2SystemVm {
                 Err(Error::Limit("image preparation task capacity")) => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        if !gpu_ops.is_empty() {
+            let payload = serde_json::to_vec(&ParticleSubmitBatch {
+                layers: &gpu_ops,
+                ui: [],
+            })?;
+            host.submit_engine(self.client, 1, &payload)?;
         }
         Ok(())
     }

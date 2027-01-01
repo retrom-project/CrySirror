@@ -134,8 +134,8 @@ async function loadQlie2dShaderCases() {
   ];
 }
 
-const releaseDir = process.env.QLIE_RELEASE_DIR
-  ? path.resolve(process.env.QLIE_RELEASE_DIR)
+const releaseDir = process.env.CRYSIRROR_RELEASE_DIR || process.env.QLIE_RELEASE_DIR
+  ? path.resolve(process.env.CRYSIRROR_RELEASE_DIR || process.env.QLIE_RELEASE_DIR)
   : null;
 
 const MIME = {
@@ -356,7 +356,7 @@ let baseUrl;
 let browser;
 
 before(async () => {
-  assert.ok(releaseDir, "QLIE_RELEASE_DIR must point to a built candidate/release directory");
+  assert.ok(releaseDir, "CRYSIRROR_RELEASE_DIR / QLIE_RELEASE_DIR must point to a built candidate/release directory");
   server = http.createServer(async (req, res) => {
     const urlPath = (req.url || "/").split("?")[0];
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
@@ -777,6 +777,282 @@ test("streams continuous click-free 440 Hz WAV audio through QLIE WASM + Worker 
     );
     assert.equal(res.diagnostics?.audioMixerUnderrunFrames, 0);
   } finally {
+    await page.close();
+  }
+});
+
+// Build a valid unencrypted NPA\x01 archive in pure JS (compressed = 0, encrypted = 0).
+function buildSyntheticNpa(entries, k1 = 11, k2 = 13) {
+  const enc = new TextEncoder();
+  const nk = Math.imul(k1, k2) >>> 0;
+  const tableChunks = [];
+  const payloadChunks = [];
+  let offset = 0;
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const [name, content] = entries[i];
+    const nameBytes = enc.encode(name);
+    const dataBytes = typeof content === "string" ? enc.encode(content) : content;
+    const encName = new Uint8Array(nameBytes.length);
+    for (let j = 0; j < nameBytes.length; j += 1) {
+      const key =
+        (Math.imul(j, 0xfc) -
+          ((nk >>> 24) & 0xff) -
+          ((nk >>> 16) & 0xff) -
+          ((nk >>> 8) & 0xff) -
+          (nk & 0xff) -
+          ((i >>> 24) & 0xff) -
+          ((i >>> 16) & 0xff) -
+          ((i >>> 8) & 0xff) -
+          (i & 0xff)) &
+        0xff;
+      encName[j] = (nameBytes[j] - key) & 0xff;
+    }
+    const row = new Uint8Array(4 + encName.length + 1 + 16);
+    const dv = new DataView(row.buffer);
+    dv.setUint32(0, encName.length, true);
+    row.set(encName, 4);
+    const base = 4 + encName.length;
+    row[base] = 2; // file
+    dv.setUint32(base + 1, i, true);
+    dv.setUint32(base + 5, offset, true);
+    dv.setUint32(base + 9, dataBytes.length, true);
+    dv.setUint32(base + 13, dataBytes.length, true);
+    tableChunks.push(row);
+    payloadChunks.push(dataBytes);
+    offset += dataBytes.length;
+  }
+
+  const tableSize = tableChunks.reduce((s, c) => s + c.length, 0);
+  const payloadSize = payloadChunks.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(41 + tableSize + payloadSize);
+  out.set([0x4e, 0x50, 0x41, 0x01, 0x00, 0x00, 0x00], 0);
+  const hdv = new DataView(out.buffer);
+  hdv.setUint32(7, k1, true);
+  hdv.setUint32(11, k2, true);
+  out[15] = 0; // compressed = 0
+  out[16] = 0; // encrypted = 0
+  hdv.setUint32(17, entries.length, true);
+  hdv.setUint32(21, 0, true);
+  hdv.setUint32(25, entries.length, true);
+  hdv.setUint32(29, 0, true);
+  hdv.setUint32(33, 0, true);
+  hdv.setUint32(37, tableSize, true);
+
+  let pos = 41;
+  for (const c of tableChunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  for (const c of payloadChunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+test("boots synthetic N2System NPA project on WebGPU/WebGL2, verifies RTXTTHK1 textHook, screenshot, pause/resume, and N2SYSTEM_NO_SAVE", async () => {
+  const bootNss = [
+    "chapter main {",
+    '  CreateColor("BG", 100, 0, 0, 1024, 576, "#224466");',
+    '  Fade("BG", 0, 1000, null, true);',
+    "  while (true) {",
+    "    Wait(100);",
+    "  }",
+    "}",
+    "",
+  ].join("\r\n");
+  const systemIni = "[script]\r\nstart=nss/0_boot.nss\r\n";
+  const nssNpa = buildSyntheticNpa([["0_boot.nss", bootNss]], 11, 13);
+  const sysNpa = buildSyntheticNpa([["system.ini", systemIni]], 17, 19);
+  const textHook = buildTextHook({
+    flags: 1,
+    byText: [["テスト", "测试文本"]],
+  });
+  const fixtureFiles = [
+    { path: "nss.npa", base64: Buffer.from(nssNpa).toString("base64") },
+    { path: "system.npa", base64: Buffer.from(sysNpa).toString("base64") },
+  ];
+
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const webgpuMonitor = await attachCdpWebGpuErrorMonitor(page);
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const res = await page.evaluate(
+      async ({ files, hookB64 }) => {
+        const { create } = await import("/release/n2system.mjs");
+        const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const bytesMap = new Map(files.map((f) => [f.path, fromB64(f.base64)]));
+        const hookBytes = fromB64(hookB64);
+        const instance = await create({
+          canvas: document.getElementById("screen"),
+          files: files.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length })),
+          readFile: async (p, o, l) => bytesMap.get(p).slice(o, o + l),
+          workerURL: "/release/n2system-worker.mjs",
+          wasmURL: "/release/n2system_bg.wasm",
+          audioWorkletURL: "/release/audio-worklet.mjs",
+          fontURL: "/release/font.ttf",
+          identity: "browser-boot-n2system",
+          textHook: hookBytes,
+        });
+        await new Promise((r) => setTimeout(r, 400));
+        const diagnostics = await instance.refreshDiagnostics();
+        const frames = instance.frames();
+        const size = instance.size();
+        const shot = await instance.screenshot();
+        await instance.pause();
+        await instance.resume();
+        let noSaveError = null;
+        try {
+          await instance.export();
+        } catch (err) {
+          noSaveError = String(err?.message || err);
+        }
+        await instance.close();
+        return {
+          abi: window.retromN2System?.abi,
+          hookIntactLen: hookBytes.byteLength,
+          diagnostics,
+          frames,
+          size,
+          shotSize: shot?.size ?? 0,
+          shotType: shot?.type ?? "",
+          noSaveError,
+        };
+      },
+      { files: fixtureFiles, hookB64: Buffer.from(textHook).toString("base64") },
+    );
+
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(webgpuMonitor.errors, []);
+    assert.equal(res.abi, "n2system-host-v1");
+    assert.equal(res.hookIntactLen, textHook.byteLength);
+    assert.equal(res.diagnostics?.core, "n2system");
+    assert.deepEqual(res.size, { width: 1024, height: 576 });
+    assert.equal(res.diagnostics?.textHookLoaded, true);
+    assert.ok(res.frames >= 1, `expected presented frames >= 1, got ${res.frames}`);
+    assert.ok(res.shotSize > 100, `expected non-empty PNG screenshot, got ${res.shotSize}`);
+    assert.equal(res.shotType, "image/png");
+    assert.match(res.noSaveError || "", /N2SYSTEM_NO_SAVE/);
+  } finally {
+    await webgpuMonitor.close();
+    await page.close();
+  }
+});
+
+test("rejects malformed N2System textHook fail-fast with N2SYSTEM_TEXT_HOOK_INVALID", async () => {
+  const nssNpa = buildSyntheticNpa([["0_boot.nss", "chapter main { Wait(16); }\r\n"]], 11, 13);
+  const sysNpa = buildSyntheticNpa([["system.ini", "[script]\r\nstart=nss/0_boot.nss\r\n"]], 17, 19);
+  const fixtureFiles = [
+    { path: "nss.npa", base64: Buffer.from(nssNpa).toString("base64") },
+    { path: "system.npa", base64: Buffer.from(sysNpa).toString("base64") },
+  ];
+  const page = await browser.newPage();
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const errText = await page.evaluate(async (files) => {
+      const { create } = await import("/release/n2system.mjs");
+      const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bytesMap = new Map(files.map((f) => [f.path, fromB64(f.base64)]));
+      try {
+        await create({
+          canvas: document.getElementById("screen"),
+          files: files.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length })),
+          readFile: async (p, o, l) => bytesMap.get(p).slice(o, o + l),
+          workerURL: "/release/n2system-worker.mjs",
+          wasmURL: "/release/n2system_bg.wasm",
+          fontURL: "/release/font.ttf",
+          identity: "browser-boot-n2system-bad-hook",
+          textHook: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+        });
+        return null;
+      } catch (err) {
+        return String(err?.message || err);
+      }
+    }, fixtureFiles);
+    assert.match(errText || "", /N2SYSTEM_TEXT_HOOK_INVALID/);
+  } finally {
+    await page.close();
+  }
+});
+
+test("decodes MPEG-1 PS CreateMovie video + audio natively on wasm32 inside N2System worker", async () => {
+  const mpgPath = path.resolve(
+    import.meta.dirname,
+    "../../../crates/crysirror-video/tests/fixtures/media_av.mpg",
+  );
+  const mpgBytes = await readFile(mpgPath);
+  const bootNss = [
+    "chapter main {",
+    '  CreateColor("BG", 10, 0, 0, 320, 240, "#000000");',
+    '  CreateMovie("MV", 100, 0, 0, true, false, "movie/media_av.mpg");',
+    '  Fade("MV", 0, 1000, null, true);',
+    "  while (true) {",
+    "    Wait(50);",
+    "  }",
+    "}",
+    "",
+  ].join("\r\n");
+  const systemIni = "[script]\r\nstart=nss/0_boot.nss\r\n";
+  const nssNpa = buildSyntheticNpa([["0_boot.nss", bootNss]], 23, 29);
+  const sysNpa = buildSyntheticNpa([["system.ini", systemIni]], 31, 37);
+  const fixtureFiles = [
+    { path: "nss.npa", base64: Buffer.from(nssNpa).toString("base64") },
+    { path: "system.npa", base64: Buffer.from(sysNpa).toString("base64") },
+    { path: "movie/media_av.mpg", base64: Buffer.from(mpgBytes).toString("base64") },
+  ];
+
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const webgpuMonitor = await attachCdpWebGpuErrorMonitor(page);
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const res = await page.evaluate(async (files) => {
+      const { create } = await import("/release/n2system.mjs");
+      const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bytesMap = new Map(files.map((f) => [f.path, fromB64(f.base64)]));
+      const failures = [];
+      const instance = await create({
+        canvas: document.getElementById("screen"),
+        files: files.map((f) => ({ path: f.path, sizeBytes: bytesMap.get(f.path).length })),
+        readFile: async (p, o, l) => bytesMap.get(p).slice(o, o + l),
+        workerURL: "/release/n2system-worker.mjs",
+        wasmURL: "/release/n2system_bg.wasm",
+        audioWorkletURL: "/release/audio-worklet.mjs",
+        fontURL: "/release/font.ttf",
+        identity: "browser-boot-n2system-mpeg",
+        onFailure: (err) => failures.push(String(err)),
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      const diagnostics = await instance.refreshDiagnostics();
+      const frames = instance.frames();
+      const shot = await instance.screenshot();
+      await instance.close();
+      return {
+        failures,
+        diagnostics,
+        frames,
+        shotSize: shot?.size ?? 0,
+      };
+    }, fixtureFiles);
+
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(webgpuMonitor.errors, []);
+    assert.deepEqual(res.failures, []);
+    assert.equal(res.diagnostics?.vmError ?? null, null);
+    assert.ok(
+      (res.diagnostics?.vmEntities ?? 0) >= 2,
+      `expected CreateMovie entity to remain live (not failed/cleaned), got vmEntities=${res.diagnostics?.vmEntities}`,
+    );
+    assert.ok(res.frames >= 2, `expected presented frames >= 2, got ${res.frames}`);
+    assert.ok(res.shotSize > 100, `expected non-empty movie PNG screenshot, got ${res.shotSize}`);
+  } finally {
+    await webgpuMonitor.close();
     await page.close();
   }
 });

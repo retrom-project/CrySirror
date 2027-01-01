@@ -7,11 +7,15 @@ use super::*;
 use crysirror_core::image_processing::{
     FieldWarpSpec, ImageInput, ImageJob, ImageProcessState, ImageResource, RadialPhaseField,
 };
-use crysirror_scene::{animation::ScalarTween, layer::LayerSpec};
+use crysirror_scene::{
+    animation::ScalarTween,
+    layer::{Distortion, LayerFilter, LayerSpec},
+};
 
 struct Input {
     id: u32,
     layer: LayerSpec,
+    gpu: bool,
     read: Option<NativeBitmap>,
     image: Option<Arc<dyn ImageResource>>,
     task: Option<Task<Arc<RadialPhaseField>>>,
@@ -26,7 +30,7 @@ pub(super) struct Preparing {
 }
 /// Native bitmap-effect family sharing the source/progress/restore machinery
 /// (432770 names; setup 4358F0/433330, per-frame callbacks in 5176).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Proc {
     Ripple,
     /// Mosaic 433330/433630: block size in pixels at the start and end.
@@ -65,38 +69,139 @@ impl Proc {
         }))
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
-struct TileState {
-    offset: [i32; 2],
-    speed: i32,
-    sign: i32,
-    angle: i32,
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(super) struct TileState {
+    pub(super) offset: [i32; 2],
+    pub(super) speed: i32,
+    pub(super) sign: i32,
+    pub(super) angle: i32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct RippleCp {
+    pub tiles: Vec<TileState>,
+    pub grid: [u32; 2],
+    pub rect: Json,
+    pub steps_elapsed_ms: u64,
+    pub final_built: bool,
+    pub proc: Proc,
+    pub blocks: [i32; 2],
+    pub last_block: i32,
+    pub field_center: [i32; 2],
+    pub original: Json,
+    pub original_alias: String,
+    pub output: Option<String>,
+    pub progress: super::checkpoint::TweenCp,
+    pub amounts: [u16; 2],
+    pub phase: u32,
+    pub last_elapsed_ms: u64,
+    pub clear: [u8; 4],
+    pub reset_view: bool,
+    pub reset_rect: Option<Json>,
+    #[serde(default)]
+    pub gpu: bool,
+    #[serde(default)]
+    pub size: [u32; 2],
 }
 pub(super) struct Ripple {
-    tiles: Vec<TileState>,
-    grid: [u32; 2],
-    rect: Json,
-    steps_at: u64,
-    final_built: bool,
-    proc: Proc,
-    blocks: [i32; 2],
-    last_block: i32,
-    source: Arc<dyn ImageResource>,
-    field: Option<Arc<RadialPhaseField>>,
-    original: Json,
-    original_alias: String,
-    output: Option<String>,
-    job: Option<ImageJob>,
-    progress: ScalarTween,
-    amounts: [u16; 2],
-    phase: u32,
-    last: u64,
-    dirty: bool,
-    clear: [u8; 4],
-    reset_view: bool,
-    reset_rect: Option<Json>,
+    pub(super) tiles: Vec<TileState>,
+    pub(super) grid: [u32; 2],
+    pub(super) rect: Json,
+    pub(super) steps_at: u64,
+    pub(super) final_built: bool,
+    pub(super) proc: Proc,
+    pub(super) blocks: [i32; 2],
+    pub(super) last_block: i32,
+    pub(super) source: Option<Arc<dyn ImageResource>>,
+    pub(super) field: Option<Arc<RadialPhaseField>>,
+    pub(super) field_center: [i32; 2],
+    pub(super) original: Json,
+    pub(super) original_alias: String,
+    pub(super) output: Option<String>,
+    pub(super) job: Option<ImageJob>,
+    pub(super) progress: ScalarTween,
+    pub(super) amounts: [u16; 2],
+    pub(super) phase: u32,
+    pub(super) last: u64,
+    pub(super) dirty: bool,
+    pub(super) clear: [u8; 4],
+    pub(super) reset_view: bool,
+    pub(super) reset_rect: Option<Json>,
+    pub(super) gpu: bool,
+    pub(super) size: [u32; 2],
 }
 impl Ripple {
+    pub(super) fn snapshot(&self, now: u64) -> RippleCp {
+        RippleCp {
+            tiles: self.tiles.clone(),
+            grid: self.grid,
+            rect: self.rect.clone(),
+            steps_elapsed_ms: now.saturating_sub(self.steps_at),
+            final_built: self.final_built,
+            proc: self.proc,
+            blocks: self.blocks,
+            last_block: self.last_block,
+            field_center: self.field_center,
+            original: self.original.clone(),
+            original_alias: self.original_alias.clone(),
+            output: self.output.clone(),
+            progress: super::checkpoint::TweenCp::capture(&self.progress, now),
+            amounts: self.amounts,
+            phase: self.phase,
+            last_elapsed_ms: now.saturating_sub(self.last),
+            clear: self.clear,
+            reset_view: self.reset_view,
+            reset_rect: self.reset_rect.clone(),
+            gpu: self.gpu,
+            size: self.size,
+        }
+    }
+    pub(super) fn from_cp(
+        cp: &RippleCp,
+        source: Option<Arc<dyn ImageResource>>,
+        field: Option<Arc<RadialPhaseField>>,
+        original: Json,
+        original_alias: String,
+        output: Option<String>,
+        now: u64,
+    ) -> Result<Self> {
+        let size = if cp.size[0] > 0 && cp.size[1] > 0 {
+            cp.size
+        } else if let Some(ref src) = source {
+            src.size()
+        } else {
+            [
+                cp.rect[2].as_f64().unwrap_or(1.).round().max(1.) as u32,
+                cp.rect[3].as_f64().unwrap_or(1.).round().max(1.) as u32,
+            ]
+        };
+        Ok(Self {
+            tiles: cp.tiles.clone(),
+            grid: cp.grid,
+            rect: cp.rect.clone(),
+            steps_at: now.saturating_sub(cp.steps_elapsed_ms),
+            final_built: cp.final_built,
+            proc: cp.proc,
+            blocks: cp.blocks,
+            last_block: cp.last_block,
+            source,
+            field,
+            field_center: cp.field_center,
+            original,
+            original_alias,
+            output,
+            job: None,
+            progress: cp.progress.restore(now)?,
+            amounts: cp.amounts,
+            phase: cp.phase,
+            last: now.saturating_sub(cp.last_elapsed_ms),
+            dirty: true,
+            clear: cp.clear,
+            reset_view: cp.reset_view,
+            reset_rect: cp.reset_rect.clone(),
+            gpu: cp.gpu,
+            size,
+        })
+    }
     pub(super) fn active(&self, now: u64) -> bool {
         !self.progress.complete(now)
     }
@@ -133,10 +238,13 @@ impl N2SystemVm {
         state: &mut Execution,
         args: &Arguments<'_>,
     ) -> Result<bool> {
-        ensure!(args.len() == 6, "N2System DrawEffect signature");
-        let effect = args.string(2)?;
+        ensure!(
+            (6..=7).contains(&args.len()),
+            "N2System DrawEffect signature"
+        );
+        let effect = args.string(2)?.trim().to_owned();
         let color = graphics::ColorEffect::from_name(&effect);
-        if effect == "Plain" || color.is_some() {
+        if effect.eq_ignore_ascii_case("Plain") || color.is_some() {
             let mut targets = BTreeSet::new();
             for root in self.query(current, &args.string(0)?)? { targets.extend(self.entities.bitmap_targets(root)); }
             for id in targets {
@@ -198,7 +306,32 @@ impl N2SystemVm {
                     return Ok(false);
                 }
                 let existing = self.ripples.get(&id);
-                let image = existing.map(|r| r.source.clone());
+                let existing_gpu = existing.is_some_and(|r| r.gpu);
+                let can_gpu = !cfg!(target_os = "vita")
+                    && matches!(proc, Proc::Ripple | Proc::Wave(_))
+                    && matches!(layer.paint, crysirror_scene::layer::Paint::Image { .. })
+                    && layer.uv.is_none()
+                    && !self.effects.contains_key(&id)
+                    && !self.shades.contains_key(&id)
+                    && layer.filter.as_ref().is_none_or(|f| {
+                        f.program.is_none() && (f.distortion.is_none() || existing_gpu)
+                    });
+                if can_gpu {
+                    inputs.push(Input {
+                        id,
+                        layer,
+                        gpu: true,
+                        read: None,
+                        image: None,
+                        field: None,
+                        task: None,
+                        clear: Some([0; 4]),
+                        encoding_path: None,
+                        encoding: None,
+                    });
+                    continue;
+                }
+                let image = existing.and_then(|r| r.source.clone());
                 let field = existing
                     .filter(|r| r.proc == proc)
                     .and_then(|r| r.field.clone());
@@ -210,7 +343,7 @@ impl N2SystemVm {
                 } else {
                     None
                 };
-                let (clear, encoding_path) = if let Some(existing) = existing {
+                let (clear, encoding_path) = if let Some(existing) = existing.filter(|r| !r.gpu) {
                     (Some(existing.clear), None)
                 } else if self.effects.contains_key(&id) {
                     (Some([0, 0, 0, 255]), None)
@@ -228,6 +361,7 @@ impl N2SystemVm {
                 inputs.push(Input {
                     id,
                     layer,
+                    gpu: false,
                     read,
                     image,
                     field,
@@ -249,7 +383,7 @@ impl N2SystemVm {
         let preparation = state.ripple_preparation.as_mut().unwrap();
         let mut ready = true;
         for input in &mut preparation.inputs {
-            if !self.entities.nodes.contains_key(&input.id) {
+            if !self.entities.nodes.contains_key(&input.id) || input.gpu {
                 continue;
             }
             if input.clear.is_none() {
@@ -367,6 +501,88 @@ impl N2SystemVm {
             if !self.entities.nodes.contains_key(&input.id) {
                 continue;
             }
+            if input.gpu {
+                if let Some(old) = self.ripples.remove(&input.id) {
+                    if !old.gpu {
+                        // Restore the unwarped source bitmap onto the layer before
+                        // attaching GPU distortion.
+                        if old.reset_view {
+                            self.submit(
+                                host,
+                                vec![json!({"op":"set_paint","id":input.id,"paint":{"kind":"group"}})],
+                                vec![],
+                            )?;
+                        }
+                        self.submit(
+                            host,
+                            vec![json!({"op":"set_paint","id":input.id,"paint":old.original})],
+                            vec![],
+                        )?;
+                        if old.proc.tiled() || old.reset_rect.is_some() {
+                            self.submit(
+                                host,
+                                vec![json!({"op":"set_rect","id":input.id,"rect":old.rect})],
+                                vec![],
+                            )?;
+                        }
+                        if let Some(prev) = self
+                            .captured_images
+                            .insert(input.id, old.original_alias)
+                        {
+                            host.release_image_resource(self.client, &prev)?;
+                        }
+                        if let Some(out) = old.output {
+                            host.release_image_resource(self.client, &out)?;
+                        }
+                    }
+                }
+                let layer_json = serde_json::to_value(&input.layer)?;
+                let rect = layer_json["rect"].clone();
+                let w = input.layer.rect[2].round().max(1.) as u32;
+                let h = input.layer.rect[3].round().max(1.) as u32;
+                let edge = |amount: i64| match proc {
+                    Proc::Wave(_) => (f64::from(w >> 1) * amount as f64 / 1000.).trunc() as i32,
+                    _ => (f64::from(w.min(h)) * 0.1 * amount as f64 / 1000.).trunc() as i32,
+                };
+                let center = [
+                    input.layer.transform.pivot_x.trunc() as i32,
+                    input.layer.transform.pivot_y.trunc() as i32,
+                ];
+                self.ripples.insert(
+                    input.id,
+                    Ripple {
+                        tiles: Vec::new(),
+                        grid: [0, 0],
+                        rect,
+                        steps_at: now,
+                        final_built: false,
+                        proc,
+                        blocks: [edge(i64::from(from)), edge(i64::from(to))],
+                        last_block: -1,
+                        source: None,
+                        field: None,
+                        field_center: center,
+                        original: Json::Null,
+                        original_alias: String::new(),
+                        output: None,
+                        job: None,
+                        progress: progress.clone(),
+                        amounts: [
+                            (f64::from(from) * 0.02).trunc() as u16,
+                            (f64::from(to) * 0.02).trunc() as u16,
+                        ],
+                        phase: 0,
+                        last: now,
+                        dirty: true,
+                        clear: [0; 4],
+                        reset_view: false,
+                        reset_rect: None,
+                        gpu: true,
+                        size: [w, h],
+                    },
+                );
+                continue;
+            }
             let image = input.image.unwrap();
             let uploaded = host.publish_image_resource(self.client, input.id, image.clone())?;
             let alias = uploaded.path.relative().to_owned();
@@ -381,7 +597,19 @@ impl N2SystemVm {
             let reset_rect = old.as_ref().is_some_and(|old| old.proc.tiled() && !proc.tiled());
             let output = old.as_ref().and_then(|old| old.output.clone());
             if let Some(old) = old {
-                host.release_image_resource(self.client, &old.original_alias)?;
+                if old.gpu {
+                    let mut filter = input.layer.filter.clone().unwrap_or_default();
+                    if filter.distortion.is_some() {
+                        filter.distortion = None;
+                        self.submit(
+                            host,
+                            vec![json!({"op":"set_filter","id":input.id,"filter":filter})],
+                            vec![],
+                        )?;
+                    }
+                } else {
+                    host.release_image_resource(self.client, &old.original_alias)?;
+                }
             }
             let [w, h] = image.size();
             // 433330: block edges are a tenth of the shorter side scaled by
@@ -433,6 +661,14 @@ impl N2SystemVm {
                     }
                 })
                 .collect::<Vec<_>>();
+            let center = if proc == Proc::Spiral {
+                [w as i32 / 2, h as i32 / 2]
+            } else {
+                [
+                    input.layer.transform.pivot_x.trunc() as i32,
+                    input.layer.transform.pivot_y.trunc() as i32,
+                ]
+            };
             self.ripples.insert(
                 input.id,
                 Ripple {
@@ -444,17 +680,18 @@ impl N2SystemVm {
                     proc,
                     blocks: [edge(i64::from(from)), edge(i64::from(to))],
                     last_block: -1,
-                    source: image,
+                    source: Some(image),
                     field: if matches!(proc, Proc::Ripple | Proc::Spiral) {
                         Some(input.field.context("N2System Ripple geometry missing")?)
                     } else {
                         None
                     },
+                    field_center: center,
                     original,
                     original_alias: alias,
                     output,
                     job: None,
-                    progress,
+                    progress: progress.clone(),
                     amounts: [
                         (f64::from(from) * 0.02).trunc() as u16,
                         (f64::from(to) * 0.02).trunc() as u16,
@@ -469,8 +706,22 @@ impl N2SystemVm {
                     clear: input.clear.unwrap(),
                     reset_view: input.layer.uv.is_some() && self.effects.contains_key(&input.id),
                     reset_rect: if reset_rect { Some(serde_json::to_value(input.layer.rect)?) } else { None },
+                    gpu: false,
+                    size: [w, h],
                 },
             );
+        }
+        if args.len() >= 7 {
+            let duration = args.time(1)?;
+            let timeout = args.anim_wait(6, duration)?;
+            if timeout > 0 {
+                let ids: Vec<u32> = self.ripples.keys().copied().collect();
+                state.wait = Wait::Actions {
+                    ids,
+                    until: Some(now.saturating_add(timeout)),
+                    hint: std::cell::Cell::new(0),
+                };
+            }
         }
         self.machine.complete(&mut state.thread, Value::Null)?;
         Ok(true)
@@ -485,6 +736,26 @@ impl N2SystemVm {
             return Ok(());
         };
         ripple.job = None;
+        if ripple.gpu {
+            if restore && self.entities.nodes.contains_key(&id) {
+                let layer = self.layer(host, id)?;
+                let mut filter: LayerFilter = layer
+                    .get("filter")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                if filter.distortion.is_some() {
+                    filter.distortion = None;
+                    self.submit(
+                        host,
+                        vec![json!({"op":"set_filter","id":id,"filter":filter})],
+                        vec![],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         if restore {
             // Switching paint class clears the captured Plain source view;
             // the local bitmap already contains that crop and its guard pixels.
@@ -522,23 +793,108 @@ impl N2SystemVm {
         Ok(())
     }
     pub(super) fn update_ripples(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.ripples.is_empty() {
+            return Ok(());
+        }
         let now = host.now_ms();
         let mut commands = Vec::new();
         let mut release = Vec::new();
         let mut restore = Vec::new();
         let canvas = self.config.canvas;
-        for (&id, ripple) in &mut self.ripples {
-            let ends_at_zero = match ripple.proc {
-                Proc::Ripple => ripple.amounts[1] == 0,
-                // 433970: a non-zero end block keeps the final mosaic in place.
-                Proc::Mosaic | Proc::Wave(_) | Proc::Split(_) | Proc::TurnOver | Proc::Spiral => {
-                    ripple.blocks[1] == 0
-                }
+        let ids: Vec<u32> = self.ripples.keys().copied().collect();
+        for id in ids {
+            let ends_at_zero = {
+                let ripple = &self.ripples[&id];
+                let z = match ripple.proc {
+                    Proc::Ripple => ripple.amounts[1] == 0,
+                    // 433970: a non-zero end block keeps the final mosaic in place.
+                    Proc::Mosaic
+                    | Proc::Wave(_)
+                    | Proc::Split(_)
+                    | Proc::TurnOver
+                    | Proc::Spiral => ripple.blocks[1] == 0,
+                };
+                ripple.progress.complete(now) && z
             };
-            if ripple.progress.complete(now) && ends_at_zero {
+            if ends_at_zero {
                 restore.push(id);
                 continue;
             }
+            if !self.layer_effectively_visible(host, id)? {
+                continue;
+            }
+            if self.ripples[&id].gpu {
+                let maybe_distortion = {
+                    let ripple = self.ripples.get_mut(&id).unwrap();
+                    let [w, h] = ripple.size;
+                    match ripple.proc {
+                        Proc::Ripple => {
+                            let ticked = now.saturating_sub(ripple.last) >= 32;
+                            if ticked {
+                                ripple.phase = ripple.phase.wrapping_add(1) & 0xff;
+                                ripple.last = now;
+                                ripple.dirty = true;
+                            }
+                            if ripple.dirty {
+                                ripple.dirty = false;
+                                let freq_u16 = (256. / f64::from(w.max(1)) * 20.).trunc() as u16;
+                                let frequency =
+                                    f32::from(freq_u16) * (std::f32::consts::PI / 128.0);
+                                let amplitude = f32::from(ripple.amplitude(now));
+                                Some(Distortion::RadialRipple {
+                                    center: [
+                                        ripple.field_center[0] as f32 / w.max(1) as f32,
+                                        ripple.field_center[1] as f32 / h.max(1) as f32,
+                                    ],
+                                    phase: ripple.phase as f32,
+                                    frequency,
+                                    amplitude,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        Proc::Wave(period) => {
+                            let ticked = now.saturating_sub(ripple.last) > 32;
+                            if ticked {
+                                ripple.last = now;
+                                ripple.dirty = true;
+                            }
+                            if ripple.dirty {
+                                ripple.dirty = false;
+                                let phase_idx = ripple.phase & 0xff;
+                                ripple.phase = ripple.phase.wrapping_add(1) & 0xff;
+                                let amp = -(ripple.block(now) as f32 / w.max(1) as f32)
+                                    .clamp(-1., 1.);
+                                Some(Distortion::Wave {
+                                    vertical: false,
+                                    amplitude: amp,
+                                    cycles: period as f32 / 256.0,
+                                    phase: phase_idx as f32 / 256.0,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(distortion) = maybe_distortion {
+                    let layer = self.layer(host, id)?;
+                    let mut filter: LayerFilter = layer
+                        .get("filter")
+                        .filter(|v| !v.is_null())
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()?
+                        .unwrap_or_default();
+                    if filter.distortion != Some(distortion) {
+                        filter.distortion = Some(distortion);
+                        commands.push(json!({"op":"set_filter","id":id,"filter":filter}));
+                    }
+                }
+                continue;
+            }
+            let ripple = self.ripples.get_mut(&id).unwrap();
             match ripple.proc {
                 Proc::Ripple => {
                     if now.saturating_sub(ripple.last) >= 32 {
@@ -642,12 +998,16 @@ impl N2SystemVm {
                 }
             }
             if ripple.dirty && ripple.job.is_none() {
+                let source = ripple
+                    .source
+                    .as_ref()
+                    .context("N2System CPU ripple source missing")?;
                 let (input, effects): (ImageInput, Arc<[u8]>) = match ripple.proc {
                     Proc::Spiral => {
-                        let [w, h] = ripple.source.size();
+                        let [w, h] = source.size();
                         (
                             ImageInput::FieldWarp {
-                                source: Box::new(ImageInput::Resource(ripple.source.clone())),
+                                source: Box::new(ImageInput::Resource(source.clone())),
                                 size: [w, h],
                                 spec: FieldWarpSpec::PolarTwist {
                                     field: ripple
@@ -665,12 +1025,12 @@ impl N2SystemVm {
                     }
                     Proc::Ripple => (
                         ImageInput::FieldWarp {
-                            source: Box::new(ImageInput::Resource(ripple.source.clone())),
-                            size: ripple.source.size(),
+                            source: Box::new(ImageInput::Resource(source.clone())),
+                            size: source.size(),
                             spec: FieldWarpSpec::RadialPhase {
                                 field: ripple.field.clone().context("N2System Ripple field")?,
                                 phase: ripple.phase,
-                                frequency: (256. / f64::from(ripple.source.size()[0]) * 20.).trunc()
+                                frequency: (256. / f64::from(source.size()[0]) * 20.).trunc()
                                     as u16,
                                 amplitude: ripple.amplitude(now),
                                 clear: ripple.clear,
@@ -679,7 +1039,7 @@ impl N2SystemVm {
                         Arc::from(&b"[]"[..]),
                     ),
                     Proc::Wave(period) => {
-                        let [width, height] = ripple.source.size();
+                        let [width, height] = source.size();
                         let amplitude = ripple.block(now);
                         let slope = ((period as i64) << 16) / i64::from(height.max(1));
                         let offsets = (0..height)
@@ -695,14 +1055,14 @@ impl N2SystemVm {
                         let _ = width;
                         ripple.phase = ripple.phase.wrapping_add(1);
                         (
-                            ImageInput::Resource(ripple.source.clone()),
+                            ImageInput::Resource(source.clone()),
                             Arc::from(serde_json::to_vec(
                                 &json!([{"kind":"row_shift","offsets":offsets}]),
                             )?),
                         )
                     }
                     Proc::Split(_) | Proc::TurnOver => {
-                        let [w, h] = ripple.source.size();
+                        let [w, h] = source.size();
                         let [cols, rows] = ripple.grid;
                         let (tw, th) = ((w / cols).max(1), (h / rows).max(1));
                         let origin = [
@@ -735,7 +1095,7 @@ impl N2SystemVm {
                         }
                         let canvas = self.config.canvas;
                         (
-                            ImageInput::Resource(ripple.source.clone()),
+                            ImageInput::Resource(source.clone()),
                             Arc::from(serde_json::to_vec(&json!([{
                                 "kind":"tile_compose",
                                 "spec":{"canvas":canvas,"tiles":draws}
@@ -750,7 +1110,7 @@ impl N2SystemVm {
                             b"[]".to_vec()
                         };
                         (
-                            ImageInput::Resource(ripple.source.clone()),
+                            ImageInput::Resource(source.clone()),
                             Arc::from(effects),
                         )
                     }

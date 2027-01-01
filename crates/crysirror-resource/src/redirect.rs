@@ -148,6 +148,22 @@ impl ClientStorage for RedirectStorage {
         if let Some(bytes) = self.retained.get(&path)? { return Ok(bytes.to_vec()); }
         self.source.read(&path)
     }
+    fn asset_backing_extent(&self, path: &VfsPath) -> Option<(u32, u64, u64)> {
+        let resolved = self.resolve(path).ok()?;
+        if self.retained.get(&resolved).ok().flatten().is_some() {
+            return None;
+        }
+        self.source.asset_backing_extent(&resolved)
+    }
+    fn is_asset_range_cached(&self, path: &VfsPath, max_len: u64) -> bool {
+        let Ok(resolved) = self.resolve(path) else {
+            return true;
+        };
+        if self.retained.get(&resolved).ok().flatten().is_some() {
+            return true;
+        }
+        self.source.is_asset_range_cached(&resolved, max_len)
+    }
     fn open_asset(&self, path: &VfsPath) -> Result<Arc<dyn AssetReader>> {
         let path = self.resolve(path)?;
         if let Some(bytes) = self.retained.get(&path)? {

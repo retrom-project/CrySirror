@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and verify immutable CrySirror QLIE browser release assets and source archive."""
+"""Build and verify immutable CrySirror browser release assets (QLIE + N2System) and source archive."""
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +17,9 @@ ASSETS = (
     "qlie.mjs",
     "qlie-worker.mjs",
     "qlie_bg.wasm",
+    "n2system.mjs",
+    "n2system-worker.mjs",
+    "n2system_bg.wasm",
     "audio-worklet.mjs",
     "font.ttf",
     "LICENSE",
@@ -27,38 +30,39 @@ REPOSITORY = "https://github.com/retrom-project/CrySirror"
 BASELINE = "673bb4977612b3da4fb4f4c6055700b96e8900dc"
 TAG_RE = r"retrom-core-g673bb4977612-r[1-9][0-9]*(-rc\.[1-9][0-9]*)?"
 MAINT_BRANCH = "retrom/g673bb4977612"
+ADAPTER_ABI = "crysirror-host-v1"
 
 
 def verify(output: Path) -> None:
     metadata = json.loads((output / "rpg-runtime-release.json").read_text(encoding="utf-8"))
     expected = set(ASSETS) | {"crysirror-source.tar.gz", "rpg-runtime-release.json"}
     if {p.name for p in output.iterdir()} != expected:
-        raise ValueError("QLIE_RELEASE_FILE_SET_INVALID")
+        raise ValueError("CRYSIRROR_RELEASE_FILE_SET_INVALID")
     if (
         metadata["schemaVersion"] != 1
         or metadata["repository"] != REPOSITORY
         or not re.fullmatch(TAG_RE, metadata["tag"])
-        or metadata["adapterAbi"] != "qlie-host-v1"
+        or metadata["adapterAbi"] != ADAPTER_ABI
         or metadata["sourceCommits"] != {"engine": BASELINE}
     ):
-        raise ValueError("QLIE_RELEASE_IDENTITY_INVALID")
+        raise ValueError("CRYSIRROR_RELEASE_IDENTITY_INVALID")
     rows = metadata["files"] + [metadata["sourceArchive"]]
     if (
         len(rows) != len(ASSETS) + 1
         or {r["filename"] for r in rows} != expected - {"rpg-runtime-release.json"}
     ):
-        raise ValueError("QLIE_RELEASE_MANIFEST_INVALID")
+        raise ValueError("CRYSIRROR_RELEASE_MANIFEST_INVALID")
     for row in rows:
         path = output / row["filename"]
         if path.stat().st_size != row["sizeBytes"] or digest(path) != row["sha256"]:
-            raise ValueError("QLIE_RELEASE_HASH_MISMATCH: " + row["filename"])
+            raise ValueError("CRYSIRROR_RELEASE_HASH_MISMATCH: " + row["filename"])
     with tarfile.open(output / "crysirror-source.tar.gz") as archive:
         names = archive.getnames()
         if len(names) != len(set(names)) or any(
             ".." in Path(name).parts or name.startswith("/") or not name.startswith("crysirror/")
             for name in names
         ):
-            raise ValueError("QLIE_SOURCE_ARCHIVE_INVALID")
+            raise ValueError("CRYSIRROR_SOURCE_ARCHIVE_INVALID")
         identity = json.load(archive.extractfile("crysirror/.retrom-source.json"))
         rows_digest = hashlib.sha256(
             json.dumps(
@@ -66,7 +70,7 @@ def verify(output: Path) -> None:
             ).encode()
         ).hexdigest()
         if identity["commit"] != metadata["commit"] or rows_digest != metadata["sourceTreeSha256"]:
-            raise ValueError("QLIE_SOURCE_IDENTITY_MISMATCH")
+            raise ValueError("CRYSIRROR_SOURCE_IDENTITY_MISMATCH")
         for required in (
             "Cargo.lock",
             "Cargo.toml",
@@ -75,7 +79,7 @@ def verify(output: Path) -> None:
             "tools/build_retrom_candidate.py",
         ):
             if "crysirror/" + required not in names:
-                raise ValueError("QLIE_REBUILD_INPUT_MISSING: " + required)
+                raise ValueError("CRYSIRROR_REBUILD_INPUT_MISSING: " + required)
     print(
         json.dumps(
             {
@@ -95,19 +99,19 @@ def main() -> None:
         return
     tag = sys.argv[2]
     if git("status", "--porcelain"):
-        raise ValueError("QLIE_CLEAN_SOURCE_REQUIRED")
+        raise ValueError("CRYSIRROR_CLEAN_SOURCE_REQUIRED")
     if not re.fullmatch(TAG_RE, tag):
-        raise ValueError("QLIE_RELEASE_TAG_INVALID")
+        raise ValueError("CRYSIRROR_RELEASE_TAG_INVALID")
     subprocess.run(["git", "merge-base", "--is-ancestor", BASELINE, "HEAD"], cwd=ROOT, check=True)
     if "--check" not in sys.argv:
         reference = os.environ.get("RETROM_RELEASE_TAG_REF", "refs/tags/" + tag)
         if reference not in ("refs/tags/" + tag, "refs/retrom-release/" + tag):
-            raise ValueError("QLIE_RELEASE_TAG_REF_INVALID")
+            raise ValueError("CRYSIRROR_RELEASE_TAG_REF_INVALID")
         if (
             git("cat-file", "-t", reference) != "tag"
             or git("rev-list", "-n", "1", reference) != git("rev-parse", "HEAD")
         ):
-            raise ValueError("QLIE_ANNOTATED_TAG_REQUIRED")
+            raise ValueError("CRYSIRROR_ANNOTATED_TAG_REQUIRED")
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", "HEAD", MAINT_BRANCH], cwd=ROOT, check=True
         )

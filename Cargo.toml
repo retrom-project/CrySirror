@@ -115,7 +115,9 @@ members = [
     "crates/crysirror-majiro",
     "crates/crysirror-silky",
     "crates/crysirror-qlie",
+    "crates/crysirror-retrom-web",
     "crates/crysirror-qlie-web",
+    "crates/crysirror-n2system-web",
     "crates/crysirror-minori",
     "crates/crysirror-entisgls",
     "crates/crysirror-sugarpot",
@@ -184,6 +186,7 @@ crysirror-kid = { path = "crates/crysirror-kid" }
 crysirror-leaf = { path = "crates/crysirror-leaf" }
 crysirror-rscript = { path = "crates/crysirror-rscript" }
 crysirror-qlie = { path = "crates/crysirror-qlie" }
+crysirror-retrom-web = { path = "crates/crysirror-retrom-web" }
 crysirror-network = { path = "crates/crysirror-network", default-features = false }
 crysirror-io = { path = "crates/crysirror-io" }
 crysirror-tasks = { path = "crates/crysirror-tasks" }

@@ -8,7 +8,8 @@ rust-version.workspace = true
 [features]
 default = ["full-shaders", "glsl-translate"]
 full-shaders = []
-qlie-shaders = []
+vn-shaders = []
+qlie-shaders = ["vn-shaders"]
 glsl-translate = ["dep:naga"]
 
 [dependencies]

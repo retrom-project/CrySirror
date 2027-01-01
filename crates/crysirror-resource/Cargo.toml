@@ -8,13 +8,14 @@ description = "CPU archive registry, capability streams and scoped resource tran
 
 [features]
 default = ["full-resource"]
+aes = ["dep:aes"]
 magic-detect = ["dep:pure-magic", "dep:magic-db"]
 full-resource = [
     "dep:zip_codec",
     "dep:bzip2",
     "dep:lzma-rust2",
     "dep:md-5",
-    "dep:aes",
+    "aes",
     "dep:ctr",
     "dep:blowfish",
     "dep:num-bigint",

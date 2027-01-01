@@ -129,8 +129,13 @@ impl N2SystemVm {
                 None
             };
             let ids: Vec<_> = ids.into_iter().collect();
+            let before = match self.begin_screen_capture(host) {
+                Ok(job) => job,
+                Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
             state.legacy_transition = Some(Preparing {
-                before: host.begin_frame_capture(self.client)?,
+                before,
                 after: self.legacy_scene(host, &ids)?,
                 ids,
                 order,
@@ -201,7 +206,8 @@ impl N2SystemVm {
         let old = p.old.unwrap();
         let uploaded = host.publish_image_resource(self.client, id, old.clone())?;
         let path = uploaded.path.relative().to_owned();
-        self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":null,"order":[p.order,0],"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"paint":{"kind":"image","asset":path}}})],vec![])?;
+        let order = self.effective_priority(id, p.order);
+        self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":null,"order":[order,0],"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"blend":Self::n2_blend("normal"),"paint":{"kind":"image","asset":path}}})],vec![])?;
         self.captured_images.insert(id, path);
         self.legacy_transitions.insert(
             id,
@@ -224,6 +230,7 @@ impl N2SystemVm {
             state.wait = Wait::Actions {
                 ids: vec![id],
                 until: None,
+                hint: std::cell::Cell::new(0),
             };
         }
         self.machine.complete(&mut state.thread, Value::Null)?;

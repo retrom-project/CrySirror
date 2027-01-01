@@ -154,10 +154,27 @@ impl<T> OperationTable<T> {
     where
         T: Send + 'static,
     {
+        self.submit_deferred_with_prefetch(owner, generation, kind, pool, None, work)
+    }
+    /// Deferred submission with an optional host-backed prefetch span. On
+    /// single-threaded `wasm32`, the span is warmed asynchronously before
+    /// `work` runs in `browser_pump`.
+    pub fn submit_deferred_with_prefetch(
+        &mut self,
+        owner: u32,
+        generation: u64,
+        kind: &'static str,
+        pool: &TaskPool,
+        span: Option<crate::PrefetchSpan>,
+        work: impl FnOnce(Cancellation) -> Result<T> + Send + 'static,
+    ) -> Result<u64>
+    where
+        T: Send + 'static,
+    {
         self.admit(owner)?;
         let ticket = next_operation_id()?;
         let start = Box::new(move |permit: crate::TaskPermit| {
-            permit.spawn(move |cancel| {
+            permit.spawn_with_prefetch(span, move |cancel| {
                 cancel.check()?;
                 let result = work(cancel.clone())?;
                 cancel.check()?;

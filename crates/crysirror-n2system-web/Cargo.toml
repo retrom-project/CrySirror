@@ -1,0 +1,36 @@
+[package]
+name = "crysirror-n2system-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+encoding_rs = "0.8"
+log = "0.4"
+crysirror-core.workspace = true
+crysirror-tasks.workspace = true
+crysirror-resource = { path = "../crysirror-resource", default-features = false, features = ["aes"] }
+crysirror-formats-arc = { path = "../crysirror-formats-arc", default-features = false, features = ["n2system"] }
+crysirror-image = { path = "../crysirror-image", default-features = false, features = ["tga", "dds"] }
+crysirror-scene = { path = "../crysirror-scene", default-features = false }
+crysirror-text = { path = "../crysirror-text", default-features = false }
+crysirror-translation = { path = "../crysirror-translation", default-features = false }
+crysirror-audio = { path = "../crysirror-audio", default-features = false, features = ["mp3"] }
+crysirror-video = { path = "../crysirror-video", default-features = false, features = ["theora", "mpeg", "wmv"] }
+crysirror-runtime = { path = "../crysirror-runtime", default-features = false, features = ["arc-formats", "video-theora", "video-mpeg", "video-wmv"] }
+crysirror-n2system = { path = "../crysirror-n2system", default-features = false, features = ["runtime"] }
+crysirror-retrom-web.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+crysirror-wgpu = { path = "../crysirror-wgpu", default-features = false, features = ["vn-2d"] }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+js-sys = "=0.3.106"
+web-sys = { version = "=0.3.106", features = ["OffscreenCanvas"] }

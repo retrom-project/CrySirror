@@ -389,6 +389,12 @@ fn filter_gpu(f: &crysirror_scene::layer::LayerFilter,_viewport:[f32;4]) -> Filt
             if vertical { 8. } else { 7. },
             [amplitude, cycles, phase, 0., 0.],
         ),
+        Some(Distortion::RadialRipple {
+            center,
+            phase,
+            frequency,
+            amplitude,
+        }) => (11., [center[0], center[1], phase, frequency, amplitude]),
         Some(Distortion::ThresholdFade {
             fade,
             threshold,
@@ -1734,6 +1740,12 @@ impl Renderer {
         }
         if self.textures.contains_key(key) {
             return Ok(true);
+        }
+        if key.starts_with("image:") {
+            if let Some(texture) = self.recent_snapshots.take(key) {
+                self.textures.insert(key.to_owned(), texture);
+                return Ok(true);
+            }
         }
         let Some(image) = assets.image_for(ClientId(owner), asset)? else {
             return Ok(false);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Retrom QLIE WebAudio bridge (48 kHz stereo AudioWorklet + GainNode).
+// Retrom CrySirror WebAudio bridge (48 kHz stereo AudioWorklet + GainNode).
 
 export async function openAudio(workletURL) {
   let context;
@@ -11,7 +11,7 @@ export async function openAudio(workletURL) {
   const gain = context.createGain();
   try {
     await context.audioWorklet.addModule(workletURL);
-    const node = new AudioWorkletNode(context, "qlie-output", {
+    const node = new AudioWorkletNode(context, "crysirror-output", {
       outputChannelCount: [2],
       processorOptions: {
         inputSampleRate: 48000,

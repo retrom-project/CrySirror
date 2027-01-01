@@ -243,6 +243,26 @@ impl ChannelAudio {
         } else {
             None
         };
+        let prefetch = if self.jobs.nonblocking && !skip {
+            let extent = match &request {
+                AudioRequest::PlayAsset { source, .. } => storage.asset_backing_extent(&source.path),
+                AudioRequest::PlayResource { .. } => {
+                    resource.as_ref().and_then(|r| r.backing_extent())
+                }
+                _ => None,
+            };
+            extent.map(|(id, off, len)| {
+                let head = len.min(512 * 1024);
+                if len > head {
+                    let tail_len = len.min(64 * 1024);
+                    let tail_off = off.saturating_add(len.saturating_sub(tail_len));
+                    crysirror_tasks::trigger_prefetch_range(id, tail_off, tail_len);
+                }
+                (id, off, head)
+            })
+        } else {
+            None
+        };
         let charge = Arc::new(Charge::reserve(self.jobs.budget.clone(), bytes)?);
         let realtime = self.jobs.nonblocking;
         let pool = self.jobs.pool.clone();
@@ -349,11 +369,12 @@ impl ChannelAudio {
                 .jobs
                 .insert_ready(client, 0, "channel_audio", Product::Published)?
         } else if realtime {
-            self.jobs.jobs.submit_deferred(
+            self.jobs.jobs.submit_deferred_with_prefetch(
                 client,
                 0,
                 "channel_audio",
                 pool.as_ref().unwrap(),
+                prefetch,
                 work,
             )?
         } else {

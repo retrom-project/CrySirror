@@ -96,6 +96,16 @@ impl<'a> Arguments<'a> {
                 .get(*id as usize)
                 .copied()
                 .context("N2System constant range"),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if let Some(Value::Constant(id)) = Value::constant(trimmed) {
+                    return CONSTANTS
+                        .get(id as usize)
+                        .copied()
+                        .context("N2System constant range");
+                }
+                bail!("N2System unknown constant {s:?} at argument {}", at + 1)
+            }
             _ => bail!("N2System constant argument {}", at + 1),
         }
     }
@@ -109,10 +119,16 @@ impl<'a> Arguments<'a> {
         let rgb = match self.value(at) {
             Value::Number(_) => self.integer(at)? as u32,
             Value::String(s) => {
-                if let Ok(rgb) = u32::from_str_radix(s.trim_start_matches('#'), 16) {
-                    rgb
+                let trimmed = s.trim();
+                let hex = trimmed
+                    .strip_prefix('#')
+                    .or_else(|| trimmed.strip_prefix("0x"))
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                if (5..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    u32::from_str_radix(&hex[hex.len().saturating_sub(6)..], 16)?
                 } else {
-                    return color_named(s);
+                    return color_named(trimmed);
                 }
             }
             Value::Constant(_) => return color_named(self.constant(at)?),
@@ -151,14 +167,23 @@ pub fn coordinate(
     parent_size: f32,
     axis: usize,
 ) -> Result<f32> {
+    let resolved_const = match value {
+        Value::Constant(id) => Some(
+            CONSTANTS
+                .get(*id as usize)
+                .copied()
+                .context("N2System coordinate constant")?,
+        ),
+        Value::String(s) => match Value::constant(s.trim()) {
+            Some(Value::Constant(id)) => CONSTANTS.get(id as usize).copied(),
+            _ => None,
+        },
+        _ => None,
+    };
     let n = match value {
         Value::Number(n) => *n,
         Value::Delta(n) => current + n,
-        Value::Constant(id) => match CONSTANTS
-            .get(*id as usize)
-            .copied()
-            .context("N2System coordinate constant")?
-        {
+        _ if resolved_const.is_some() => match resolved_const.unwrap() {
             "Inherit" => 0.,
             "Center" | "Middle" => (parent_size - size) * 0.5,
             "InLeft" if axis == 0 => 0.,
@@ -175,6 +200,14 @@ pub fn coordinate(
             "OutBottom" | "Bottom" if axis == 1 => parent_size,
             name => bail!("N2System coordinate {name} on axis {axis}"),
         },
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(delta) = trimmed.strip_prefix('@') {
+                current + delta.parse::<f32>().context("N2System delta coordinate")?
+            } else {
+                trimmed.parse::<f32>().context("N2System numeric coordinate")?
+            }
+        }
         _ => bail!("N2System numeric/alignment coordinate required"),
     };
     ensure!(n.is_finite(), "N2System nonfinite coordinate");

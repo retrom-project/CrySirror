@@ -198,8 +198,16 @@ pub(crate) fn begin(
     let permit = pool.reserve().map_err(|e| if e.is::<crysirror_tasks::CapacityExceeded>() {
         Error::Limit("image preparation task capacity")
     } else {Error::Io(e.to_string())})?;
+    let prefetch = match &input {
+        ImageInput::Asset { path, .. } => {
+            crysirror_core::path::VfsPath::new(crysirror_core::path::Mount::Asset, path)
+                .ok()
+                .and_then(|p| storage.asset_backing_extent(&p))
+        }
+        _ => None,
+    };
     let task = permit
-        .spawn(move |cancel| {
+        .spawn_with_prefetch(prefetch, move |cancel| {
             let _scratch = scratch;
             cancel.check()?;
             let context = ImageLoad {

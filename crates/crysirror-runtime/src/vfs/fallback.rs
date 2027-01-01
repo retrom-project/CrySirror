@@ -57,6 +57,13 @@ impl VfsProvider for LooseFirst {
             _ => None,
         }
     }
+    fn backing_extent(&self, relative: &str) -> Option<(u32, u64, u64)> {
+        let path = self.path(relative).ok()?;
+        match self.metadata(&path) {
+            Ok(None) => self.provider.backing_extent(relative),
+            _ => None,
+        }
+    }
     fn read(&self, relative: &str) -> Result<Vec<u8>> {
         let path = self.path(relative)?;
         match self.metadata(&path)? {

@@ -9,14 +9,6 @@ pub enum MotionOp {
 }
 
 #[inline]
-fn op_store(op: MotionOp, dst: &mut u8, val: u8) {
-    match op {
-        MotionOp::Put => *dst = val,
-        MotionOp::Avg => *dst = avg_u8(*dst, val),
-    }
-}
-
-#[inline]
 fn interp_2tap(a: u8, b: u8) -> u8 {
     avg_u8(a, b)
 }
@@ -60,41 +52,133 @@ impl MotionCompensator {
         scratch: &mut [u8],
         scratch_stride: usize,
     ) {
-        emulated_edge_mc(
-            scratch,
-            src,
-            scratch_stride as isize,
-            src_stride as isize,
-            bw + 1,
-            bh + 1,
-            src_x,
-            src_y,
-            w,
-            h,
-        );
-
         let dx = (dxy & 1) as usize;
         let dy = ((dxy >> 1) & 1) as usize;
+        let need_w = bw + dx;
+        let need_h = bh + dy;
 
-        for yy in 0..bh {
-            for xx in 0..bw {
-                let base = yy * scratch_stride + xx;
-                let a = scratch[base];
-                let val = match (dx, dy) {
-                    (0, 0) => a,
-                    (1, 0) => interp_2tap(a, scratch[base + 1]),
-                    (0, 1) => interp_2tap(a, scratch[base + scratch_stride]),
-                    (1, 1) => interp_4tap(
-                        a,
-                        scratch[base + 1],
-                        scratch[base + scratch_stride],
-                        scratch[base + scratch_stride + 1],
-                    ),
-                    _ => a,
-                };
-                let di = (dst_y + yy) * dst_stride + (dst_x + xx);
-                op_store(op, &mut dst[di], val);
+        let interior_ok = src_x >= 0
+            && src_y >= 0
+            && src_x + need_w as isize <= w
+            && src_y + need_h as isize <= h
+            && need_h > 0
+            && (src_y as usize + need_h - 1)
+                .checked_mul(src_stride)
+                .and_then(|row| row.checked_add(src_x as usize + need_w))
+                .is_some_and(|end| end <= src.len());
+
+        let (s_buf, s_stride, s_x, s_y): (&[u8], usize, usize, usize) = if interior_ok {
+            (src, src_stride, src_x as usize, src_y as usize)
+        } else {
+            emulated_edge_mc(
+                scratch,
+                src,
+                scratch_stride as isize,
+                src_stride as isize,
+                bw + 1,
+                bh + 1,
+                src_x,
+                src_y,
+                w,
+                h,
+            );
+            (scratch, scratch_stride, 0, 0)
+        };
+
+        match (op, dx, dy) {
+            (MotionOp::Put, 0, 0) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    dst[d0..d0 + bw].copy_from_slice(&s_buf[s0..s0 + bw]);
+                }
             }
+            (MotionOp::Put, 1, 0) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let sr = &s_buf[s0..s0 + bw + 1];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = interp_2tap(sr[xx], sr[xx + 1]);
+                    }
+                }
+            }
+            (MotionOp::Put, 0, 1) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let s1 = s0 + s_stride;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let r0 = &s_buf[s0..s0 + bw];
+                    let r1 = &s_buf[s1..s1 + bw];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = interp_2tap(r0[xx], r1[xx]);
+                    }
+                }
+            }
+            (MotionOp::Put, 1, 1) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let s1 = s0 + s_stride;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let r0 = &s_buf[s0..s0 + bw + 1];
+                    let r1 = &s_buf[s1..s1 + bw + 1];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = interp_4tap(r0[xx], r0[xx + 1], r1[xx], r1[xx + 1]);
+                    }
+                }
+            }
+            (MotionOp::Avg, 0, 0) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let sr = &s_buf[s0..s0 + bw];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = avg_u8(dr[xx], sr[xx]);
+                    }
+                }
+            }
+            (MotionOp::Avg, 1, 0) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let sr = &s_buf[s0..s0 + bw + 1];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = avg_u8(dr[xx], interp_2tap(sr[xx], sr[xx + 1]));
+                    }
+                }
+            }
+            (MotionOp::Avg, 0, 1) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let s1 = s0 + s_stride;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let r0 = &s_buf[s0..s0 + bw];
+                    let r1 = &s_buf[s1..s1 + bw];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = avg_u8(dr[xx], interp_2tap(r0[xx], r1[xx]));
+                    }
+                }
+            }
+            (MotionOp::Avg, _, _) => {
+                for yy in 0..bh {
+                    let s0 = (s_y + yy) * s_stride + s_x;
+                    let s1 = s0 + s_stride;
+                    let d0 = (dst_y + yy) * dst_stride + dst_x;
+                    let r0 = &s_buf[s0..s0 + bw + 1];
+                    let r1 = &s_buf[s1..s1 + bw + 1];
+                    let dr = &mut dst[d0..d0 + bw];
+                    for xx in 0..bw {
+                        dr[xx] = avg_u8(dr[xx], interp_4tap(r0[xx], r0[xx + 1], r1[xx], r1[xx + 1]));
+                    }
+                }
+            }
+            (MotionOp::Put, _, _) => unreachable!(),
         }
     }
 

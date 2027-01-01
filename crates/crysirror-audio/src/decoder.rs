@@ -129,6 +129,12 @@ pub trait AudioSource: Send {
     fn buffer_status(&self) -> Option<SourceBufferStatus> {
         None
     }
+    /// Optional host-managed byte range `(file_id, offset, len)` for the next
+    /// streaming read chunk so cooperative `wasm32` workers can warm it
+    /// asynchronously before calling `read()`.
+    fn read_backing_prefetch_span(&self, _seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        None
+    }
 }
 
 /// Unified resident-resource decoder used by channels, data-VM playback and
@@ -800,9 +806,130 @@ impl MediaSource for AssetMedia {
         Some(self.0.len())
     }
 }
+struct CursorTrackingReader {
+    inner: Arc<dyn AssetReader>,
+    last_end: Arc<std::sync::atomic::AtomicU64>,
+}
+impl AssetReader for CursorTrackingReader {
+    fn len(&self) -> crysirror_core::Result<u64> {
+        self.inner.len()
+    }
+    fn is_immutable(&self) -> bool {
+        self.inner.is_immutable()
+    }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        self.inner.backing_extent()
+    }
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+        let n = self.inner.read_at(offset, output)?;
+        if n > 0 {
+            self.last_end
+                .store(offset.saturating_add(n as u64), std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
+struct TrackedBackingSource {
+    inner: Box<dyn AudioSource>,
+    backing: (u32, u64, u64),
+    last_end: Arc<std::sync::atomic::AtomicU64>,
+}
+impl AudioSource for TrackedBackingSource {
+    fn configure_output(&mut self, policy: AudioDecodePolicy) {
+        self.inner.configure_output(policy);
+    }
+    fn has_replay_gain(&self) -> bool {
+        self.inner.has_replay_gain()
+    }
+    fn language(&self) -> Option<&str> {
+        self.inner.language()
+    }
+    fn channel_count(&self) -> Option<u16> {
+        self.inner.channel_count()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn frame_count(&self) -> Option<u64> {
+        self.inner.frame_count()
+    }
+    fn read(&mut self, out: &mut [StereoFrame]) -> Result<usize> {
+        self.inner.read(out)
+    }
+    fn seek(&mut self, frame: u64) -> Result<()> {
+        self.inner.seek(frame)
+    }
+    fn poll_read(&mut self, out: &mut [StereoFrame]) -> Result<SourceRead> {
+        self.inner.poll_read(out)
+    }
+    fn poll_seek(&mut self, frame: u64) -> Result<bool> {
+        self.inner.poll_seek(frame)
+    }
+    fn service(&mut self) -> Result<()> {
+        self.inner.service()
+    }
+    fn read_position(&self) -> Option<u64> {
+        self.inner.read_position()
+    }
+    fn is_nonblocking(&self) -> bool {
+        self.inner.is_nonblocking()
+    }
+    fn track_count(&self) -> usize {
+        self.inner.track_count()
+    }
+    fn take_tracks(&mut self) -> Option<Vec<(Box<dyn AudioSource>, f32)>> {
+        self.inner.take_tracks()
+    }
+    fn buffer_status(&self) -> Option<SourceBufferStatus> {
+        self.inner.buffer_status()
+    }
+    fn read_backing_prefetch_span(&self, seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        let (file_id, base_off, base_len) = self.backing;
+        let pos = match seek_ratio {
+            Some((target, total)) if total > 0 => {
+                (u128::from(base_len) * u128::from(target.min(total)) / u128::from(total)) as u64
+            }
+            _ => self.last_end.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        if pos >= base_len {
+            return None;
+        }
+        let start = base_off.checked_add(pos)?;
+        let len = (base_len - pos).min(256 * 1024);
+        Some((file_id, start, len))
+    }
+}
+
 /// Shared capability reader used by modern and native audio. Open/probe on a
 /// worker in realtime hosts; callers retain responsibility for admission.
 pub fn open_asset(
+    reader: Arc<dyn AssetReader>,
+    extension: Option<&str>,
+) -> Result<Box<dyn AudioSource>> {
+    let backing = reader.backing_extent();
+    let last_end = backing.map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let reader: Arc<dyn AssetReader> = if let Some(ref tracker) = last_end {
+        Arc::new(CursorTrackingReader {
+            inner: reader,
+            last_end: tracker.clone(),
+        })
+    } else {
+        reader
+    };
+    let opened = open_asset_inner(reader, extension)?;
+    if let (Some(backing), Some(last_end)) = (backing, last_end) {
+        Ok(Box::new(TrackedBackingSource {
+            inner: opened,
+            backing,
+            last_end,
+        }))
+    } else {
+        Ok(opened)
+    }
+}
+
+fn open_asset_inner(
     reader: Arc<dyn AssetReader>,
     extension: Option<&str>,
 ) -> Result<Box<dyn AudioSource>> {

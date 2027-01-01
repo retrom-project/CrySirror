@@ -6,21 +6,60 @@ use super::*;
 use crate::text::{self, Page, Part};
 use crysirror_text::line_viewport::LineViewport;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BacklogCp {
+    pub style: text::Style,
+    pub width: u32,
+    pub rows: u32,
+    pub pitch: u32,
+}
+
 pub(super) struct Backlog {
-    style: text::Style,
-    width: u32,
-    rows: u32,
-    pitch: u32,
-    revision: Option<u64>,
-    pending: Option<Task<(u64, text::Layout)>>,
-    layout: Option<text::Layout>,
-    first: Option<u32>,
+    pub(super) style: text::Style,
+    pub(super) width: u32,
+    pub(super) rows: u32,
+    pub(super) pitch: u32,
+    pub(super) revision: Option<u64>,
+    pub(super) pending: Option<Task<(u64, text::Layout)>>,
+    pub(super) layout: Option<text::Layout>,
+    pub(super) first: Option<u32>,
+}
+impl Backlog {
+    pub(super) fn snapshot(&self) -> BacklogCp {
+        BacklogCp {
+            style: self.style.clone(),
+            width: self.width,
+            rows: self.rows,
+            pitch: self.pitch,
+        }
+    }
+    pub(super) fn from_cp(cp: BacklogCp) -> Self {
+        Self {
+            style: cp.style,
+            width: cp.width,
+            rows: cp.rows,
+            pitch: cp.pitch,
+            revision: None,
+            pending: None,
+            layout: None,
+            first: None,
+        }
+    }
 }
 impl N2SystemVm {
-    pub(super) fn append_backlog(&mut self, mut text: String) -> Result<()> {
+    pub(super) fn append_backlog(&mut self, text: String) -> Result<()> {
+        self.append_backlog_entry(text, String::new(), String::new())
+    }
+    pub(super) fn append_backlog_entry(
+        &mut self,
+        text: String,
+        voice: String,
+        speaker: String,
+    ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
+        let mut text: String = text.chars().map(text::normalize_display_char).collect();
         if self.history_newline {
             text.insert(0, '\n');
         }
@@ -31,7 +70,7 @@ impl N2SystemVm {
         self.machine
             .variables
             .insert("SYSTEM_last_text".into(), Value::String(text.clone()));
-        self.history.push((text, String::new(), String::new()));
+        self.history.push((text, voice, speaker));
         self.history_newline = false;
         self.history_revision = self
             .history_revision
@@ -59,12 +98,22 @@ impl N2SystemVm {
             );
             Ok(value)
         };
-        let x = number("SYSTEM_backlog_position_x", 0.)?;
-        let y = number("SYSTEM_backlog_position_y", 0.)?;
-        let pitch = number("SYSTEM_backlog_row_interval", self.style.size as f32)? as u32;
-        let rows = number("SYSTEM_backlog_row_max", 12.)? as u32;
+        let default_x = (self.config.canvas[0] as f32 * 0.10).round();
+        let default_y = (self.config.canvas[1] as f32 * 0.15).round();
+        let default_pitch = (self.style.size as f32 * 1.5)
+            .round()
+            .max(self.style.size as f32);
+        let x = number("SYSTEM_backlog_position_x", default_x)?;
+        let y = number("SYSTEM_backlog_position_y", default_y)?;
+        let pitch = number("SYSTEM_backlog_row_interval", default_pitch)? as u32;
+        let rows = number("SYSTEM_backlog_row_max", 14.)? as u32;
         let cell = number("SYSTEM_backlog_character_width", self.style.size as f32)? as u32;
-        let width = cell.checked_mul(32).context("N2System backlog width")?;
+        let cols = self.backlog_word_in_row.unwrap_or(26);
+        let raw_width = cell.checked_mul(cols).context("N2System backlog width")?;
+        let max_width = self.config.canvas[0]
+            .saturating_sub(x.max(0.) as u32)
+            .max(cell);
+        let width = raw_width.min(max_width);
         let height = rows.checked_mul(pitch).context("N2System backlog height")?;
         ensure!(
             width > 0 && width <= 16384 && height > 0 && height <= 16384,
@@ -79,7 +128,7 @@ impl N2SystemVm {
         )?;
         let mut command = self.entity_group(id)?;
         command["layer"]["rect"] = json!([x, y, width, height]);
-        command["layer"]["order"] = json!([args.priority(1)?, 0]);
+        command["layer"]["order"] = json!([self.effective_priority(id, args.priority(1)?), 1]);
         self.submit(host, vec![command], vec![])?;
         self.backlogs.insert(
             id,
@@ -122,6 +171,8 @@ impl N2SystemVm {
                 }
                 let page = Page {
                     vertical_glyphs: backlog.style.vertical_glyphs,
+                    auto_width: false,
+                    style: Some(backlog.style.clone()),
                     parts: vec![Part::Text(plain, backlog.style.clone())],
                     bounds: [backlog.width, 32767],
                     spacing: [0, backlog.pitch as i32],

@@ -87,6 +87,12 @@ pub trait AssetReader: Send + Sync {
     fn is_immutable(&self) -> bool {
         false
     }
+    /// Optional host-managed backing extent `(file_id, offset, len)` for
+    /// non-blocking async prefetch on streaming/WAN hosts. Returns `None` for
+    /// in-memory or non-addressed readers.
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        None
+    }
 }
 
 /// Bounded fallback for in-memory/provider assets; disk hosts can stream.
@@ -1401,6 +1407,9 @@ pub enum EngineQuery {
     InputRouteReceiver(u32),
     InputRouteStats,
     Layer(u32),
+    /// Lightweight layer metadata (parent, visible, opacity, rect, order)
+    /// without serializing paint payloads (glyph runs / projected meshes) or filters.
+    LayerSummary(u32),
     LayerCrossfade(u32),
     /// Snapshot of the active screen transition owned by this client.
     /// Returns JSON null when absent or owned by another client.
@@ -1552,6 +1561,18 @@ pub trait ClientStorage: Send + Sync {
         Err(crate::Error::Unsupported("worker atomic storage write"))
     }
     fn read(&self, path: &VfsPath) -> Result<Vec<u8>>;
+    /// Zero-I/O lookup of the host-managed backing extent `(file_id, offset, len)`
+    /// for an asset (covering loose files and both streaming & compressed
+    /// archive entries). Returns `None` when already resident in memory or unknown.
+    fn asset_backing_extent(&self, _path: &VfsPath) -> Option<(u32, u64, u64)> {
+        None
+    }
+    /// Fast non-blocking check whether the first `max_len` bytes of `path` are
+    /// immediately readable without blocking on remote/WAN I/O. Defaults to
+    /// `true` so local disk and in-memory hosts keep their synchronous fast paths.
+    fn is_asset_range_cached(&self, _path: &VfsPath, _max_len: u64) -> bool {
+        true
+    }
     /// Open only the asset namespace. Default providers use bounded memory;
     /// filesystem hosts override this to stream without reading the full pack.
     fn open_asset(&self, path: &VfsPath) -> Result<Arc<dyn AssetReader>> {
@@ -1647,6 +1668,11 @@ pub struct UploadedImage {
 }
 
 pub trait ImageMetadata: Send + Sync {
+    /// Zero-I/O lookup of the host-managed backing extent `(file_id, offset, len)`
+    /// for an image asset path, if backed by a streaming/WAN store.
+    fn asset_backing_extent(&self, _asset: &str) -> Option<(u32, u64, u64)> {
+        None
+    }
     /// Decode an integer-label image on workers. Source palette indices are
     /// preserved independently of display colours/alpha. A minimum extent
     /// repeats smaller source axes; larger decoded axes are retained.

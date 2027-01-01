@@ -38,6 +38,10 @@ pub(super) struct Movie {
     pub looping: bool,
     pub gain: f32,
     pub surface: String,
+    #[serde(default)]
+    pub alpha: bool,
+    #[serde(default)]
+    pub media_id: u32,
 }
 impl N2SystemVm {
     pub(super) fn sound_ready(&mut self, host: &mut dyn HostServices, id: u32) -> Result<bool> {
@@ -201,27 +205,76 @@ impl N2SystemVm {
             }
             Builtin::SoundEffect => {
                 // The shipped NSS declares DirectSound's Echo argument order:
-                // wet/dry percent, feedback percent, left/right milliseconds.
-                let kind = args.string(1)?.to_ascii_uppercase();
+                // wet/dry percent, feedback percent, left/right milliseconds,
+                // as well as 2-argument DirectSound I3DL2 reverb presets.
+                let kind = args.string(1)?.trim().to_ascii_uppercase();
                 let echo = if kind == "ECHO" {
                     Some(crysirror_core::service::StereoEchoSpec {
-                        wet: args.integer(2)? as f32 / 100., feedback: args.integer(3)? as f32 / 100.,
-                        delay_ms: [args.time(4)? as f32, args.time(5)? as f32],
+                        wet: (if args.len() > 2 { args.integer(2)? } else { 50 }) as f32 / 100.,
+                        feedback: (if args.len() > 3 { args.integer(3)? } else { 50 }) as f32 / 100.,
+                        delay_ms: [
+                            (if args.len() > 4 { args.time(4)? } else { 200 }) as f32,
+                            (if args.len() > 5 { args.time(5)? } else { 200 }) as f32,
+                        ],
                         cross_feedback: if args.len() > 6 { args.truth(6)? } else { false },
                     })
-                } else { None };
+                } else {
+                    None
+                };
                 // Trial 414580/454470/482730: Chorus takes wet, depth,
                 // feedback and delay; sine frequency 1.3 Hz and phase +90°.
                 // 482630 fixes WavesReverb to 0 dB gains, 1000 ms, HF .001.
+                // 2-arg I3DL2 reverb presets (QUARRY/HALLWAY/SEWERPIPE/CONCERTHALL/...)
+                // map onto shared StereoEffectSpec::Reverb.
                 let effect = match kind.as_str() {
                     "CHORUS" => Some(crysirror_core::service::StereoEffectSpec::Chorus {
-                        wet: args.integer(2)? as f32 / 100., depth: args.integer(3)? as f32 / 100.,
-                        feedback: args.integer(4)? as f32 / 100., delay_ms: args.time(5)? as f32,
-                        frequency_hz: 1.3, phase_degrees: 90.,
+                        wet: (if args.len() > 2 { args.integer(2)? } else { 50 }) as f32 / 100.,
+                        depth: (if args.len() > 3 { args.integer(3)? } else { 10 }) as f32 / 100.,
+                        feedback: (if args.len() > 4 { args.integer(4)? } else { 25 }) as f32 / 100.,
+                        delay_ms: (if args.len() > 5 { args.time(5)? } else { 16 }) as f32,
+                        frequency_hz: 1.3,
+                        phase_degrees: 90.,
                     }),
                     "WAVESREVERB" => Some(crysirror_core::service::StereoEffectSpec::Reverb {
-                        input_gain: 1., wet: 1., decay_seconds: 1., damping: 0.999,
+                        input_gain: 1.,
+                        wet: 1.,
+                        decay_seconds: 1.,
+                        damping: 0.999,
                     }),
+                    "CONCERTHALL" | "AUDITORIUM" | "ARENA" | "HANGAR" | "CAVE" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.65,
+                            decay_seconds: 3.0,
+                            damping: 0.5,
+                        })
+                    }
+                    "SEWERPIPE" | "UNDERWATER" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.75,
+                            decay_seconds: 2.8,
+                            damping: 0.85,
+                        })
+                    }
+                    "HALLWAY" | "CARPETEDHALLWAY" | "ALLEY" | "QUARRY" | "STONEROOM"
+                    | "BATHROOM" | "PARKINGLOT" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.5,
+                            decay_seconds: 1.5,
+                            damping: 0.6,
+                        })
+                    }
+                    "GENERIC" | "ROOM" | "LIVINGROOM" | "FOREST" | "CITY" | "MOUNTAINS"
+                    | "PLAIN" | "REVERB" => {
+                        Some(crysirror_core::service::StereoEffectSpec::Reverb {
+                            input_gain: 1.,
+                            wet: 0.35,
+                            decay_seconds: 1.0,
+                            damping: 0.7,
+                        })
+                    }
                     // Native 454470/482C50 removes the effect for other names.
                     _ => None,
                 };
@@ -241,7 +294,16 @@ impl N2SystemVm {
             Builtin::CreateSound => {
                 // AudioEntity(77a93db4) retains the source identity and opens
                 // playback lazily. Do not snapshot every BGM at startup.
-                let source = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(2)?)?;
+                let requested = args.string(2)?;
+                let Ok(source) = self.resolve_asset(&requested) else {
+                    log::warn!("N2System CreateSound skipped missing asset {requested:?}");
+                    host.append_log(
+                        self.client,
+                        &format!("N2System: CreateSound has no audio source {requested:?}; nothing created"),
+                    )?;
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                };
                 let kind = args.constant(1)?;
                 ensure!(
                     matches!(kind, "BGM" | "SE" | "Voice"),
@@ -266,8 +328,16 @@ impl N2SystemVm {
                 let id = if let Some(id) = state.movie_init {
                     id
                 } else {
-                    let source =
-                        resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+                    let requested = args.string(6)?;
+                    let Ok(source) = self.resolve_asset(&requested) else {
+                        log::warn!("N2System CreateMovie skipped missing asset {requested:?}");
+                        host.append_log(
+                            self.client,
+                            &format!("N2System: CreateMovie has no video source {requested:?}; nothing created"),
+                        )?;
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    };
                     let alpha = args.truth(5)?;
                     let looping = args.truth(4)?;
                     let gain = if args.len() > 7 {
@@ -276,12 +346,19 @@ impl N2SystemVm {
                         1.
                     };
                     let id = self.create(host, current, &args.string(0)?, Kind::Visual, [1.; 2])?;
+                    let media_id = self.alloc_media_id()?;
                     let request = if alpha {
-                        MediaRequest::PlayAlpha { id, asset: source.clone(), looping, audio: true, gain }
+                        MediaRequest::PlayAlpha { id: media_id, asset: source.clone(), looping, audio: true, gain }
                     } else {
-                        MediaRequest::Play { id, asset: source.clone(), looping, audio: true, gain }
+                        MediaRequest::Play { id: media_id, asset: source.clone(), looping, audio: true, gain }
                     };
-                    let surface = host.media_request(self.client, request)?.relative().to_owned();
+                    let surface = match host.media_request(self.client, request) {
+                        Ok(s) => s.relative().to_owned(),
+                        Err(e) => {
+                            self.free_media_id(media_id);
+                            return Err(e.into());
+                        }
+                    };
                     self.movies.insert(
                         id,
                         Movie {
@@ -289,16 +366,32 @@ impl N2SystemVm {
                             looping,
                             gain,
                             surface,
+                            alpha,
+                            media_id,
                         },
                     );
                     state.movie_init = Some(id);
                     id
                 };
-                let info = host.media_info(self.client, id)?;
-                ensure!(
-                    info.phase != MediaPhase::Failed,
-                    "N2System video decoder failed"
-                );
+                let media_id = self.movies[&id].media_id;
+                let info = host.media_info(self.client, media_id)?;
+                if matches!(info.phase, MediaPhase::Failed)
+                    || (info.size.is_none()
+                        && matches!(info.phase, MediaPhase::Ended | MediaPhase::Stopped))
+                {
+                    log::warn!(
+                        "N2System CreateMovie unavailable/failed for entity {id} ({:?}), continuing gracefully",
+                        info.phase
+                    );
+                    if let Some(movie) = self.movies.remove(&id) {
+                        let _ = host.media_request(self.client, MediaRequest::Remove { id: movie.media_id });
+                        self.free_media_id(movie.media_id);
+                    }
+                    self.destroy(host, id)?;
+                    state.movie_init = None;
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                }
                 let Some(size) = info.size else {
                     return Ok(false);
                 };
@@ -306,7 +399,9 @@ impl N2SystemVm {
                 let parent = self.entities.render_parent(id)?;
                 let x = self.native_position(host, id, args.value(2), 0., size[0] as f32, 0)?;
                 let y = self.native_position(host, id, args.value(3), 0., size[1] as f32, 1)?;
-                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[args.priority(1)?,0],"rect":[x,y,size[0],size[1]],"paint":{"kind":"image","asset":self.movies[&id].surface}}})],vec![])?;
+                let order = self.effective_priority(id, args.priority(1)?);
+                let blend = self.layer_blend_for(id, "normal");
+                self.submit(host,vec![json!({"op":"put","layer":{"id":id,"parent":parent,"order":[order,0],"rect":[x,y,size[0],size[1]],"blend":blend,"paint":{"kind":"image","asset":self.movies[&id].surface}}})],vec![])?;
                 state.movie_init = None;
             }
             Builtin::SetLoopPoint => {
@@ -346,8 +441,11 @@ impl N2SystemVm {
             }
             Builtin::SetPan => {
                 let duration = args.time(1)?;
-                let pan = (args.integer(2)? as f32 / 100. + 1.) * 0.5;
-                ensure!((0. ..=1.).contains(&pan), "N2System pan range");
+                // Native N2System pan uses milli-units `[-1000, 1000]` (matching
+                // `SetVolume`/`Fade`/`Zoom`); clamp to `[0.0, 1.0]` rather than
+                // aborting playback on out-of-range script values.
+                let pan = ((args.integer(2)? as f32 / 1000.) + 1.) * 0.5;
+                let pan = pan.clamp(0., 1.);
                 for id in self.query(current, &args.string(0)?)? {
                     if let Some(resource) = self.sound_resources.get_mut(&id) {
                         resource.pan = pan;
@@ -399,11 +497,11 @@ impl N2SystemVm {
                                     position.saturating_mul(rate) / 1000,
                                 )?);
                             }
-                        } else if self.movies.contains_key(&id) {
+                        } else if let Some(movie) = self.movies.get(&id) {
                             host.media_request(
                                 self.client,
                                 MediaRequest::Seek {
-                                    id,
+                                    id: movie.media_id,
                                     position_ms: position,
                                 },
                             )?;
@@ -450,8 +548,8 @@ impl N2SystemVm {
                             Builtin::PassageTime => position,
                             _ => duration.saturating_sub(position),
                         };
-                    } else if self.movies.contains_key(&id) {
-                        let info = host.media_info(self.client, id)?;
+                    } else if let Some(movie) = self.movies.get(&id) {
+                        let info = host.media_info(self.client, movie.media_id)?;
                         if info.phase == MediaPhase::Loading {
                             return Ok(false);
                         }

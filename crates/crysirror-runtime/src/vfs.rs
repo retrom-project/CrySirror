@@ -600,6 +600,24 @@ impl ClientStorage for CapStorage {
         Ok(self.dir(mount).metadata(if relative.is_empty(){"."}else{relative}).map_err(io)?.permissions().readonly())
     }
 
+    fn asset_backing_extent(&self, path: &VfsPath) -> Option<(u32, u64, u64)> {
+        if path.mount() != Mount::Asset {
+            return None;
+        }
+        for (point, provider) in provider_snapshot(&self.providers).iter() {
+            let Some(rest) = strip_mount(point, path.relative()) else {
+                continue;
+            };
+            if let Some(extent) = provider.backing_extent(rest) {
+                return Some(extent);
+            }
+            if provider.exists(rest) {
+                return None;
+            }
+        }
+        None
+    }
+
     fn copy_file(&self,source:&VfsPath,target:&VfsPath,replace_read_only:bool)->Result<()>{
         if target.mount()==Mount::Asset{return Err(Error::ReadOnly);}
         let source_dir=self.dir(source.mount());

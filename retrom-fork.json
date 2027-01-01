@@ -13,11 +13,18 @@
     }
   ],
   "releaseTagPattern": "^retrom-core-g673bb4977612-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
-  "adapterAbi": "qlie-host-v1",
+  "adapterAbi": "crysirror-host-v1",
+  "targetAbis": {
+    "qlie": "qlie-host-v1",
+    "n2system": "n2system-host-v1"
+  },
   "releaseAssets": [
     "qlie.mjs",
     "qlie-worker.mjs",
     "qlie_bg.wasm",
+    "n2system.mjs",
+    "n2system-worker.mjs",
+    "n2system_bg.wasm",
     "audio-worklet.mjs",
     "font.ttf",
     "LICENSE",

@@ -146,8 +146,14 @@ impl N2SystemVm {
                                 .as_ref()
                                 .context("N2System stencil images")?
                                 .clone();
-                            match self.pool.as_ref().context("N2System stencil pool")?.spawn(
-                                move |cancel| {
+                            let prefetch = images
+                                .asset_backing_extent(&asset)
+                                .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+                            match self
+                                .pool
+                                .as_ref()
+                                .context("N2System stencil pool")?
+                                .spawn_with_prefetch(prefetch, move |cancel| {
                                     cancel.check()?;
                                     let size = images.size(&asset)?;
                                     cancel.check()?;
@@ -171,7 +177,11 @@ impl N2SystemVm {
             } else {
                 // Native4915F0 failure falls back to491B80's current frame.
                 preparation.capturing = true;
-                preparation.job = Some(host.begin_frame_capture(self.client)?);
+                match self.begin_screen_capture(host) {
+                    Ok(job) => preparation.job = Some(job),
+                    Err(Error::Limit("Canvas capture jobs")) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
             }
             state.stencil_preparation = Some(preparation);
         }

@@ -76,12 +76,24 @@ impl N2SystemVm {
         ensure!(args.len() == 2, "N2System SetTone signature");
         if state.tone.is_none() {
             let selector = args.string(1)?;
-            let (bytes, _, invalid) = encoding_rs::SHIFT_JIS.encode(&selector);
-            ensure!(!invalid && bytes.len() <= 4096, "N2System tone selector");
-            let mode: u32 = bytes
-                .iter()
-                .map(|&v| u32::from(if v >= 0x5a { v - 32 } else { v }))
-                .sum();
+            let mode = match selector.trim().to_ascii_uppercase().as_str() {
+                "" | "NULL" | "NONE" => 315,
+                "MONOCHROME" => 759,
+                "KITANOBLUE" => 370,
+                "SEPIA" => 750,
+                "NEGAPOSI" => 598,
+                _ => {
+                    let (bytes, _, invalid) = encoding_rs::SHIFT_JIS.encode(&selector);
+                    if invalid || bytes.len() > 4096 {
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    }
+                    bytes
+                        .iter()
+                        .map(|&v| u32::from(if v >= 0x5a { v - 32 } else { v }))
+                        .sum()
+                }
+            };
             // Unknown hashes explicitly leave the native bitmap unchanged.
             if !matches!(mode, 315 | 759 | 370 | 750 | 598) {
                 self.machine.complete(&mut state.thread, Value::Null)?;
