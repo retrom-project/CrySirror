@@ -798,4 +798,117 @@ mod tests {
         );
         assert_eq!(open_calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn asset_backing_extent_respects_layer_priority_retained_and_cache_clamp() {
+        struct BackedReader {
+            file_id: u32,
+            data: Arc<[u8]>,
+        }
+        impl AssetReader for BackedReader {
+            fn is_immutable(&self) -> bool {
+                true
+            }
+            fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+                Some((self.file_id, 0, self.data.len() as u64))
+            }
+            fn len(&self) -> crysirror_core::Result<u64> {
+                Ok(self.data.len() as u64)
+            }
+            fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
+                MemoryAssetReader(self.data.clone()).read_at(offset, out)
+            }
+        }
+
+        struct BackedArchive {
+            entries: Vec<ArchiveEntry>,
+            extents: Vec<(u32, u64, u64)>,
+        }
+        impl Archive for BackedArchive {
+            fn entries(&self) -> &[ArchiveEntry] {
+                &self.entries
+            }
+            fn entry_backing_extent(&self, id: u32) -> Option<(u32, u64, u64)> {
+                self.extents.get(id as usize).copied()
+            }
+            fn open(&self, _id: u32, _cx: &DecodeContext) -> anyhow::Result<Arc<dyn AssetReader>> {
+                anyhow::bail!("asset_backing_extent must not open entries")
+            }
+        }
+
+        let cx = DecodeContext::new(ClientId(1));
+        let mount = Arc::new(
+            ArchiveMount::new(
+                Box::new(BackedArchive {
+                    entries: vec![
+                        ArchiveEntry {
+                            id: 0,
+                            path: "bg/title.png".into(),
+                            size: 1_500_000,
+                            stored_size: 1_500_000,
+                            metadata: serde_json::Value::Null,
+                        },
+                        ArchiveEntry {
+                            id: 1,
+                            path: "bg/shadowed.png".into(),
+                            size: 200_000,
+                            stored_size: 200_000,
+                            metadata: serde_json::Value::Null,
+                        },
+                    ],
+                    extents: vec![(7, 4096, 1_500_000), (7, 2_000_000, 200_000)],
+                }),
+                cx,
+            )
+            .unwrap(),
+        );
+
+        let loose_host = HostFile {
+            path: "loose.ogg".into(),
+            size: 12_345,
+            reader: Arc::new(BackedReader {
+                file_id: 3,
+                data: Arc::from(vec![0u8; 12_345]),
+            }),
+        };
+
+        let storage = WebClientStorage::new(
+            vec![
+                AssetLayer::virtual_files(vec![("cg/bg/shadowed.png".into(), b"VIRTUAL".to_vec())]),
+                AssetLayer::loose(vec![("loose.ogg".into(), loose_host)]),
+                AssetLayer::archive_at("cg.npa".into(), "cg", mount, true),
+            ],
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        let title = VfsPath::new(Mount::Asset, "cg/bg/title.png").unwrap();
+        let shadowed = VfsPath::new(Mount::Asset, "cg/bg/shadowed.png").unwrap();
+        let loose = VfsPath::new(Mount::Asset, "loose.ogg").unwrap();
+        let missing = VfsPath::new(Mount::Asset, "cg/bg/missing.png").unwrap();
+
+        // Prefixed archive entry exposes exact backing extent without calling `open()`.
+        assert_eq!(storage.asset_backing_extent(&title), Some((7, 4096, 1_500_000)));
+        // Loose backed file exposes its reader's backing extent.
+        assert_eq!(storage.asset_backing_extent(&loose), Some((3, 0, 12_345)));
+        // Higher-priority Virtual layer shadows the underlying archive cleanly (no leak!).
+        assert_eq!(storage.asset_backing_extent(&shadowed), None);
+        assert!(storage.is_asset_range_cached(&shadowed, 4096));
+        assert_eq!(storage.asset_backing_extent(&missing), None);
+
+        // `retain_asset_bytes` shadows the archive and reports in-memory/cached (`None` / `true`).
+        storage
+            .retain_asset_bytes(&title, Arc::from(b"RETAINED".as_slice()), 1024 * 1024)
+            .unwrap();
+        assert_eq!(storage.asset_backing_extent(&title), None);
+        assert!(storage.is_asset_range_cached(&title, 4096));
+        storage.release_asset_bytes(Some(&title)).unwrap();
+        assert_eq!(storage.asset_backing_extent(&title), Some((7, 4096, 1_500_000)));
+
+        // Non-Asset mounts always return `None` / `true`.
+        let save = VfsPath::new(Mount::Save, "slot.json").unwrap();
+        assert_eq!(storage.asset_backing_extent(&save), None);
+        assert!(storage.is_asset_range_cached(&save, 4096));
+    }
 }

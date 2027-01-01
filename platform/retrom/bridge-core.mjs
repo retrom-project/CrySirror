@@ -94,7 +94,7 @@ export async function openDirectSyncGroupsWithPriority(
     !Array.isArray(files) ||
     !files.length
   ) {
-    return { syncClientURL: undefined, syncGroups: [] };
+    return { syncClientURL: undefined, syncGroups: [], asyncGroups: [] };
   }
   const seen = new Set();
   const candidates = files
@@ -112,19 +112,51 @@ export async function openDirectSyncGroupsWithPriority(
       if (pa !== pb) return pa - pb;
       return (b.sizeBytes || 0) - (a.sizeBytes || 0);
     });
-  const syncGroups = [];
-  let syncClientURL = options.syncClientURL;
+
+  const chunks = [];
   for (
     let offset = 0;
-    offset < candidates.length && syncGroups.length < SYNC_MAX_GROUPS;
+    offset < candidates.length && chunks.length < SYNC_MAX_GROUPS;
     offset += SYNC_GROUP_MAX_FILES
   ) {
-    const chunk = candidates.slice(offset, offset + SYNC_GROUP_MAX_FILES).map((file) => file.path);
+    chunks.push(candidates.slice(offset, offset + SYNC_GROUP_MAX_FILES).map((file) => file.path));
+  }
+
+  const hasAsync = typeof options.openAsyncGroup === "function";
+  // Stay strictly within ContentSessionService's 8-channel cap:
+  // <= 4 chunks get 1:1 sync+async (up to 8 channels); larger unpacked trees keep
+  // up to 6 sync groups and reserve the remaining slots (>= 2) for top-priority async groups.
+  const maxSyncGroups = hasAsync
+    ? chunks.length <= 4
+      ? chunks.length
+      : Math.min(chunks.length, SYNC_MAX_GROUPS - 2)
+    : chunks.length;
+  const maxAsyncGroups = hasAsync
+    ? Math.min(maxSyncGroups, SYNC_MAX_GROUPS - maxSyncGroups)
+    : 0;
+
+  const syncGroups = [];
+  const asyncGroups = [];
+  let syncClientURL = options.syncClientURL;
+  for (let i = 0; i < maxSyncGroups; i += 1) {
+    const chunk = chunks[i];
     const group = await options.openSyncGroup(chunk);
     if (group?.syncClientURL) syncClientURL = group.syncClientURL;
     syncGroups.push(group);
+    if (i < maxAsyncGroups) {
+      try {
+        const asyncGroup = await options.openAsyncGroup(chunk);
+        if (asyncGroup) {
+          if (asyncGroup.syncClientURL) syncClientURL = asyncGroup.syncClientURL;
+          asyncGroups.push(asyncGroup);
+        }
+      } catch {
+        // Optional hybrid async channel: fall back cleanly to sync-only if unsupported
+        // (e.g., EAGER preloaded files or an older runtime provider).
+      }
+    }
   }
-  return { syncClientURL, syncGroups };
+  return { syncClientURL, syncGroups, asyncGroups };
 }
 
 async function readExactFileBytes(file, readFile, readFailedCode) {
@@ -365,6 +397,12 @@ export function createRetromCrySirrorBridge({
           untransferredPorts.push(group.port);
         }
       }
+      for (const group of directSync.asyncGroups ?? []) {
+        if (group?.port) {
+          transfer.push(group.port);
+          untransferredPorts.push(group.port);
+        }
+      }
 
       const extraStart = buildStartPayload ? buildStartPayload(options) : {};
       worker.postMessage(
@@ -378,6 +416,7 @@ export function createRetromCrySirrorBridge({
           files: files.map((file) => ({ path: file.path, sizeBytes: file.sizeBytes })),
           syncClientURL: directSync.syncClientURL,
           syncGroups: directSync.syncGroups,
+          asyncGroups: directSync.asyncGroups ?? [],
           font: fontBuffer,
           overlayFont,
           textHook,

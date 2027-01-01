@@ -141,6 +141,8 @@ pub struct WebSessionCore<H: WebEngineHooks> {
 
 impl<H: WebEngineHooks> WebSessionCore<H> {
     pub async fn create(init: WebSessionInit<H>) -> Result<Self> {
+        crate::storage::install_prefetch_hooks();
+
         let mut clients: BTreeMap<ClientId, Arc<dyn ClientStorage>> = BTreeMap::new();
         clients.insert(ClientId(1), init.storage.clone());
 

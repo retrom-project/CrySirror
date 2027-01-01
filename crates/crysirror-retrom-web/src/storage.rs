@@ -29,11 +29,39 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = retromReadAt)]
     fn js_read_at(file_id: u32, offset: f64, out: &mut [u8]) -> std::result::Result<u32, JsValue>;
 
+    #[wasm_bindgen(js_name = retromIsRangeCached)]
+    fn js_is_range_cached(file_id: u32, offset: f64, len: f64) -> bool;
+
+    #[wasm_bindgen(js_name = retromPrefetchRange)]
+    fn js_prefetch_range(file_id: u32, offset: f64, len: f64) -> js_sys::Promise;
+
     #[wasm_bindgen(js_name = retromSaveWrite)]
     fn js_save_write(path: &str, bytes: &[u8]);
 
     #[wasm_bindgen(js_name = retromSaveRemove)]
     fn js_save_remove(path: &str);
+}
+
+/// Register the browser worker's non-blocking range-prefetch JS externs
+/// (`retromIsRangeCached`, `retromPrefetchRange`) with `crysirror_tasks` so
+/// cooperative `wasm32` task pools await cold WAN fetches before running
+/// synchronous asset jobs. Idempotent per worker.
+#[cfg(target_arch = "wasm32")]
+pub fn install_prefetch_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crysirror_tasks::install_browser_prefetch_hooks(crysirror_tasks::BrowserPrefetchHooks {
+            is_cached: Box::new(|file_id, offset, len| {
+                js_is_range_cached(file_id, offset as f64, len as f64)
+            }),
+            prefetch: Box::new(|file_id, offset, len| {
+                let promise = js_prefetch_range(file_id, offset as f64, len as f64);
+                Box::pin(async move {
+                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                })
+            }),
+        });
+    });
 }
 
 const MAX_SAVE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -80,6 +108,10 @@ impl WebAssetReader {
 impl AssetReader for WebAssetReader {
     fn is_immutable(&self) -> bool {
         true
+    }
+
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        Some((self.file_id, 0, self.size))
     }
 
     fn len(&self) -> Result<u64> {
@@ -903,6 +935,43 @@ impl ClientStorage for WebClientStorage {
             }
         }
         Err(Error::NotFound)
+    }
+
+    fn asset_backing_extent(&self, path: &VfsPath) -> Option<(u32, u64, u64)> {
+        if path.mount() != Mount::Asset {
+            return None;
+        }
+        let norm = normalize_rel(path.relative());
+        if self
+            .retained
+            .lock()
+            .is_ok_and(|m| m.contains_key(&norm.to_ascii_lowercase()))
+        {
+            return None;
+        }
+        for layer in &self.layers {
+            if let Some(actual) = layer.resolve_exact(&norm) {
+                return match layer {
+                    AssetLayer::Virtual { .. } => None,
+                    AssetLayer::Loose { files, .. } => {
+                        files.get(actual).and_then(|h| h.reader.backing_extent())
+                    }
+                    AssetLayer::Archive { mount, .. } => mount.backing_extent(actual),
+                };
+            }
+        }
+        None
+    }
+
+    fn is_asset_range_cached(&self, path: &VfsPath, max_len: u64) -> bool {
+        let Some((file_id, offset, len)) = self.asset_backing_extent(path) else {
+            return true;
+        };
+        let check_len = len.min(max_len);
+        if check_len == 0 {
+            return true;
+        }
+        crysirror_tasks::is_range_cached(file_id, offset, check_len)
     }
 
     fn open_read(&self, path: &VfsPath) -> Result<Arc<dyn AssetReader>> {

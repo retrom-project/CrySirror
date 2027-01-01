@@ -12,6 +12,7 @@ import {
   readViaSharedBuffer,
 } from "./direct-read.mjs";
 import { InputLatch } from "./input.mjs";
+import { PrefetchGate } from "./prefetch-gate.mjs";
 
 const FRAME_MS = 1000 / 60;
 const MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024;
@@ -46,7 +47,9 @@ export function installRetromCrySirrorWorker({
   let lastImeRectKey = "";
   let pendingFullResCapture = false;
   let syncReaders = [];
+  let asyncReaders = [];
   const syncByFile = new Map();
+  const prefetchGate = new PrefetchGate();
 
   const inputLatch = new InputLatch();
   const pendingScreenshots = [];
@@ -55,6 +58,13 @@ export function installRetromCrySirrorWorker({
     transfer ? globalThis.postMessage(value, transfer) : globalThis.postMessage(value);
 
   function closeSyncReaders() {
+    prefetchGate.close();
+    for (const reader of asyncReaders) {
+      try {
+        reader.close();
+      } catch {}
+    }
+    asyncReaders = [];
     for (const reader of syncReaders) {
       try {
         reader.close();
@@ -67,10 +77,18 @@ export function installRetromCrySirrorWorker({
   globalThis.retromReadAt = (fileId, offset, out) => {
     const direct = syncByFile.get(fileId);
     if (direct) {
-      return readDirectChunked(direct, offset, out, MAX_DIRECT_READ_BYTES, errorPrefix);
+      const n = readDirectChunked(direct, offset, out, MAX_DIRECT_READ_BYTES, errorPrefix);
+      if (n > 0) prefetchGate.markRead(fileId, offset, n);
+      return n;
     }
     return readViaSharedBuffer(state, data, post, fileId, offset, out, errorPrefix);
   };
+
+  globalThis.retromIsRangeCached = (fileId, offset, len) =>
+    prefetchGate.isRangeCached(fileId, offset, len);
+
+  globalThis.retromPrefetchRange = (fileId, offset, len) =>
+    prefetchGate.prefetchRange(fileId, offset, len);
 
   globalThis.retromSaveWrite = (path, bytes) => {
     if (!store) return;
@@ -108,36 +126,61 @@ export function installRetromCrySirrorWorker({
   };
 
   async function attachSyncReaders(message) {
-    if (
-      !message.syncClientURL ||
-      !Array.isArray(message.syncGroups) ||
-      !message.syncGroups.length
-    ) {
+    const hasSync = Array.isArray(message.syncGroups) && message.syncGroups.length > 0;
+    const hasAsync = Array.isArray(message.asyncGroups) && message.asyncGroups.length > 0;
+    if (!message.syncClientURL || (!hasSync && !hasAsync)) {
       return;
     }
-    const { createSyncGroupContentReader } = await import(
-      /* @vite-ignore */ message.syncClientURL
-    );
+    const mod = await import(/* @vite-ignore */ message.syncClientURL);
+    const { createSyncGroupContentReader, createAsyncGroupContentReader } = mod;
     const indexByPath = new Map(message.files.map((file, index) => [file.path, index]));
-    for (const group of message.syncGroups) {
-      const reader = createSyncGroupContentReader({
-        files: group.files.map(({ fileId, objectKey, sizeBytes }) => ({
-          fileId,
-          objectKey,
-          sizeBytes,
-        })),
-        port: group.port,
-        buffer: group.buffer,
-        sessionId: group.sessionId,
-        channelId: group.channelId,
-        epoch: group.epoch,
-        l1BudgetBytes: group.l1BudgetBytes,
-      });
-      syncReaders.push(reader);
-      for (const entry of group.files) {
-        const idx = indexByPath.get(entry.path);
-        if (idx !== undefined) {
-          syncByFile.set(idx, { reader, fileId: entry.fileId });
+    if (hasSync && typeof createSyncGroupContentReader === "function") {
+      for (const group of message.syncGroups) {
+        const reader = createSyncGroupContentReader({
+          files: group.files.map(({ fileId, objectKey, sizeBytes }) => ({
+            fileId,
+            objectKey,
+            sizeBytes,
+          })),
+          port: group.port,
+          buffer: group.buffer,
+          sessionId: group.sessionId,
+          channelId: group.channelId,
+          epoch: group.epoch,
+          l1BudgetBytes: group.l1BudgetBytes,
+        });
+        syncReaders.push(reader);
+        for (const entry of group.files) {
+          const idx = indexByPath.get(entry.path);
+          if (idx !== undefined) {
+            const syncEntry = { reader, fileId: entry.fileId };
+            syncByFile.set(idx, syncEntry);
+            prefetchGate.registerFile(idx, entry.sizeBytes, syncEntry, null);
+          }
+        }
+      }
+    }
+    if (hasAsync && typeof createAsyncGroupContentReader === "function") {
+      for (const group of message.asyncGroups) {
+        const reader = createAsyncGroupContentReader({
+          files: group.files.map(({ fileId, objectKey, sizeBytes }) => ({
+            fileId,
+            objectKey,
+            sizeBytes,
+          })),
+          port: group.port,
+          sessionId: group.sessionId,
+          channelId: group.channelId,
+          epoch: group.epoch,
+          maxConcurrency: 6,
+        });
+        asyncReaders.push(reader);
+        for (const entry of group.files) {
+          const idx = indexByPath.get(entry.path);
+          if (idx !== undefined) {
+            const asyncEntry = { reader, fileId: entry.fileId };
+            prefetchGate.registerFile(idx, entry.sizeBytes, syncByFile.get(idx) ?? null, asyncEntry);
+          }
         }
       }
     }
