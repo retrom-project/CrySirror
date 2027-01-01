@@ -393,7 +393,14 @@ impl N2SystemVm {
                     .context("N2System shade source asset")?
                     .to_owned();
                 let metadata = self.images.as_ref().unwrap().clone();
-                match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                let prefetch = metadata
+                    .asset_backing_extent(&asset)
+                    .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+                match self
+                    .pool
+                    .as_ref()
+                    .unwrap()
+                    .spawn_with_prefetch(prefetch, move |cancel| {
                     cancel.check()?;
                     let size = metadata.size(&asset)?;
                     cancel.check()?;

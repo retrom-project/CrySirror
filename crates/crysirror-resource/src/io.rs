@@ -40,6 +40,10 @@ impl AssetReader for XorRegion {
     fn len(&self) -> crysirror_core::Result<u64> {
         Ok(self.len)
     }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        let (file_id, base, len) = self.source.backing_extent()?;
+        Some((file_id, base, self.len.min(len)))
+    }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
         if offset >= self.len || out.is_empty() {
             return Ok(0);
@@ -118,6 +122,12 @@ impl AssetReader for SubReader {
     fn len(&self) -> crysirror_core::Result<u64> {
         Ok(self.len)
     }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        let (file_id, base, base_len) = self.source.backing_extent()?;
+        let start = base.checked_add(self.offset)?;
+        let avail = base_len.checked_sub(self.offset)?;
+        Some((file_id, start, self.len.min(avail)))
+    }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
         if offset >= self.len {
             return Ok(0);
@@ -152,6 +162,20 @@ struct ConcatReader {
 impl AssetReader for ConcatReader {
     fn len(&self) -> crysirror_core::Result<u64> {
         Ok(self.len)
+    }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        let (_, _, first) = self.parts.first()?;
+        let (file_id, mut min_start, first_len) = first.backing_extent()?;
+        let mut max_end = min_start.checked_add(first_len)?;
+        for (_, _, part) in &self.parts[1..] {
+            let (id, start, len) = part.backing_extent()?;
+            if id != file_id {
+                return None;
+            }
+            min_start = min_start.min(start);
+            max_end = max_end.max(start.checked_add(len)?);
+        }
+        Some((file_id, min_start, max_end.checked_sub(min_start)?))
     }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
         if offset >= self.len || out.is_empty() {

@@ -37,7 +37,10 @@ impl Replacement {
                 .context("N2System replacement source")?
                 .clone();
             let images = images.clone();
-            match pool.spawn(move |cancel| {
+            let prefetch = images
+                .asset_backing_extent(&path)
+                .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+            match pool.spawn_with_prefetch(prefetch, move |cancel| {
                 cancel.check()?;
                 let size = images.size(&path)?;
                 cancel.check()?;

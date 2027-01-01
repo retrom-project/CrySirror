@@ -380,7 +380,12 @@ impl N2SystemVm {
             if state.particle_sprite.is_none() {
                 let metadata = self.images.as_ref().unwrap().clone();
                 let probe = path.clone();
-                match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                let prefetch = self.asset_prefetch_span(&probe, Some(64 * 1024));
+                match self
+                    .pool
+                    .as_ref()
+                    .unwrap()
+                    .spawn_with_prefetch(prefetch, move |cancel| {
                     cancel.check()?;
                     Ok(metadata.size(&probe)?)
                 }) {

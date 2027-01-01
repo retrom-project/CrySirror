@@ -462,12 +462,14 @@ impl AudioSource for BufferedSource {
             .decoder
             .take()
             .context("audio decoder ownership lost")?;
-        let generation = self.generation;
         let seek = self.io_seek;
+        let seek_ratio = seek.and_then(|target| self.frames.map(|total| (target, total)));
+        let prefetch = decoder.inner.read_backing_prefetch_span(seek_ratio);
+        let generation = self.generation;
         let start = seek.unwrap_or(self.decoder_position);
         let count = self.config.chunk_frames as usize;
         let rate = self.rate;
-        self.task = Some(permit.spawn(move |cancel| {
+        self.task = Some(permit.spawn_with_prefetch(prefetch, move |cancel| {
             cancel.check()?;
             if let Some(frame) = seek {
                 decoder.inner.seek(frame)?;

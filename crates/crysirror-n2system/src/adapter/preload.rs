@@ -123,7 +123,10 @@ impl N2SystemVm {
             // Native parser accepts only a literal true spelling for this flag.
             let decode = args.string(1)?.eq_ignore_ascii_case("true");
             let source = path.clone();
-            let task = match self.pool.as_ref().unwrap().spawn(move |cancel| {
+            let prefetch = self.asset_prefetch_span(&source, None);
+            let task = match self.pool.as_ref().unwrap().spawn_with_prefetch(
+                prefetch,
+                move |cancel| {
                 cancel.check()?;
                 let reader = storage.open_read(&VfsPath::new(Mount::Asset, &source)?)?;
                 let bytes: Arc<[u8]> = Arc::from(crysirror_resource::io::read_all_checked(

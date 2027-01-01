@@ -51,7 +51,14 @@ impl N2SystemVm {
                         .context("N2System scrollbar knob missing")?;
                     if image.size == [0; 2] {
                         let metadata = self.images.as_ref().unwrap().clone();
-                        match self.pool.as_ref().unwrap().spawn(move |cancel| {
+                        let prefetch = image.paint["asset"]
+                            .as_str()
+                            .and_then(|p| self.asset_prefetch_span(p, Some(64 * 1024)));
+                        match self
+                            .pool
+                            .as_ref()
+                            .unwrap()
+                            .spawn_with_prefetch(prefetch, move |cancel| {
                             cancel.check()?;
                             let mut image = image;
                             image.size = metadata.size(

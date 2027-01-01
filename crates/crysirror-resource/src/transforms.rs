@@ -328,6 +328,9 @@ impl AssetReader for XorReader {
     fn len(&self) -> crysirror_core::Result<u64> {
         self.input.len()
     }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        self.input.backing_extent()
+    }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
         let n = self.input.read_at(offset, out)?;
         if n > out.len() {
@@ -377,6 +380,9 @@ fn cipher<C: KeyIvInit + StreamCipher + StreamCipherSeek>(
 impl AssetReader for AesReader {
     fn len(&self) -> crysirror_core::Result<u64> {
         self.input.len()
+    }
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        self.input.backing_extent()
     }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
         let n = self.input.read_at(offset, out)?;

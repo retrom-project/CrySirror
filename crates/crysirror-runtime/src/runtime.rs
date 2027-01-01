@@ -5405,6 +5405,10 @@ impl SharedImageMetadata {
     }
 }
 impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
+    fn asset_backing_extent(&self, asset: &str) -> Option<(u32, u64, u64)> {
+        let path = VfsPath::new(crysirror_core::path::Mount::Asset, asset).ok()?;
+        self.storage.asset_backing_extent(&path)
+    }
     fn begin_region_map(
         &self,
         path:&crysirror_core::path::VfsPath,
@@ -5596,12 +5600,15 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
         }
         let (name, storage, decoders, memory, owner) =
             (asset.to_owned(), self.storage.clone(), self.decoders.clone(), self.memory.clone(), self.owner);
+        let prefetch = VfsPath::new(crysirror_core::path::Mount::Asset, &name)
+            .ok()
+            .and_then(|p| storage.asset_backing_extent(&p));
         let permit = match self.tasks.reserve() {
             Ok(permit) => permit,
             Err(error) if error.is::<crysirror_tasks::CapacityExceeded>() => return Ok(false),
             Err(error) => return Err(Error::Io(format!("{error:#}"))),
         };
-        let job = permit.spawn(move |cancel| {
+        let job = permit.spawn_with_prefetch(prefetch, move |cancel| {
             cancel.check()?;
             let cx = crysirror_resource::DecodeContext::new(owner).with_cancellation(cancel.clone());
             let facts = read_image_facts(&name, &*storage, &decoders, Some(&cx), &memory)?;

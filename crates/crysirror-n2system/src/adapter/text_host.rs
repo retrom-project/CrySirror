@@ -823,6 +823,17 @@ impl N2SystemVm {
             .is_none_or(|state| state.pattern != pattern);
         if need_reload {
             let frames = expand_icon_frames(&pattern, |p| self.resolve_asset(p));
+            if let Some(first) = frames.first()
+                && !self.image_sizes.contains_key(first)
+                && let Some(storage) = self.storage.as_ref()
+                && let Ok(vfs_path) = VfsPath::new(Mount::Asset, first)
+                && !storage.is_asset_range_cached(&vfs_path, 4096)
+            {
+                if let Some((id, off, len)) = self.asset_prefetch_span(first, Some(64 * 1024)) {
+                    crysirror_tasks::trigger_prefetch_range(id, off, len);
+                }
+                return Ok(());
+            }
             let size = frames
                 .first()
                 .and_then(|first| {

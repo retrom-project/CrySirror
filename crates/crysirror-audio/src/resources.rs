@@ -183,6 +183,9 @@ impl PreparedSound {
     pub fn info(&self) -> AudioResourceInfo {
         self.info
     }
+    pub fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        self.backing.reader().backing_extent()
+    }
     pub fn open(self: &Arc<Self>) -> Result<Box<dyn AudioSource>> {
         if let Some(pcm) = &self.short_pcm {
             return Ok(Box::new(Instance {
@@ -259,6 +262,9 @@ impl AudioSource for Instance {
     }
     fn buffer_status(&self) -> Option<SourceBufferStatus> {
         self.inner.buffer_status()
+    }
+    fn read_backing_prefetch_span(&self, seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        self.inner.read_backing_prefetch_span(seek_ratio)
     }
 }
 enum Product {
@@ -392,6 +398,24 @@ impl AudioResources {
                     < 256,
             "prepared audio handle capacity exceeded"
         );
+        let prefetch = if nonblocking {
+            let streaming_candidate = compression.is_none() && multitrack.is_none();
+            storage.asset_backing_extent(&asset.path).map(|(id, off, len)| {
+                if streaming_candidate && len as usize > STREAM_AUDIO_THRESHOLD {
+                    // Warm both the header (~256 KiB) and the Ogg/container
+                    // trailer (~64 KiB) so open_asset's frame_count scan runs
+                    // without blocking on WAN.
+                    let tail_len = len.min(64 * 1024);
+                    let tail_off = off.saturating_add(len.saturating_sub(tail_len));
+                    crysirror_tasks::trigger_prefetch_range(id, tail_off, tail_len);
+                    (id, off, len.min(256 * 1024))
+                } else {
+                    (id, off, len)
+                }
+            })
+        } else {
+            None
+        };
         let budget = self.budget.clone();
         let work = move |cancel: Cancellation| -> Result<Product> {
             cancel.check()?;
@@ -764,12 +788,13 @@ impl AudioResources {
             })))
         };
         let ticket = if nonblocking {
-            self.jobs.submit_deferred(
+            self.jobs.submit_deferred_with_prefetch(
                 client,
                 0,
                 "audio_resource",
                 pool.as_ref()
                     .context("configure workers before prepared audio loading")?,
+                prefetch,
                 work,
             )?
         } else {

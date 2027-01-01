@@ -120,6 +120,12 @@ pub trait Archive: Send + Sync {
             .map(|e| e.metadata.clone())
             .unwrap_or_default()
     }
+    /// Optional zero-I/O lookup of the host-managed backing extent
+    /// `(file_id, offset, stored_len)` for an archive entry (covering both
+    /// streaming and compressed entries without opening or decoding them).
+    fn entry_backing_extent(&self, _entry_id: u32) -> Option<(u32, u64, u64)> {
+        None
+    }
 }
 pub trait ArchiveFormat: Send + Sync {
     fn id(&self) -> &'static str;

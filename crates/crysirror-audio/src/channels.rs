@@ -104,6 +104,9 @@ impl AudioSource for Source {
         self.at = frame;
         Ok(())
     }
+    fn read_backing_prefetch_span(&self, seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        self.inner.read_backing_prefetch_span(seek_ratio)
+    }
 }
 pub(super) fn source(encoded: EncodedAudio, gain: f32) -> Result<Box<dyn AudioSource>> {
     wrap_source(
@@ -180,6 +183,13 @@ impl AudioSource for Joined {
         }
         self.at = frame;
         Ok(())
+    }
+    fn read_backing_prefetch_span(&self, seek_ratio: Option<(u64, u64)>) -> Option<(u32, u64, u64)> {
+        if self.at < self.intro_len {
+            self.intro.read_backing_prefetch_span(seek_ratio)
+        } else {
+            self.tail.read_backing_prefetch_span(seek_ratio)
+        }
     }
 }
 pub(crate) struct PreparedChannel {

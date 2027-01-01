@@ -224,6 +224,35 @@ impl Archive for ParsedArchive {
             _ => entry.metadata.clone(),
         }
     }
+    fn entry_backing_extent(&self, id: u32) -> Option<(u32, u64, u64)> {
+        let entry = self.entries.get(id as usize).filter(|e| e.id == id)?;
+        let (file_id, base_offset, base_len) = self.source.backing_extent()?;
+        let (rel_off, stored_len) = match self.plans.get(id as usize)? {
+            EntryPlan::Raw { offset }
+            | EntryPlan::Profile { offset }
+            | EntryPlan::NsaLzss { offset }
+            | EntryPlan::Transform { offset, .. }
+            | EntryPlan::Decode { offset, .. }
+            | EntryPlan::Reader { offset, .. } => (*offset, entry.stored_size),
+            EntryPlan::Segments { segments, .. } => {
+                let first = segments.first()?;
+                let mut start = first.offset;
+                let mut end = first.offset.checked_add(first.stored)?;
+                for seg in &segments[1..] {
+                    start = start.min(seg.offset);
+                    end = end.max(seg.offset.checked_add(seg.stored)?);
+                }
+                (start, end.checked_sub(start)?)
+            }
+            EntryPlan::Unsupported(_) => return None,
+        };
+        if stored_len == 0 {
+            return None;
+        }
+        let start = base_offset.checked_add(rel_off)?;
+        let avail = base_len.checked_sub(rel_off)?;
+        Some((file_id, start, stored_len.min(avail)))
+    }
     fn open(&self, id: u32, context: &DecodeContext) -> Result<Arc<dyn AssetReader>> {
         let entry = self
             .entries

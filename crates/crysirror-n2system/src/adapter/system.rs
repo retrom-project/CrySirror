@@ -220,17 +220,21 @@ impl N2SystemVm {
                     let catalog = self.catalog.as_ref().unwrap().clone();
                     let config = self.config.clone();
                     let existing = self.machine.modules.keys().cloned().collect();
-                    let task = self.pool.as_ref().unwrap().spawn(move |cancel| {
-                        resource::modules(
-                            storage,
-                            catalog,
-                            &config.script_root,
-                            &module,
-                            &config.encoding,
-                            existing,
-                            &cancel,
-                        )
-                    })?;
+                    let prefetch = self.module_prefetch_span(&module);
+                    let task = self.pool.as_ref().unwrap().spawn_with_prefetch(
+                        prefetch,
+                        move |cancel| {
+                            resource::modules(
+                                storage,
+                                catalog,
+                                &config.script_root,
+                                &module,
+                                &config.encoding,
+                                existing,
+                                &cancel,
+                            )
+                        },
+                    )?;
                     self.shortcut_job = Some((path, task));
                 }
             } else if input.buttons_pressed & buttons::KEY_A != 0
@@ -371,17 +375,21 @@ impl N2SystemVm {
                 let catalog = self.catalog.as_ref().unwrap().clone();
                 let config = self.config.clone();
                 let existing = self.machine.modules.keys().cloned().collect();
-                let task = self.pool.as_ref().unwrap().spawn(move |cancel| {
-                    resource::modules(
-                        storage,
-                        catalog,
-                        &config.script_root,
-                        &module,
-                        &config.encoding,
-                        existing,
-                        &cancel,
-                    )
-                })?;
+                let prefetch = self.module_prefetch_span(&module);
+                let task = self.pool.as_ref().unwrap().spawn_with_prefetch(
+                    prefetch,
+                    move |cancel| {
+                        resource::modules(
+                            storage,
+                            catalog,
+                            &config.script_root,
+                            &module,
+                            &config.encoding,
+                            existing,
+                            &cancel,
+                        )
+                    },
+                )?;
                 self.shortcut_job = Some((path, task));
             }
         }

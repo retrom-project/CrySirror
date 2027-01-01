@@ -207,6 +207,10 @@ impl VfsProvider for ArchiveMount {
     fn container_source(&self) -> Option<&str> {
         self.context.source_name.as_deref()
     }
+    fn backing_extent(&self, path: &str) -> Option<(u32, u64, u64)> {
+        let id = self.entry_id(path)?;
+        self.archive.entry_backing_extent(id)
+    }
     fn kind(&self) -> &'static str {
         "archive"
     }

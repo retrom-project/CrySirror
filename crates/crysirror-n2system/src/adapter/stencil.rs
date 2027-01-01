@@ -146,8 +146,14 @@ impl N2SystemVm {
                                 .as_ref()
                                 .context("N2System stencil images")?
                                 .clone();
-                            match self.pool.as_ref().context("N2System stencil pool")?.spawn(
-                                move |cancel| {
+                            let prefetch = images
+                                .asset_backing_extent(&asset)
+                                .map(|(id, off, len)| (id, off, len.min(64 * 1024)));
+                            match self
+                                .pool
+                                .as_ref()
+                                .context("N2System stencil pool")?
+                                .spawn_with_prefetch(prefetch, move |cancel| {
                                     cancel.check()?;
                                     let size = images.size(&asset)?;
                                     cancel.check()?;

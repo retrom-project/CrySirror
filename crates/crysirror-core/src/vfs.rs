@@ -21,6 +21,11 @@ pub trait VfsProvider: Send + Sync {
     /// Actual origin for one selected path. A fallback mount can serve a loose
     /// file without pretending those bytes came from its archive container.
     fn container_source_for(&self,_relative:&str)->Option<&str>{self.container_source()}
+    /// Optional zero-I/O lookup of the host-managed backing extent
+    /// `(file_id, offset, len)` for a mount-relative entry.
+    fn backing_extent(&self, _relative: &str) -> Option<(u32, u64, u64)> {
+        None
+    }
     /// `relative` is canonical (validated by [`VfsPath`]) and mount-relative.
     fn read(&self, relative: &str) -> Result<Vec<u8>>;
     /// Open random-access data without materializing an entire archive entry.

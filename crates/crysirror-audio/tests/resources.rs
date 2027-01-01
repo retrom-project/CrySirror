@@ -574,6 +574,9 @@ fn large_untransformed_audio_streams_without_full_snapshot_read() {
         fn len(&self) -> crysirror_core::Result<u64> {
             Ok(self.bytes.len() as u64)
         }
+        fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+            Some((42, 4096, self.bytes.len() as u64))
+        }
         fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
             let start = usize::try_from(offset).unwrap_or(self.bytes.len());
             if start >= self.bytes.len() {
@@ -632,11 +635,21 @@ fn large_untransformed_audio_streams_without_full_snapshot_read() {
     let resource = bank.capture(1, h).unwrap();
     assert_eq!(resource.info().encoded_bytes, total_len);
     assert_eq!(resource.info().source_frames, Some(u64::from(num_samples)));
+    assert_eq!(resource.backing_extent(), Some((42, 4096, total_len)));
     assert!(bank.resident_bytes() > 0);
 
-    // Independent cursors seek and read exact samples cleanly.
+    // Independent cursors seek and read exact samples cleanly, exposing
+    // streaming prefetch spans via TrackedBackingSource + Instance.
     let mut a = resource.open().unwrap();
     let mut b = resource.open().unwrap();
+    assert!(
+        a.read_backing_prefetch_span(None)
+            .is_some_and(|(id, off, len)| id == 42 && off >= 4096 && len > 0)
+    );
+    assert_eq!(
+        a.read_backing_prefetch_span(Some((0, u64::from(num_samples)))),
+        Some((42, 4096, 256 * 1024))
+    );
     a.seek(1000).unwrap();
     let mut out_a = [[0.0f32; 2]; 2];
     let mut out_b = [[0.0f32; 2]; 2];

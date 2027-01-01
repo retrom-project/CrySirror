@@ -174,6 +174,13 @@ impl ClientStorage for AssetPrefix {
     fn read(&self, path: &VfsPath) -> Result<Vec<u8>> {
         self.source.read(&self.path(path)?)
     }
+    fn asset_backing_extent(&self, path: &VfsPath) -> Option<(u32, u64, u64)> {
+        self.source.asset_backing_extent(&self.path(path).ok()?)
+    }
+    fn is_asset_range_cached(&self, path: &VfsPath, max_len: u64) -> bool {
+        self.path(path)
+            .map_or(true, |p| self.source.is_asset_range_cached(&p, max_len))
+    }
     fn open_asset(&self, path: &VfsPath) -> Result<Arc<dyn crysirror_core::service::AssetReader>> {
         self.source.open_asset(&self.path(path)?)
     }

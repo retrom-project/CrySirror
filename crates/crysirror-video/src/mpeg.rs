@@ -697,6 +697,10 @@ impl<R: Read> AudioDecoder<R> {
         (self.rate, self.channels)
     }
 
+    pub fn encoded_bytes(&self) -> u64 {
+        self.encoded_bytes
+    }
+
     pub fn next_chunk(&mut self) -> Result<Option<crate::asf::AudioChunk>> {
         while self.queue.is_empty() && !self.eof {
             self.pump_once()?;

@@ -197,6 +197,12 @@ enum MediaSource {
     Reader(Arc<dyn AssetReader>, Option<IndexedMoviePacing>),
 }
 impl MediaInput {
+    fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+        match &self.source {
+            MediaSource::Asset { storage, path } => storage.asset_backing_extent(path),
+            MediaSource::Reader(reader, _) => reader.backing_extent(),
+        }
+    }
     fn reader(&self) -> Result<Arc<dyn AssetReader>> {
         self.reader
             .get_or_init(|| {
@@ -213,23 +219,67 @@ impl MediaInput {
 struct AssetCursor {
     inner: io::BufReader<crysirror_resource::AssetIo>,
     len: u64,
+    #[cfg(target_arch = "wasm32")]
+    backing: Option<(u32, u64, u64)>,
+    #[cfg(target_arch = "wasm32")]
+    prefetched_end: u64,
 }
 impl AssetCursor {
     fn new(source: Arc<dyn AssetReader>) -> Result<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let backing = source.backing_extent();
         let inner = crysirror_resource::AssetIo::new(source)?;
         let len = inner.len();
         ensure!(
             len > 0 && len <= MAX_ENCODED_BYTES,
             "media encoded stream budget (1 GiB)"
         );
+        #[cfg(target_arch = "wasm32")]
+        let prefetched_end = if let Some((id, base_off, base_len)) = backing {
+            let initial = base_len.min(1024 * 1024);
+            crysirror_tasks::trigger_prefetch_range(id, base_off, initial);
+            initial
+        } else {
+            0
+        };
         Ok(Self {
             inner: io::BufReader::with_capacity(256 * 1024, inner),
             len,
+            #[cfg(target_arch = "wasm32")]
+            backing,
+            #[cfg(target_arch = "wasm32")]
+            prefetched_end,
         })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn maybe_prefetch_ahead(&mut self, pos: u64) {
+        const LOOKAHEAD: u64 = 1024 * 1024;
+        const REFILL_TRIGGER: u64 = 512 * 1024;
+        let Some((id, base_off, base_len)) = self.backing else {
+            return;
+        };
+        if pos.saturating_add(REFILL_TRIGGER) >= self.prefetched_end
+            && self.prefetched_end < base_len
+        {
+            let start = self.prefetched_end.max(pos);
+            let window = base_len.saturating_sub(start).min(LOOKAHEAD);
+            if window > 0 {
+                if let Some(abs_off) = base_off.checked_add(start) {
+                    crysirror_tasks::trigger_prefetch_range(id, abs_off, window);
+                }
+                self.prefetched_end = start.saturating_add(window);
+            }
+        }
     }
 }
 impl Read for AssetCursor {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_arch = "wasm32")]
+        if self.backing.is_some() {
+            let pos = self.inner.stream_position().unwrap_or(0);
+            self.maybe_prefetch_ahead(pos);
+        }
         self.inner.read(out)
     }
 }
@@ -251,11 +301,20 @@ impl Seek for AssetCursor {
         if target_u64 == cur {
             return Ok(cur);
         }
-        if let Ok(delta) = i64::try_from(target - i128::from(cur)) {
-            self.inner.seek(SeekFrom::Current(delta))
+        let pos = if let Ok(delta) = i64::try_from(target - i128::from(cur)) {
+            self.inner.seek(SeekFrom::Current(delta))?
         } else {
-            self.inner.seek(SeekFrom::Start(target_u64))
+            self.inner.seek(SeekFrom::Start(target_u64))?
+        };
+        #[cfg(target_arch = "wasm32")]
+        if self.backing.is_some() {
+            if pos < self.prefetched_end.saturating_sub(1024 * 1024) || pos >= self.prefetched_end
+            {
+                self.prefetched_end = pos;
+            }
+            self.maybe_prefetch_ahead(pos);
         }
+        Ok(pos)
     }
 }
 
@@ -1373,6 +1432,7 @@ enum WasmAudioDecoder {
     #[cfg(feature = "video-mpeg")]
     ProbingMpeg {
         decoder: mpeg::AudioDecoder<AssetCursor>,
+        backing: Option<(u32, u64, u64)>,
         seek_ms: u64,
         audio_budget: Arc<ByteBudget>,
     },
@@ -1430,7 +1490,12 @@ impl Workers {
         }
         // Defer container probing and decoder opening into incremental Loading
         // ticks so `MediaManager::play*` / `seek` perform zero blocking I/O
-        // inside `tick_control` on single-threaded wasm32 hosts.
+        // inside `tick_control` on single-threaded wasm32 hosts. Kick off an
+        // initial 1 MiB non-blocking prefetch immediately so the header is
+        // already warming in the shared BlockPool.
+        if let Some((id, off, len)) = source.backing_extent() {
+            crysirror_tasks::trigger_prefetch_range(id, off, len.min(1024 * 1024));
+        }
         Ok(Self {
             indexed: None,
             pending_video: Some(WasmPendingOpen {
@@ -1587,8 +1652,10 @@ impl Workers {
         if mpeg::is_input(&mut reader)? {
             // Probe MPEG audio incrementally across ticks so video-only `.ngs`
             // streams never scan the full 1 MiB probe window in a single frame.
+            let backing = open.source.backing_extent();
             return Ok(WasmAudioDecoder::ProbingMpeg {
                 decoder: mpeg::AudioDecoder::start_probe(reader),
+                backing,
                 seek_ms: open.seek_ms,
                 audio_budget: open.audio_budget,
             });
@@ -1719,7 +1786,25 @@ impl Workers {
                 }
             }
             #[cfg(feature = "video-mpeg")]
-            WasmAudioDecoder::ProbingMpeg { decoder, .. } => {
+            WasmAudioDecoder::ProbingMpeg {
+                decoder, backing, ..
+            } => {
+                if let Some((id, base_off, base_len)) = *backing {
+                    let pos = decoder.encoded_bytes();
+                    if pos < base_len {
+                        let need = (base_len - pos).min(128 * 1024);
+                        if let Some(abs_off) = base_off.checked_add(pos)
+                            && !crysirror_tasks::is_range_cached(id, abs_off, need)
+                        {
+                            crysirror_tasks::trigger_prefetch_range(
+                                id,
+                                abs_off,
+                                (base_len - pos).min(1024 * 1024),
+                            );
+                            return Some(Err(TryRecvError::Empty));
+                        }
+                    }
+                }
                 match decoder.probe_step(128 * 1024) {
                     Ok(mpeg::AudioProbeState::Pending) => Some(Err(TryRecvError::Empty)),
                     Ok(mpeg::AudioProbeState::NoAudio) => {
@@ -1731,6 +1816,7 @@ impl Workers {
                             decoder,
                             seek_ms,
                             audio_budget,
+                            ..
                         }) = self.audio_decoder.take()
                         else {
                             return Some(Ok(None));
@@ -1779,6 +1865,15 @@ impl Workers {
     }
 
     fn try_recv_video(&mut self) -> std::result::Result<QueuedFrame, TryRecvError> {
+        if let Some(open) = self.pending_video.as_ref()
+            && let Some((id, off, len)) = open.source.backing_extent()
+        {
+            let head = len.min(256 * 1024);
+            if !crysirror_tasks::is_range_cached(id, off, head) {
+                crysirror_tasks::trigger_prefetch_range(id, off, len.min(1024 * 1024));
+                return Err(TryRecvError::Empty);
+            }
+        }
         if let Some(open) = self.pending_video.take() {
             match self.open_pending_video(&open) {
                 Ok(dec) => {

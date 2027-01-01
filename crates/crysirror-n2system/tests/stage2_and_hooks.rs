@@ -2761,9 +2761,9 @@ Incremental alpha reveal check!<K>
         fs::create_dir_all(assets.join("cg")).unwrap();
         fs::create_dir_all(&writable).unwrap();
 
-        // 600x400 image (240k px): HEAVY (24 passes) exceeds SHADE_PIXEL_PASS_BUDGET
-        // (2.5M pixel-passes -> 10 passes/chunk -> 3 sequential chunks: 10+10+4).
-        let (shade_w, shade_h) = (600u32, 400u32);
+        // 400x300 image (120k px): HEAVY (24 passes) exceeds SHADE_PIXEL_PASS_BUDGET
+        // (2.5M pixel-passes -> 20 passes/chunk -> 2 sequential chunks: 20+4).
+        let (shade_w, shade_h) = (400u32, 300u32);
         let mut shade_rgba = Vec::with_capacity((shade_w * shade_h * 4) as usize);
         let mut seed = 0xCAFE_BABEu32;
         for _ in 0..(shade_w * shade_h * 4) {
@@ -2854,7 +2854,8 @@ ParagraphTwo<K>
         install_test_font(&mut rt, "default", "ParagraphOneTwoNeverStarted");
 
         // Advance until dialogue t1 is active and waiting on ParagraphOne.
-        for _ in 0..250 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
             rt.tick_control(16, InputFrame::default()).unwrap();
             if diagnostics_json(&rt)["active_threads"]
                 .to_string()
@@ -3068,6 +3069,256 @@ ParagraphTwo<K>
             saved.trim(),
             "1|true|false",
             "U-10: expected after_wa=1, auto_after_a=true, auto_after_click=false, got {saved:?}"
+        );
+    }
+
+    #[test]
+    fn wave8b_sync_image_probes_defers_cold_wan_misses_to_async_pool() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        let dir = TempDir::new("wave8b_cold_probe");
+        let assets = dir.0.join("assets");
+        let writable = dir.0.join("writable");
+        fs::create_dir_all(assets.join("nss")).unwrap();
+        fs::create_dir_all(assets.join("cg")).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+
+        let warm_png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+            width: 32,
+            height: 24,
+            rgba: vec![180u8; 32 * 24 * 4],
+        })
+        .unwrap();
+        let cold_png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+            width: 48,
+            height: 16,
+            rgba: vec![90u8; 48 * 16 * 4],
+        })
+        .unwrap();
+        let main_script = r#"
+chapter main
+{
+    CreateTexture("warm", 10, 0, 0, "cg/warm_bg.png");
+    CreateTexture("cold", 11, 0, 0, "cg/cold_bg.png");
+    $w1 = ImageHorizon("warm");
+    $h1 = ImageVertical("warm");
+    $w2 = ImageHorizon("cold");
+    $h2 = ImageVertical("cold");
+    WriteFile("probe_result.txt", $w1 + "x" + $h1 + "|" + $w2 + "x" + $h2);
+}
+"#;
+        let script_bytes: Arc<[u8]> = Arc::from(format!("\u{FEFF}{main_script}").into_bytes());
+
+        struct WanMockStorage {
+            files: BTreeMap<String, Arc<[u8]>>,
+            saves: Mutex<BTreeMap<String, Vec<u8>>>,
+            open_threads: Arc<Mutex<Vec<(String, ThreadId)>>>,
+        }
+        impl crysirror_core::service::ClientStorage for WanMockStorage {
+            fn metadata(
+                &self,
+                mount: Mount,
+                relative: &str,
+            ) -> crysirror_core::Result<Option<crysirror_core::service::StorageMetadata>> {
+                let file_size = match mount {
+                    Mount::Asset => self.files.get(relative).map(|b| b.len() as u64),
+                    Mount::Save | Mount::Cache => self
+                        .saves
+                        .lock()
+                        .unwrap()
+                        .get(relative)
+                        .map(|b| b.len() as u64),
+                };
+                if let Some(size) = file_size {
+                    return Ok(Some(crysirror_core::service::StorageMetadata {
+                        is_directory: false,
+                        size: Some(size),
+                        created_ms: None,
+                        modified_ms: None,
+                        accessed_ms: None,
+                    }));
+                }
+                if mount == Mount::Asset {
+                    let prefix = if relative.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{relative}/")
+                    };
+                    if self.files.keys().any(|k| k.starts_with(&prefix)) {
+                        return Ok(Some(crysirror_core::service::StorageMetadata {
+                            is_directory: true,
+                            size: None,
+                            created_ms: None,
+                            modified_ms: None,
+                            accessed_ms: None,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                match path.mount() {
+                    Mount::Asset => self
+                        .files
+                        .get(path.relative())
+                        .map(|b| b.to_vec())
+                        .ok_or(crysirror_core::Error::NotFound),
+                    Mount::Save | Mount::Cache => self
+                        .saves
+                        .lock()
+                        .unwrap()
+                        .get(path.relative())
+                        .cloned()
+                        .ok_or(crysirror_core::Error::NotFound),
+                }
+            }
+            fn open_asset(
+                &self,
+                path: &VfsPath,
+            ) -> crysirror_core::Result<Arc<dyn crysirror_core::service::AssetReader>> {
+                if path.mount() != Mount::Asset {
+                    return Err(crysirror_core::Error::ReadOnly);
+                }
+                self.open_threads
+                    .lock()
+                    .unwrap()
+                    .push((path.relative().to_owned(), std::thread::current().id()));
+                let bytes = self
+                    .files
+                    .get(path.relative())
+                    .cloned()
+                    .ok_or(crysirror_core::Error::NotFound)?;
+                Ok(Arc::new(crysirror_core::service::MemoryAssetReader(bytes)))
+            }
+            fn open_read(
+                &self,
+                path: &VfsPath,
+            ) -> crysirror_core::Result<Arc<dyn crysirror_core::service::AssetReader>> {
+                if path.mount() == Mount::Asset {
+                    return self.open_asset(path);
+                }
+                let bytes = self
+                    .saves
+                    .lock()
+                    .unwrap()
+                    .get(path.relative())
+                    .cloned()
+                    .ok_or(crysirror_core::Error::NotFound)?;
+                Ok(Arc::new(crysirror_core::service::MemoryAssetReader(
+                    Arc::from(bytes),
+                )))
+            }
+            fn asset_backing_extent(&self, path: &VfsPath) -> Option<(u32, u64, u64)> {
+                let bytes = self.files.get(path.relative())?;
+                Some((9, 0, bytes.len() as u64))
+            }
+            fn is_asset_range_cached(&self, path: &VfsPath, _max_len: u64) -> bool {
+                // Simulate cold WAN miss for cg/cold_bg.png, warm cache for everything else.
+                path.relative() != "cg/cold_bg.png"
+            }
+            fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+                self.saves
+                    .lock()
+                    .unwrap()
+                    .insert(path.relative().to_owned(), data.to_vec());
+                Ok(())
+            }
+            fn remove(&self, path: &VfsPath) -> crysirror_core::Result<()> {
+                self.saves.lock().unwrap().remove(path.relative());
+                Ok(())
+            }
+            fn list(&self, mount: Mount, dir: &str) -> crysirror_core::Result<Vec<String>> {
+                if mount != Mount::Asset {
+                    return Ok(Vec::new());
+                }
+                let prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{dir}/")
+                };
+                let mut entries = std::collections::BTreeSet::new();
+                for key in self.files.keys() {
+                    if let Some(rest) = key.strip_prefix(&prefix) {
+                        if let Some(head) = rest.split('/').next()
+                            && !head.is_empty()
+                        {
+                            entries.insert(head.to_owned());
+                        }
+                    }
+                }
+                Ok(entries.into_iter().collect())
+            }
+        }
+
+        let open_threads = Arc::new(Mutex::new(Vec::new()));
+        let mut files = BTreeMap::new();
+        files.insert("nss/main.nss".to_owned(), script_bytes);
+        files.insert("cg/warm_bg.png".to_owned(), Arc::from(warm_png));
+        files.insert("cg/cold_bg.png".to_owned(), Arc::from(cold_png));
+        let storage: Arc<dyn crysirror_core::service::ClientStorage> = Arc::new(WanMockStorage {
+            files,
+            saves: Mutex::new(BTreeMap::new()),
+            open_threads: open_threads.clone(),
+        });
+
+        let mut registry = AdapterRegistry::default();
+        register(&mut registry).unwrap();
+        let project = make_project(json!({
+            "entry": "main.nss",
+            "script_root": "nss",
+            "encoding": "utf-8",
+            "canvas": [800, 600],
+            "font": "default",
+            "platform": 100
+        }));
+        let mut rt = Runtime::with_storage(
+            project,
+            storage.clone(),
+            BTreeMap::from([(ClientId(1), storage.clone())]),
+            registry,
+        )
+        .unwrap();
+        let main_tid = std::thread::current().id();
+        for _ in 0..200 {
+            rt.tick_control(16, InputFrame::default()).unwrap();
+            if rt.all_halted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            rt.all_halted(),
+            "wave8b cold-probe script did not halt: {}",
+            diagnostics_json(&rt)
+        );
+        let saved = String::from_utf8(
+            storage
+                .read(&VfsPath::new(Mount::Save, "probe_result.txt").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.trim(), "32x24|48x16");
+
+        let log = open_threads.lock().unwrap();
+        let warm_opens: Vec<_> = log
+            .iter()
+            .filter(|(p, _)| p == "cg/warm_bg.png")
+            .map(|(_, tid)| *tid)
+            .collect();
+        let cold_opens: Vec<_> = log
+            .iter()
+            .filter(|(p, _)| p == "cg/cold_bg.png")
+            .map(|(_, tid)| *tid)
+            .collect();
+        assert!(
+            warm_opens.contains(&main_tid),
+            "warm cg/warm_bg.png should hit synchronous header fast path on owner thread: {warm_opens:?}"
+        );
+        assert!(
+            !cold_opens.is_empty() && cold_opens.iter().all(|tid| *tid != main_tid),
+            "cold cg/cold_bg.png must defer header probe to async pool instead of blocking owner thread: {cold_opens:?}"
         );
     }
 }

@@ -853,6 +853,9 @@ mod nitroplus {
         fn len(&self) -> crysirror_core::Result<u64> {
             self.inner.len()
         }
+        fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+            self.inner.backing_extent()
+        }
         fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
             let n = self.inner.read_at(offset, output)?;
             if n > 0 {
@@ -883,6 +886,9 @@ mod nitroplus {
     impl AssetReader for NpaPrefixDecryptReader {
         fn len(&self) -> crysirror_core::Result<u64> {
             self.inner.len()
+        }
+        fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+            self.inner.backing_extent()
         }
         fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
             let n = self.inner.read_at(offset, output)?;
@@ -1283,6 +1289,93 @@ mod nitroplus {
                 assert_eq!(one[0], expected[at as usize]);
             }
             assert_eq!(reader.read_at(total as u64, &mut [0u8; 4]).unwrap(), 0);
+        }
+
+        #[test]
+        fn backing_extent_covers_streaming_npa_compressed_entry_and_nested_subrange() {
+            struct BackedReader {
+                file_id: u32,
+                data: Vec<u8>,
+                reads: AtomicU64,
+            }
+            impl AssetReader for BackedReader {
+                fn len(&self) -> crysirror_core::Result<u64> {
+                    Ok(self.data.len() as u64)
+                }
+                fn backing_extent(&self) -> Option<(u32, u64, u64)> {
+                    Some((self.file_id, 0, self.data.len() as u64))
+                }
+                fn read_at(&self, offset: u64, output: &mut [u8]) -> crysirror_core::Result<usize> {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    let start = usize::try_from(offset).unwrap_or(self.data.len());
+                    if start >= self.data.len() {
+                        return Ok(0);
+                    }
+                    let n = output.len().min(self.data.len() - start);
+                    output[..n].copy_from_slice(&self.data[start..start + n]);
+                    Ok(n)
+                }
+            }
+
+            let source = Arc::new(BackedReader {
+                file_id: 17,
+                data: vec![0xAB; 10_000],
+                reads: AtomicU64::new(0),
+            });
+            // Nested subrange + NpaPrefixDecryptReader delegation.
+            let outer = crysirror_resource::subrange(source.clone(), 1000, 5000).unwrap();
+            let inner = crysirror_resource::subrange(outer, 250, 1200).unwrap();
+            assert_eq!(inner.backing_extent(), Some((17, 1250, 1200)));
+
+            let perm = Arc::new([0u8; 256]);
+            let decrypt_reader = NpaPrefixDecryptReader {
+                inner,
+                perm,
+                key: 0,
+                prefix_len: 4096,
+            };
+            assert_eq!(decrypt_reader.backing_extent(), Some((17, 1250, 1200)));
+
+            // ParsedArchive::entry_backing_extent covers Raw, streaming Reader, and compressed Decode
+            // entries with zero I/O reads!
+            let archive = crate::common::ParsedArchive {
+                format: "nitroplus/npa",
+                source: source.clone(),
+                entries: vec![
+                    crysirror_resource::ArchiveEntry {
+                        id: 0,
+                        path: "cg/stream.ogg".into(),
+                        size: 3000,
+                        stored_size: 3000,
+                        metadata: serde_json::Value::Null,
+                    },
+                    crysirror_resource::ArchiveEntry {
+                        id: 1,
+                        path: "nss/comp.nss".into(),
+                        size: 2048,
+                        stored_size: 512,
+                        metadata: serde_json::Value::Null,
+                    },
+                ],
+                plans: vec![
+                    crate::common::EntryPlan::Reader {
+                        offset: 2048,
+                        wrap: Arc::new(|r, _, _| Ok(r)),
+                    },
+                    crate::common::EntryPlan::Decode {
+                        offset: 6000,
+                        decode: Arc::new(|b, _, _| Ok(b.to_vec())),
+                    },
+                ],
+            };
+            assert_eq!(archive.entry_backing_extent(0), Some((17, 2048, 3000)));
+            assert_eq!(archive.entry_backing_extent(1), Some((17, 6000, 512)));
+            assert_eq!(archive.entry_backing_extent(2), None);
+            assert_eq!(
+                source.reads.load(Ordering::Relaxed),
+                0,
+                "entry_backing_extent must perform zero I/O"
+            );
         }
     }
 }

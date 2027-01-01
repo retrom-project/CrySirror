@@ -619,6 +619,36 @@ impl N2SystemVm {
             Ok(Self::n2_blend(mode))
         }
     }
+    pub(super) fn asset_prefetch_span(
+        &self,
+        asset: &str,
+        max_len: Option<u64>,
+    ) -> Option<crysirror_tasks::PrefetchSpan> {
+        let storage = self.storage.as_deref()?;
+        let path = VfsPath::new(Mount::Asset, asset).ok()?;
+        let (id, off, len) = storage.asset_backing_extent(&path)?;
+        Some((id, off, max_len.map_or(len, |cap| len.min(cap))))
+    }
+
+    pub(super) fn module_prefetch_span(
+        &self,
+        module: &str,
+    ) -> Option<crysirror_tasks::PrefetchSpan> {
+        let catalog = self.catalog.as_ref()?;
+        let name = vm::module_name(module).ok()?;
+        let primary = if self.config.script_root.is_empty() {
+            format!("{name}.nss")
+        } else {
+            format!("{}/{name}.nss", self.config.script_root)
+        };
+        let resolved = resource::resolve(catalog, &primary).ok().or_else(|| {
+            (!self.config.script_root.is_empty() && name.contains('/'))
+                .then(|| resource::resolve(catalog, &format!("{name}.nss")).ok())
+                .flatten()
+        })?;
+        self.asset_prefetch_span(&resolved, None)
+    }
+
     pub(super) fn cache_image_size(&mut self, path: &str, size: [u32; 2]) {
         if size[0] > 0 && size[1] > 0 && self.image_sizes.len() < IMAGE_SIZE_CACHE_LIMIT {
             self.image_sizes.insert(path.to_owned(), size);
@@ -1993,10 +2023,17 @@ impl N2SystemVm {
                             .context("N2System image asset identity")?
                             .to_owned();
                         // Probe headers synchronously up to a bounded per-tick
-                        // budget so Config/Save screens creating ~100 textures
-                        // open in a handful of frames rather than sitting
-                        // behind a black fade overlay for 2-4 seconds.
-                        if self.sync_image_probes < 32 {
+                        // budget when the header bytes are already locally
+                        // cached (keeping Config/Save screens instant); on cold
+                        // WAN misses, fall through to the async prefetch pool
+                        // so `frame()` never blocks on `Atomics.wait`.
+                        let vfs_path = VfsPath::new(Mount::Asset, &path)?;
+                        let header_cached = self
+                            .storage
+                            .as_ref()
+                            .unwrap()
+                            .is_asset_range_cached(&vfs_path, 4096);
+                        if self.sync_image_probes < 32 && header_cached {
                             self.sync_image_probes += 1;
                             match metadata.size(&path) {
                                 Ok(size)
@@ -2024,19 +2061,23 @@ impl N2SystemVm {
                                 }
                             }
                         } else {
-                            match self.pool.as_ref().unwrap().spawn(move |cancel| {
-                                cancel.check()?;
-                                let size = metadata.size(&path)?;
-                                cancel.check()?;
-                                ensure!(
-                                    size.iter().all(|n| *n > 0 && *n <= 16384),
-                                    "N2System image dimensions"
-                                );
-                                Ok(Image {
-                                    paint: json!({"kind":"image","asset":path}),
-                                    size,
-                                })
-                            }) {
+                            let prefetch = self.asset_prefetch_span(&path, Some(64 * 1024));
+                            match self.pool.as_ref().unwrap().spawn_with_prefetch(
+                                prefetch,
+                                move |cancel| {
+                                    cancel.check()?;
+                                    let size = metadata.size(&path)?;
+                                    cancel.check()?;
+                                    ensure!(
+                                        size.iter().all(|n| *n > 0 && *n <= 16384),
+                                        "N2System image dimensions"
+                                    );
+                                    Ok(Image {
+                                        paint: json!({"kind":"image","asset":path}),
+                                        size,
+                                    })
+                                },
+                            ) {
                                 Ok(task) => state.image = Some(task),
                                 Err(e)
                                     if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
@@ -3343,17 +3384,21 @@ impl N2SystemVm {
                             let catalog = self.catalog.as_ref().unwrap().clone();
                             let config = self.config.clone();
                             let existing = self.machine.modules.keys().cloned().collect();
-                            match self.pool.as_ref().unwrap().spawn(move |cancel| {
-                                resource::modules(
-                                    storage,
-                                    catalog,
-                                    &config.script_root,
-                                    &module,
-                                    &config.encoding,
-                                    existing,
-                                    &cancel,
-                                )
-                            }) {
+                            let prefetch = self.module_prefetch_span(&module);
+                            match self.pool.as_ref().unwrap().spawn_with_prefetch(
+                                prefetch,
+                                move |cancel| {
+                                    resource::modules(
+                                        storage,
+                                        catalog,
+                                        &config.script_root,
+                                        &module,
+                                        &config.encoding,
+                                        existing,
+                                        &cancel,
+                                    )
+                                },
+                            ) {
                                 Ok(task) => state.module = Some(task),
                                 Err(e)
                                     if e.downcast_ref::<crysirror_tasks::CapacityExceeded>()
